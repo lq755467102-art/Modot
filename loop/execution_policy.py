@@ -427,10 +427,10 @@ class BudgetProvider:
         wrapped, session, role = self._budget_args
         consume(session, role)
         from .context_inspection import request_owner
-        with request_owner(session, role):
+        with request_owner(session, role) as request_role:
             reply = wrapped.chat(*args, **kwargs)
             from .memory_runtime import delivered
-            delivered(session, role)
+            delivered(session, request_role)
             return reply
 
     # 流式请求也在发出前登记一次调用，而每个流片段沿用这次请求。
@@ -438,10 +438,10 @@ class BudgetProvider:
         wrapped, session, role = self._budget_args
         consume(session, role)
         from .context_inspection import request_owner
-        with request_owner(session, role):
+        with request_owner(session, role) as request_role:
             reply = wrapped.chat_stream(*args, **kwargs)
             from .memory_runtime import delivered
-            delivered(session, role)
+            delivered(session, request_role)
             return reply
 
 

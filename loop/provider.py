@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 
 from . import netpath as _NP
-from . import private_keys
+from . import private_keys, tool_markup
 
 
 class Interrupted(Exception):
@@ -269,7 +269,8 @@ class Reply:
     """模型的一次回应。要么要调工具，要么给最终话。"""
     def __init__(self, text: str = "", tool_calls=None, reasoning: str = "",
                  usage: dict | None = None, finish_reason: str = ""):
-        self.text = private_keys.text(text)
+        self.text = private_keys.text(tool_markup.public_text(text))
+        self.only_tool_markup = bool(text and text.strip() and not self.text.strip())
         self.tool_calls = []
         for call in tool_calls or []:
             safe = private_keys.clean(call)
@@ -457,6 +458,7 @@ def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=No
     """
     acc = acc or StreamAcc()
     filters = {kind: private_keys.PrivateKeyFilter() for kind in ("text", "reasoning")}
+    prose = tool_markup.ToolTextFilter()
     for raw in lines:
         obj = sse_payload(raw)
         if observation is not None:
@@ -470,10 +472,13 @@ def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=No
         if on_delta:
             for kind in ("text", "reasoning", "tool"):
                 if add[kind]:
-                    safe = filters[kind].feed(add[kind]) if kind in filters else add[kind]
+                    value = prose.feed(add[kind]) if kind == 'text' else add[kind]
+                    safe = filters[kind].feed(value) if kind in filters else value
                     if safe:
                         on_delta(kind, safe)
     if on_delta:
+        if tail := filters['text'].feed(prose.finish()):
+            on_delta('text', tail)
         for kind, guard in filters.items():
             if tail := guard.finish():
                 on_delta(kind, tail)
@@ -481,6 +486,8 @@ def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=No
     if observation is not None:
         observation.parsed(reply)
     if strict:
+        if reply.only_tool_markup and not reply.wants_tool:
+            raise ProviderError('模型只返回了文字形式的工具标记，本次未执行工具。', kind='tool_text', can_fallback=False)
         if reply.finish_reason == 'length' and (reply.tool_calls or not reply.text):
             raise ProviderError('模型输出预算不足，未执行残缺调用', kind='budget', can_fallback=False)
         if not (reply.text.strip() or reply.tool_calls):
@@ -918,6 +925,8 @@ class OpenAICompatProvider(Provider):
         result.input_image_actions = request_image_actions(body)
         result.input_image_urls = request_image_urls(body["messages"])
         observation.finish(reply=result)
+        if result.only_tool_markup and not result.wants_tool:
+            raise ProviderError('模型只返回了文字形式的工具标记，本次未执行工具。', kind='tool_text', can_fallback=False)
         return result
 
     # ───────────────────── 流式 ─────────────────────

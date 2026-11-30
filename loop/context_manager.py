@@ -467,6 +467,16 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
     if not owner:
         return body
     session, role = owner
+    if role == 'project-writeback':
+        # The checkout is already settled. A closing receipt has no dialogue history
+        # to compact or adopt, but still shares this provider's actual input ceiling.
+        from .input_budget import input_limit
+        cap = capacity_for(session, provider)
+        size = assess(body, cap)
+        limit = input_limit(cap, model_window(session, provider), size['reservedOutput'])
+        if limit_evidence or (limit is not None and size['inputTokens'] + size['protocolTokens'] >= limit):
+            raise ContextBlocked('最终写回回执超过本轮输入预算，使用本机已记录的结果')
+        return body
     if role == 'vision':
         # This request is owned by the run for receipts, but its input is one image.
         return body

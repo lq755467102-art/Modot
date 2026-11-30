@@ -50,7 +50,7 @@ _SEQ_LOCK = threading.Lock()
 #     普通事件 flush 就够 —— 进程活着就一定写进去了，强杀/断电才会丢最后几条，
 #     而那几条恰恰不是判据。
 _FSYNC_ACTS = {"end", "error", "paused", "paused_mid_tools", "needs_human",
-               "ask_human", "snapshot_failed", "denied", "stuck", "model_output"}
+               "ask_human", "snapshot_failed", "denied", "stuck", "model_output", "project_writeback"}
 
 
 def new_id() -> str:

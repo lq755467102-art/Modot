@@ -55,10 +55,11 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
  // 详情查询独立于列表轮询，三项身份都匹配后才开放批准，以免列表已经更新而用户确认了旧动作。
  const checked=detail.data?.fingerprint===row.fingerprint && detail.data?.sessionId===row.sessionId && detail.data?.runId===row.runId;
  const scope = checked ? repositoryScope(detail.data?.action) : undefined;
+ const download = checked ? detail.data?.action as {kind?:string;url?:string;destination?:string;replaceExisting?:boolean} | undefined : undefined;
  const hostShell = checked && (detail.data?.action as {kind?:string}|undefined)?.kind === "host-shell";
  return <>
   {composer && <>
-    <strong>{t(scope?.ssh ? "核对这次私库导入" : "等待你的安全批准")}</strong>
+    <strong>{t(download?.kind === 'project-download' ? "批准这次文件下载" : scope?.ssh ? "核对这次私库导入" : "等待你的安全批准")}</strong>
     <small>{t(scope?.ssh ? "本机 SSH 身份会读取此仓库。批准仅用于这次导入和下方目标文件夹。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
@@ -66,7 +67,11 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
   {hostShell && <p>{t("这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。")}</p>}
-  {scope ? <dl className="repository-approval-scope">
+  {download?.kind === 'project-download' ? <dl className="repository-approval-scope">
+    <dt>{t("文件网址")}</dt><dd><code>{download.url}</code></dd>
+    <dt>{t("本轮暂存文件")}</dt><dd><code>{download.destination}</code></dd>
+    <dd>{t(download.replaceExisting ? "允许替换该文件，验证后写回。" : "新建文件，验证后写回。")}</dd>
+  </dl> : scope ? <dl className="repository-approval-scope">
     <dt>{t("仓库地址")}</dt><dd><code>{scope.url}</code></dd>
     <dt>{t("目标文件夹")}</dt><dd><code>{scope.destination}</code></dd>
     {scope.fingerprint && <><dt>{t("公钥指纹")}</dt><dd><code>{scope.fingerprint}</code></dd></>}

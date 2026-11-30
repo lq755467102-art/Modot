@@ -461,7 +461,7 @@ class Mount:
 
         @bind('space', U32, PTR(U64), PTR(U64), PTR(U64), f)
         def space(available, total, free, fi):
-            from .safe_executor import MAX_BYTES
-            used = sum(e['size'] + e['beforeSize'] for e in self.view.entries.values())
-            total[0] = MAX_BYTES
-            free[0] = available[0] = max(0, MAX_BYTES - used)
+            import shutil
+            from .project_file_publish import available as disk_available
+            total[0] = shutil.disk_usage(self.view.directory).total
+            free[0] = available[0] = min(disk_available(self.view.directory), disk_available(self.view.project))

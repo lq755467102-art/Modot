@@ -1,5 +1,11 @@
 # 公开预览版审查
 
+## Windows x64 预览 .17
+
+- 在聊天中下载公开文件时，Modot 按当前权限档批准或询问，再使用宿主的网络连接写入本轮暂存区。中途撤权会保留项目原件。[下载用例](../tools/test_project_download.py)
+- 大文件按可用磁盘空间分块写回。收尾答复会区分已下载、已通过测试和已写回，并在写回失败时给出具体原因。[分块写回用例](../tools/test_large_project_files.py) · [写回回执用例](../tools/test_project_delivery.py)
+- 流式回复和旧会话正文会隐藏 DeepSeek 以文字返回的工具标记，保留相邻正文。只有结构化工具调用能触发动作。[正文与下载回执用例](../tools/test_download_answers.py) · [Windows 预发布](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.17)
+
 ## Windows x64 预览 .16
 
 - Windows x64 安装包内置 MinGit 2.56.1 和 Dokan 2.3.1 的官方签名 MSI。断网、没有 Git 下载缓存的安装用例通过，随包 Git 能初始化仓库、暂存文件和查询状态。[组件来源及复建方法](../desktop/installer/WINDOWS-COMPONENTS.md)

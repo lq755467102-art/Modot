@@ -307,6 +307,16 @@ def _restored_replies(rows, offsets):
 
 
 def timeline_events(path, rows, metadata):
+    from .tool_markup import public_text
+
+    # Old saved replies can still contain serialized calls. Restore split reply text
+    # before filtering, and keep the source log and user-supplied examples intact.
+    page = _restore_timeline(path, rows, metadata)
+    return [dict(row, text=public_text(row['text'])) if row.get('act') == 'say' and 'text' in row else row
+            for row in page]
+
+
+def _restore_timeline(path, rows, metadata):
     """Restore verified reply text with at most one extra bounded history page."""
     from .provider_recovery import public_event
 
