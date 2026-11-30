@@ -9,7 +9,7 @@ from .tool_results import command_summary
 
 READS = {'read_project_resource', 'inspect_code'}
 CHECKS = {'run_project_check', 'read_check_output'}
-WRITES = {'edit_project_file', 'write_project_file', 'create_project_file'}
+WRITES = {'edit_project_file', 'write_project_file', 'create_project_file', 'download_project_file'}
 
 
 def _listing(value, resource, ref, listings):

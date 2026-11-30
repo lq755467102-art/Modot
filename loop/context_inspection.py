@@ -7,7 +7,7 @@ identify the bytes in a request; they do not imply model understanding or delive
 # 主要引用方包括 `workbench.py` 和 `provider.py`。
 
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +20,7 @@ from .evidence_redaction import redact
 
 DEFAULTS = dict(facts=True, skills=True)
 active_request = ContextVar("context_request_owner", default=None)
+_writeback_request = ContextVar("project_writeback_request", default=False)
 
 
 def fingerprint(value):
@@ -200,11 +201,25 @@ def source(session, name, kind, text="", status=None, origin="", note=""):
 
 @contextmanager
 def request_owner(session, role):
+    if role == 'executor' and _writeback_request.get():
+        role = 'project-writeback'
     token = active_request.set((session, role))
     try:
-        yield
+        yield role
     finally:
         active_request.reset(token)
+
+
+@contextmanager
+def writeback_request():
+    # BudgetProvider establishes ownership inside chat(), including transport retries.
+    token = _writeback_request.set(True)
+    try:
+        owner = active_request.get()
+        with request_owner(*owner) if owner else nullcontext():
+            yield
+    finally:
+        _writeback_request.reset(token)
 
 
 def capture(provider, body):
@@ -276,7 +291,9 @@ def capture(provider, body):
                     version=fingerprint(text),
                 )
             )
-        if role != "executor":
+        if role == 'project-writeback':
+            sources = [dict(name='项目写回结论答复', kind='system', status='loaded', version=fingerprint(system))]
+        elif role != "executor":
             sources = [
                 dict(
                     name="角色专用系统提示",
@@ -368,8 +385,9 @@ def capture(provider, body):
             dict(
                 id=ident,
                 runId=run,
-                role=role,
-                purpose='context-summary' if getattr(session,'context_summary_active',False) else 'dialogue',
+                role='executor' if role == 'project-writeback' else role,
+                purpose=('project-writeback' if role == 'project-writeback' else
+                         'context-summary' if getattr(session,'context_summary_active',False) else 'dialogue'),
                 at=time.time(),
                 state="prepared",
                 notice="实际请求构建快照，不保证网络送达或模型理解；摘要/截断后的正文哈希按实际请求记录",

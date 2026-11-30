@@ -8,10 +8,11 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
+import tempfile
 import threading
 import uuid
 
-from . import exclusive_file, repository_staging as staging, safe_executor, workbench as W
+from . import exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
 from .filelock import FileLock
 
 
@@ -63,7 +64,9 @@ class View:
         self.parent = None
         self.generation = 0
         self.verified = None
-        self.failed_checks = set()
+        self.failed_checks = {}
+        self.latest_test = None
+        self.verified_test = None
         self.undo_edits = {}
 
     @classmethod
@@ -210,13 +213,29 @@ class View:
                 return f.read(count)
 
     def _capacity(self, entries, extra=0):
-        undo_bytes = sum(len(previous) for _, _, previous in self.undo_edits.values() if isinstance(previous, bytes))
-        if len(entries) > safe_executor.MAX_FILES or extra + undo_bytes + sum(
-            e.get('size', 0) + e.get('beforeSize', 0) for e in entries.values()
-        ) > safe_executor.MAX_BYTES:
-            raise W.Problem('stage_capacity', '本轮修改文件及其回退副本超出暂存额度', 413)
+        if len(entries) > safe_executor.MAX_FILES:
+            raise W.Problem('stage_capacity', '本轮修改文件数已达暂存上限', 413)
+        file_publish.require_space(self.directory, extra, '暂存')
 
-    def _entry(self, name):
+    def download_backup_bytes(self, name):
+        with self.lock:
+            if name.casefold() not in self.entries:
+                try:
+                    return self.info(name).st_size
+                except FileNotFoundError:
+                    pass
+            return 0
+
+    def download_space(self, total, received, backup):
+        with self.lock:
+            extra = total - received + backup
+            if self.record['stageKey'][0] == self.record['rootKey'][0]:
+                self._capacity(self.entries, extra + total)
+            else:
+                self._capacity(self.entries, extra)
+                file_publish.require_space(self.project, total, '项目')
+
+    def _entry(self, name, *, incoming=None):
         if self.path_guard(name, True):
             raise PermissionError('项目写入保护：' + name)
         key = name.casefold()
@@ -227,32 +246,58 @@ class View:
             raise NotADirectoryError(parent)
         e = dict(id=uuid.uuid4().hex, name=name, kind='deleted', before=None, size=0, beforeSize=0)
         self._capacity({**self.entries, key: e})
-        with self.pinned(name) as lower:
-            try:
-                info = self.parent.info(name) if self.parent else lower.lstat()
-            except FileNotFoundError:
-                info = None
-            if info:
-                _ordinary(info)
-                if stat.S_ISDIR(info.st_mode):
-                    e.update(before='directory', kind='dir')
-                    self._data(e).mkdir()
-                else:
-                    self._capacity(self.entries, 2 * info.st_size)
-                    with self.existing(name) as (p, _), p.open('rb') as src, self._data(e, 'before').open('xb') as dest:
-                        remaining = info.st_size
-                        while remaining:
-                            block = src.read(min(1024 * 1024, remaining))
-                            if not block:
+        try:
+            with file_publish.storage_write('暂存'), self.pinned(name) as lower:
+                try:
+                    info = self.parent.info(name) if self.parent else lower.lstat()
+                except FileNotFoundError:
+                    info = None
+                if info:
+                    _ordinary(info)
+                    if stat.S_ISDIR(info.st_mode):
+                        if incoming is not None:
+                            raise IsADirectoryError(name)
+                        e.update(before='directory', kind='dir')
+                        self._data(e).mkdir()
+                    else:
+                        # A completed incoming file is already the new copy. Preserve the old file once.
+                        self._capacity(self.entries, info.st_size if incoming else 2 * info.st_size)
+                        digest = hashlib.sha256()
+                        with self.existing(name) as (p, _), p.open('rb') as src, self._data(e, 'before').open('xb') as dest:
+                            remaining = info.st_size
+                            while remaining:
+                                block = src.read(min(file_publish.BLOCK, remaining))
+                                if not block:
+                                    raise _conflict(name)
+                                file_publish.require_space(self.directory, len(block), '暂存')
+                                dest.write(block)
+                                digest.update(block)
+                                remaining -= len(block)
+                            if src.read(1):
                                 raise _conflict(name)
-                            dest.write(block)
-                            remaining -= len(block)
-                        if src.read(1):
-                            raise _conflict(name)
-                    shutil.copyfile(self._data(e, 'before'), self._data(e))
-                    e.update(before=_digest(self._data(e, 'before')), kind='file', size=info.st_size, beforeSize=info.st_size)
+                        if incoming is None:
+                            shutil.copyfile(self._data(e, 'before'), self._data(e))
+                        e.update(before=digest.hexdigest(), kind='file', size=info.st_size, beforeSize=info.st_size)
+                if incoming is not None:
+                    pending, previous, size, validate = incoming
+                    if e['before'] != previous:
+                        raise _conflict(name)
+                    validate()
+                    os.replace(pending, self._data(e))
+                    e.update(kind='file', size=size)
+        except BaseException:
+            self._data(e, 'before').unlink(missing_ok=True)
+            if e['kind'] == 'dir':
+                if self._data(e).exists():
+                    self._data(e).rmdir()
+            else:
+                self._data(e).unlink(missing_ok=True)
+            raise
         self.entries[key] = e
-        self.save()
+        # The incoming candidate must invalidate the verified generation before any
+        # fallible journal write. receive_file does both in this same locked section.
+        if incoming is None:
+            self.save()
         return e
 
     def _file(self, name, size):
@@ -349,6 +394,63 @@ class View:
             self.changed()
             self.save()
 
+    def download_base(self, name):
+        """Identify the approved target without creating any project or staging files."""
+        with self.lock:
+            self._usable(True)
+            name = self.normalize(name)
+            if self.path_guard(name, True):
+                raise PermissionError('项目写入保护：' + name)
+            parent = name.rpartition('/')[0]
+            if not stat.S_ISDIR(self.info(parent).st_mode):
+                raise NotADirectoryError(parent)
+            try:
+                with self.existing(name) as (path, info):
+                    if not stat.S_ISREG(info.st_mode):
+                        raise IsADirectoryError(name)
+                    return _digest(path)
+            except FileNotFoundError:
+                return None
+
+    def receive_file(self, name, previous, blocks, validate, expected_sha256=None):
+        """Keep partial bytes outside the mounted view. Install a complete file atomically."""
+        size = 0
+        digest = hashlib.sha256()
+        tmp = tempfile.NamedTemporaryFile(dir=self.directory, suffix='.incoming', delete=False)
+        pending = Path(tmp.name)
+        try:
+            with file_publish.storage_write('暂存'), tmp as out:
+                backup = self.download_backup_bytes(name)
+                for block in blocks:
+                    self.download_space(size + len(block), size, backup)
+                    size += len(block)
+                    out.write(block)
+                    digest.update(block)
+            revision = digest.hexdigest()
+            if expected_sha256 and expected_sha256 != revision:
+                raise W.Problem('download_checksum', '下载内容与指定 SHA-256 不符，未暂存', 409)
+            with self.lock:
+                validate()
+                self._usable(True)
+                name = self.normalize(name)
+                entry = self.entries.get(name.casefold())
+                if entry is None:
+                    self._entry(name, incoming=(pending, previous, size, validate))
+                else:
+                    if self.path_guard(name, True):
+                        raise PermissionError('项目写入保护：' + name)
+                    if self._final(entry) != previous or entry['before'] == 'directory':
+                        raise _conflict(name)
+                    validate()
+                    os.replace(pending, self._data(entry))
+                    entry.update(kind='file', size=size)
+                self.undo_edits.pop(name.casefold(), None)
+                self.changed()
+                self.save()
+            return size, revision
+        finally:
+            pending.unlink(missing_ok=True)
+
     def undo(self, op):
         with self.lock:
             self._usable(True)
@@ -400,6 +502,12 @@ class View:
         for key in reversed(self.record['applying']):
             e = self.entries[key]
             with self.pinned(e['name']) as dst:
+                if 'fileSwap' in e:
+                    try:
+                        file_publish.settle(e, dst, rollback=True)
+                    except (OSError, W.Problem):
+                        conflicts.append(e['name'])
+                    continue
                 current = self._current(dst)
                 if current == e['before']:
                     continue
@@ -435,6 +543,11 @@ class View:
             changed.sort(key=lambda k: (0, k.count('/'), k) if self.entries[k]['after'] == 'directory'
                          else (2, -k.count('/'), k) if self.entries[k]['before'] == 'directory' else (1, 0, k))
             plan = [self.entries[k] for k in changed]
+            # Replaced large files retain the original on the project volume until the whole
+            # plan is durable. Account for every candidate before the first name is changed.
+            required = sum(e['size'] if max(e['size'], e['beforeSize']) > W.LIMIT else
+                           max(0, e['size'] - e['beforeSize']) for e in plan)
+            file_publish.require_space(self.project, required, '项目')
             if plan and before:
                 before(plan)
             self.record['phase'] = 'publishing'
@@ -445,7 +558,13 @@ class View:
                     e = self.entries[key]
                     self.record['applying'].append(key)
                     self.save()  # Intent reaches disk before the checkout write.
-                    self._apply(e, e['before'], e['after'], self._data(e))
+                    if ('directory' not in (e['before'], e['after'])
+                            and max(e['size'], e['beforeSize']) > W.LIMIT):
+                        with self.pinned(e['name']) as dst:
+                            with file_publish.storage_write('项目'):
+                                file_publish.apply(self, e, dst, self._data(e), live)
+                    else:
+                        self._apply(e, e['before'], e['after'], self._data(e))
                 live()
                 if plan and after:
                     after(plan)
@@ -455,7 +574,12 @@ class View:
             except BaseException:
                 self._rollback()
                 raise
-            self.discard()
+            try:
+                self.discard()
+            except (OSError, W.Problem):
+                # Publication is already durable. Recovery owns any leftover backups.
+                if self.record['phase'] != 'published':
+                    raise
             return [e['name'] for e in plan]
 
     def discard(self):
@@ -464,6 +588,11 @@ class View:
                 raise _conflict('需先核对中断的写回')
             if self.record.get('mounts'):
                 raise _conflict('暂存卷仍被进程持有')
+            if self.record['phase'] == 'published':
+                for e in self.entries.values():
+                    if 'fileSwap' in e:
+                        with self.pinned(e['name']) as dst:
+                            file_publish.settle(e, dst, rollback=False)
             with staging._pin(staging._kernel(), self.store) as (_, info):
                 if list(staging._identity(info)) != self.record['storeKey'] or self.store.resolve() != self.store:
                     raise _conflict('暂存目录')
@@ -499,22 +628,24 @@ def recover(store):
                         detach(mount)
                     record['mounts'] = []
                     view.save()
-                if record['phase'] == 'publishing':
+                if record['phase'] in ('publishing', 'published'):
                     if _key(view.directory) != record['stageKey'] or _key(view.project) != record['rootKey']:
                         continue
                     if not isinstance(view.entries, dict) or not all(
-                        key == _check_path(e['name']).casefold() and re.fullmatch(r'[0-9a-f]{32}', e['id'])
+                        isinstance(e, dict) and key == _check_path(e['name']).casefold()
+                        and re.fullmatch(r'[0-9a-f]{32}', e['id']) and file_publish.valid_journal(e.get('fileSwap', {}))
                         and all(v in (None, 'directory') or isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v)
                                 for v in (e.get('before'), e.get('after')))
                         for key,e in view.entries.items()
                     ):
                         continue
-                    with FileLock(W.writer_lock_path(view.project)):
-                        view._rollback()
+                    if record['phase'] == 'publishing':
+                        with FileLock(W.writer_lock_path(view.project)):
+                            view._rollback()
                 elif record['phase'] not in ('open', 'published'):
                     continue
                 view.discard()
                 reclaimed.append(marker.stem)
-            except (OSError, ValueError, KeyError, W.Problem):
+            except (OSError, ValueError, TypeError, KeyError, W.Problem):
                 continue
     return reclaimed

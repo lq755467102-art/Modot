@@ -115,6 +115,14 @@ class OverlayActions(unittest.TestCase):
             self.assertFalse(temporary.marker.exists())
             self.assertFalse(check_sessions.task_owns_check('check-start', run, dict(resource_id=self.rid)))
 
+    def test_finished_edit_reverted_in_stage_has_explicit_no_diff_receipt(self):
+        with self.case.owner(self.chat) as root:
+            created = C.invoke(root, 'write', self.rid, relative_path='trial.txt', create=True, text='trial')
+            C.invoke(root, 'restore', self.rid, source_operation_id=created['operationId'])
+            receipt, = views.settle(self.chat, current_call()['runId'], 'success')
+            self.assertEqual((receipt['state'], receipt['paths']), ('unchanged', []))
+            self.assertFalse((self.folder / 'trial.txt').exists())
+
     def test_failed_child_and_bare_zero_do_not_publish(self):
         for mode in ('fail','exit-zero'):
             with self.subTest(mode=mode), self.case.owner(self.chat) as root:

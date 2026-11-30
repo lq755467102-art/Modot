@@ -393,6 +393,8 @@ def describe(name: str, args: dict) -> str:
 
     if name == "read_project_resource":
         return "读取项目资料" + ("：" + leaf(a["path"]) if a.get("path") else "")
+    if name == "download_project_file":
+        return "下载项目文件：" + leaf(a.get("relative_path"))
     if name in {"write_project_file", "edit_project_file"}:
         return ("新建 " if a.get("create") else "修改 ") + leaf(a.get("relative_path"))
     if name in {"read_repair_file", "edit_repair_file"}:

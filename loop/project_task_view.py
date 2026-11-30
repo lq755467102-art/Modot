@@ -113,19 +113,45 @@ def disposable(v):
     return child
 
 
-def note_check(v, process, report, *, passed, check_key):
+def pending_changes(session, run):
+    """Cheap streaming check. Content hashes are compared only at settlement."""
+    with _lock:
+        if any(v.generation for key, v in _views.items() if key[:2] == (session, run)):
+            return True
+    from . import check_sessions
+    return any(job.args.get('capture_changes') and (job.context['sessionId'], job.context['runId']) == (session, run)
+               for job in check_sessions.owned_jobs())
+
+
+def note_check(v, process, report, *, passed, check_key, revision=None, exit_code=None, diagnostics=None, acceptance=False):
     if v is None:
         return
     with v.lock:
-        if report.get('state') == 'failed':
-            v.failed_checks.add(check_key)
+        diagnostics = diagnostics or {}
+        test = dict(processId=process, revision=revision or v.revision(), exitCode=exit_code,
+                    state=report.get('state', 'not_reported'), counts=diagnostics.get('counts', {}))
+        if diagnostics.get('outputFailure'):
+            test['outputFailure'] = diagnostics['outputFailure']
+        if diagnostics.get('reportedTotal'):
+            test['log'] = [diagnostics['reportedTotal']['text']]
+        elif diagnostics.get('firstFailure'):
+            test['log'] = [diagnostics['firstFailure']['text']]
+        elif diagnostics.get('logTail'):
+            test['log'] = [entry['text'] for entry in diagnostics['logTail']]
+        # A later directory listing on this stage is not a new test of that stage.
+        if (acceptance or test['state'] != 'not_reported' or diagnostics.get('reportedTotal') or not passed
+                or not v.latest_test or test['revision'] != v.latest_test['revision']):
+            v.latest_test = test
+        if test['state'] == 'failed' or test.get('outputFailure'):
+            v.failed_checks[check_key] = test
             v.verified = None
-        elif not passed:
+        elif not passed or test['revision'] != v.revision():
             v.verified = None
-        elif report.get('state') == 'passed':
-            v.failed_checks.discard(check_key)
+        elif test['state'] == 'passed':
+            v.failed_checks.pop(check_key, None)
             if not v.failed_checks:
-                v.verified = v.revision()
+                v.verified = test['revision']
+                v.verified_test = test
                 v.last_check = process
 
 
@@ -151,10 +177,12 @@ def _publish(v):
         if receipt:
             change_history.mark_unknown(thread['id'], receipt['changeId'])
         raise
+    if v.record['phase'] == 'published':
+        receipt['cleanupPending'] = True
     return dict(state='published', paths=applied, verificationProcess=v.last_check, **receipt)
 
 
-def settle(session, run, status):
+def settle(session, run, status, *, downloads=None):
     from . import check_sessions
     # A check may have yielded during preparation, before entering its action gate.
     # Its owner must finish recording the actual result before publishing or discarding this view.
@@ -164,23 +192,62 @@ def settle(session, run, status):
                 job.cancel.set()
             job.done.wait()
     outcomes = []
+    readable = set()
     with _lock:
         selected = [(k,v) for k,v in list(_views.items()) if k[:2] == (session,run)]
         gates = {k: _gates.get(k, threading.RLock()) for k,_ in selected}
     for key,v in selected:
         gate = gates[key]
         gate.acquire()
+        outcome = dict(resourceId=key[2], revision=v.revision())
         try:
-            if not v.changes():
+            paths = list(v.changes())
+            if not paths and not v.generation:
+                # A transfer can fail before staging any bytes. Only query read access
+                # to decide whether to name its target; there is no writeback here.
+                if downloads and downloads.concerns(key[2]):
+                    try:
+                        v.guard()
+                    except (OSError, ValueError, W.Problem):
+                        pass
+                    else:
+                        readable.add(key[2])
                 continue
+            v.guard()
+            readable.add(key[2])
+            if not paths:
+                if status == 'success' or (downloads and key[2] in downloads.received):
+                    outcome.update(state='unchanged', paths=[], reason='暂存最终没有内容差异')
+                    if v.latest_test:
+                        outcome['test'] = v.latest_test
+                    if downloads:
+                        downloads.add_transfers(outcome, v.entries)
+                    outcomes.append(outcome)
+                continue
+            outcome.update(paths=paths, test=v.latest_test or dict(state='not_run'))
             if status == 'success' and v.verified == v.revision():
-                outcomes.append(dict(resourceId=key[2], **_publish(v)))
+                outcome.update(_publish(v), test=v.verified_test)
             else:
-                reason = ('本轮未成功结束' if status != 'success' else
-                          '本轮仍有失败的测试未复验通过' if v.failed_checks else '当前暂存版本尚无通过的测试回执')
-                outcomes.append(dict(resourceId=key[2], state='discarded', reason=reason))
+                if v.failed_checks:
+                    outcome['blockingTest'] = next(reversed(v.failed_checks.values()))
+                reason = ('当前版本的必验项尚未确认' if status == 'unverified' else
+                          '本轮未成功结束' if status != 'success' else
+                          '仍有失败输出或测试未复验通过' if v.failed_checks else
+                          '测试后暂存版本已变化' if v.latest_test and v.latest_test['revision'] != v.revision() else
+                          '当前暂存版本尚无可核验的通过报告')
+                outcome.update(state='discarded', reason=reason)
+            if downloads:
+                downloads.add_transfers(outcome, v.entries)
+            outcomes.append(outcome)
         except (OSError, ValueError, W.Problem) as exc:
-            outcomes.append(dict(resourceId=key[2], state='withheld', reason=str(getattr(exc,'message',exc))))
+            if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
+                readable.discard(key[2])
+                outcome = dict(resourceId=key[2])
+            state = 'unknown' if v.record['phase'] == 'publishing' else 'withheld'
+            outcome.update(state=state, reason=str(getattr(exc,'message',exc)))
+            if downloads and key[2] in readable:
+                downloads.add_transfers(outcome, v.entries)
+            outcomes.append(outcome)
         finally:
             try:
                 if v.record.get('restores'):
@@ -200,9 +267,13 @@ def settle(session, run, status):
                                 W.atomic_json(path, value)
                 if v.record['phase'] == 'open' and not v.record.get('mounts'):
                     v.discard()
+            except (OSError, ValueError, W.Problem):
+                # Cleanup/restore bookkeeping can be retried. Never erase an observed checkout outcome.
+                if outcomes and outcomes[-1].get('resourceId') == key[2]:
+                    outcomes[-1]['cleanupPending'] = True
             finally:
                 with _lock:
                     _views.pop(key, None)
                     _gates.pop(key, None)
                 gate.release()
-    return outcomes
+    return (downloads.blockers(readable) if downloads else []) + outcomes

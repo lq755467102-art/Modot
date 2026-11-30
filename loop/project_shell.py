@@ -282,6 +282,7 @@ def _run(root, resource_id, argv, timeout, outside_reason):
                 hidden = {str(record).casefold()} if record else set()
                 folder = staging.enter_context(tempfile.TemporaryDirectory(prefix="modot-shell-writes-"))
                 sync = WorkspaceChanges(ws, Path(folder), hidden)
+        tested_stage = project_view.revision() if project_view is not None else None
         process = W.launch(ws, argv, source=owner, operation_id=owner.get("actionId"), check=live,
                            force_isolated=isolated, host_grant=grant if project_view is None else None,
                            expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
@@ -310,9 +311,13 @@ def _run(root, resource_id, argv, timeout, outside_reason):
             if outside_reason is not None:
                 result['executionScope'] = 'project-overlay'
                 result['scopeNotice'] = '本次命令及子进程在所选项目的暂存视图内执行。'
-            report = C.check_diagnostics(dict(process=row)).get('testReport', {})
+            diagnostics = C.check_diagnostics(dict(process=row))
+            report = diagnostics['testReport']
             project_task_view.note_check(project_view, ident, report, passed=result['ok'] and not timed_out,
-                                         check_key=C.check_key(dict(argv=argv)))
+                                         check_key=C.check_key(dict(argv=argv)), revision=tested_stage,
+                                         exit_code=row.get('exitCode'), diagnostics=diagnostics)
+            if diagnostics.get('outputFailure'):
+                result['outputFailure'] = diagnostics['outputFailure']
             result.update(projectRevision=project_view.revision(), testReport=report,
                           stagedFiles=list(project_view.changes())[:50])
         if timed_out:

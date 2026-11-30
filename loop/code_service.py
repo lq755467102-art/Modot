@@ -935,6 +935,8 @@ def _check_case_entry(line, after, text, identity, framework):
 # 首个失败允许沿同一异常链推进定位并保留包装上下文，独立用例失败另存有界列表。
 def check_diagnostics(output):
     failures, errors, blockers, tail = {}, {}, {}, []
+    output_failure = None
+    reported_total = None
     assertion_failures = {}
     assertion_passes = {}
     report_framework = None
@@ -956,6 +958,11 @@ def check_diagnostics(output):
     for line, after, text in _check_log_lines(output["process"]["id"]):
         if not text:
             continue
+        if output_failure is None and re.match(
+                r'^(?:(?:result|status|outcome)\s*[:=]\s*(?:fail(?:ed|ure)?|error)\b|FAILED\s*(?:$|:))', text, re.I):
+            output_failure = _check_log_entry(line, after, text)
+        if re.match(r'^\d+\s+(?:checks?|tests?|assertions?|cases?)\b.*\b(?:passed|failed|errors?)\b', text, re.I):
+            reported_total = _check_log_entry(line, after, text)
         if node:
             # Count closed reports from Node (spec or TAP), never a standalone count.
             if re.match(r'^(?:[✔✖▶] |(?:not )?ok \d+ - )', text):
@@ -1053,6 +1060,10 @@ def check_diagnostics(output):
     )
     if first_failure:
         diagnostics['firstFailure'] = first_failure
+    if output_failure:
+        diagnostics['outputFailure'] = output_failure
+    if reported_total:
+        diagnostics['reportedTotal'] = reported_total
     serial_requested = '--parallel=1' in argv or any(
         arg=='--parallel' and argv[i+1:i+2]==['1'] for i,arg in enumerate(argv))
     if (django_clone and 'database_access' in blockers and not serial_requested
@@ -1069,7 +1080,7 @@ def check_diagnostics(output):
             reason='Django并行克隆SQLite遇到只读副本；原测试入口显式--parallel 1，避免克隆数据库，不需放开源码写入。')
     # 全部跳过、未收集和未报告单独呈现；报告状态与命令退出状态、需求验收保持分离。
     diagnostics['testReport'] = dict(state=(
-        'failed' if counts.get('failed',0) or counts.get('errors',0) else
+        'failed' if output_failure or counts.get('failed',0) or counts.get('errors',0) else
         'passed' if counts.get('passed',0) else
         'all_skipped' if counts.get('skipped',0) and not counts.get('xfailed',0) and not counts.get('xpassed',0) else
         'no_tests' if ((no_tests and not any(v for k,v in counts.items() if k!='deselected'))
@@ -2059,6 +2070,7 @@ def _invoke(root, operation, resource_id, **args):
                             material_hooks['separate_output'] = True
                         if project_view is not None and writable_copy and not capture_changes:
                             disposable = project_task_view.disposable(project_view)
+                        tested_stage = project_view.revision() if project_view is not None else None
                         process = W.launch(ws, argv, source=source, operation_id=op["id"],
                                            check=authorize_check, start_deadline=cutoff,
                                            force_isolated=project_view is not None or not capture_changes,
@@ -2178,11 +2190,13 @@ def _invoke(root, operation, resource_id, **args):
                                 if report['state']!='failed':
                                     report['state'] = 'failed' if any(not r['passed'] for r in workroom_report['assertions']) else 'passed'
                                 result['assessment']['kind'] = 'test_report'
+                        failed_assertion = any(case['state'] == 'failed' for case in report.get('cases', ()))
                         if (verification in {'passed','failed'} and process.get('exitCode')==0
                                 and not result['diagnostics']['environmentBlockers']
-                                and any(case['state']=='failed' for case in report.get('cases', []))):
+                                and (failed_assertion or result['diagnostics'].get('outputFailure'))):
                             verification = 'failed'
-                            result['verification'].update(status=verification, reason='assertion_failed')
+                            result['verification'].update(status=verification,
+                                reason='assertion_failed' if failed_assertion else 'output_reported_failure')
                     result['execution'] = dict(executed=True, processId=process['id'],
                         state=process['state'], exitCode=process.get('exitCode'),
                         timedOut=timed_out, cancelled=cancelled,
@@ -2204,7 +2218,9 @@ def _invoke(root, operation, resource_id, **args):
                     result['disposableChanges'] = list(disposable.changes())[:50]
                     report = dict(state='modified_test_copy')
                 project_task_view.note_check(project_view, process['id'], report,
-                                            passed=result['verification']['status'] == 'passed', check_key=result['checkKey'])
+                                            passed=result['verification']['status'] == 'passed', check_key=result['checkKey'],
+                                            revision=tested_stage, exit_code=process.get('exitCode'), diagnostics=result['diagnostics'],
+                                            acceptance=True)
             finalize_start = time.monotonic()
             if history_id:
                 outcome = result.get("state", result.get("process", {}).get("state"))

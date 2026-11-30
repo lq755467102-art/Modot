@@ -10,7 +10,7 @@ from .subtasks import audit_child
 
 
 CODE_TOOLS = {
-    "inspect_code", "write_project_file", "run_project_check", "inspect_git_repository", "run_project_shell",
+    "inspect_code", "write_project_file", "download_project_file", "run_project_check", "inspect_git_repository", "run_project_shell",
     "restore_project_file", "prepare_code_branch", "initialize_code_project",
     "edit_project_file", "undo_own_project_write",
 }
@@ -192,7 +192,7 @@ def graph(ident, action, offset):
     args = action.get("input")
     if hidden or (tool in CODE_TOOLS and isinstance(args, dict) and args.get("truncated") and not records):
         return dict(files=[], nextOffset=None, restricted=True, conflict=False)
-    conflict = tool in {"write_project_file", "edit_project_file"} and state == "failed" and (
+    conflict = tool in {"write_project_file", "edit_project_file", "download_project_file"} and state == "failed" and (
         (action.get("impact") or {}).get("code") == "revision_conflict"
         or action.get("error") in CONFLICT_ERRORS
     )
@@ -218,7 +218,7 @@ def graph(ident, action, offset):
         read_path = relative_path((action.get("impact") or {}).get("path"))
         if read_path and read_path == path:
             files.append(dict(path=read_path, kind="read", resourceId=rid))
-    if tool in {"write_project_file", "edit_project_file"} and path and not any(f["path"] == path for f in files):
+    if tool in {"write_project_file", "edit_project_file", "download_project_file"} and path and not any(f["path"] == path for f in files):
         kind = "conflict" if conflict else "attempt" if state == "failed" else "unknown"
         files.append(dict(path=path, kind=kind, resourceId=rid))
     multiple = len({f["resourceId"] for f in files}) > 1

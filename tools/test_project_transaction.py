@@ -132,7 +132,7 @@ v.publish(lambda: os._exit(33) if (root / "a.txt").is_file() else None)
         v = self.view()
         try:
             v.edit("source.txt", "first", b"original", b"second")
-            with patch.object(transactions.safe_executor, "MAX_BYTES", 21):
+            with patch.object(transactions.file_publish, "available", return_value=5):
                 with self.assertRaises(W.Problem):
                     v.edit("source.txt", "rejected", b"second", b"oversized replacement")
             self.assertEqual(v.read("source.txt", 0, 24), b"second")

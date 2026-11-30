@@ -155,9 +155,23 @@ class ExecutorCore:
             registry.omit({'read_image'})
         self.vision_available = not batch and vision_transcription.install(self.session, self.root, registry, self.stop)
         check_environments = C.adapter(self.root, 'check_environments')
-        from . import project_shell
+        from . import project_download, project_shell
+        thread = W.registry()["threads"].get(self.session.dir.name, {})
+        has_checkout = project_download.accepts_thread(thread) and any(
+            r.get('kind') == 'code' and r.get('permission') == 'read'
+            for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
-        registry.add(Tool('run_project_shell', '运行项目终端命令。三档均从本轮视图读取项目，终端及子进程与编辑工具共享暂存。用已有测试验证改动；回执区分命令退出与测试结果。本轮成功结束后才写回已验证的文件。查看仓库用 inspect_git_repository，克隆用 workspace 组的导入工具。项目命令及子进程使用同一隔离范围。',
+        if has_checkout:
+            registry.add(Tool('download_project_file',
+                '通过宿主网络将公开 HTTP(S) 文件下载到用户指定的项目目标。工具自行暂存和清理，'
+                '终端在同一相对路径验证完整文件，验证通过后才写回原件。联网沿用聊天框权限。',
+                dict(type='object', properties=dict(resource_id=string, url=string,
+                     relative_path=dict(type='string', description='最终交付的项目相对路径，含文件名。用户给了目标就使用该路径，网址中的文件名可以不同。'),
+                     replace_existing=dict(type='boolean', description='用户明确要求覆盖已有目标时填 true。工具负责保留原件直到验证通过。'),
+                     expected_sha256=string),
+                     required=['resource_id','url','relative_path'], additionalProperties=False),
+                lambda **args: project_download.run(self.root, **args), zone='offflow', kind='write'))
+        registry.add(Tool('run_project_shell', '运行项目终端命令。三档均从本轮视图读取项目，终端及子进程与编辑工具共享暂存。用已有测试验证改动；回执区分命令退出与测试结果。本轮成功结束后才写回已验证的文件。下载单个网络文件用 download_project_file，查看仓库用 inspect_git_repository，克隆用 workspace 组的导入工具。项目命令及子进程使用同一隔离范围。',
             dict(type='object', properties=dict(resource_id=dict(type='string'),
                  argv=dict(type='array',items=dict(type='string')),timeout=dict(type='integer',minimum=1,maximum=120),
                  outside_reason=dict(type='string',description='兼容原调用参数，本轮项目终端始终使用项目暂存视图。')),required=['resource_id','argv'],additionalProperties=False),
@@ -208,7 +222,6 @@ class ExecutorCore:
                 required=['resource_id', 'signature', 'hypothesis', 'result', 'state']),
             self.troubleshoot, zone='offflow', kind='meta'))
         from . import repository_import
-        thread = W.registry()["threads"].get(self.session.dir.name, {})
         if thread and not any(thread.get(key) for key in ("readonlyEvidence", "subtaskOf", "archived", "scheduledRun")):
             registry.add(Tool("import_public_repository",
                 "用专用 AppContainer 匿名下载公开 HTTPS 仓库的默认分支。"
@@ -272,14 +285,14 @@ class ExecutorCore:
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
             'artifacts': {'transform_image','publish_artifact','read_artifact'},
             'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation'},
-            'workspace': {'initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository'},
+            'workspace': {'initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
         }
         advertised = set(registry.names())
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
-            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell',
+            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','download_project_file',
             'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
             'record_working_summary','read_task_requirements',
         }
@@ -341,7 +354,7 @@ class ExecutorCore:
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
             'debug=Python调试；applications=运行应用；subtasks=子任务；memory=记忆采集/升格；'
-            f'{skill_hint}artifacts=成果/图片；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入公开或 SSH 私库；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
+            f'{skill_hint}artifacts=成果/图片；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
         refresh()
@@ -540,8 +553,9 @@ class ExecutorCore:
 
     def observe(self, jobs, results):
         changed = False
+        file_writes = {'edit_project_file','write_project_file','create_project_file','delete_project_file','download_project_file'}
         written = {job['args'].get('resource_id') for job in jobs
-            if job['name'] in {'edit_project_file','write_project_file','create_project_file','delete_project_file'}
+            if job['name'] in file_writes
             and (results.get(job['i'], ({}, 0))[0] or {}).get('ok') is not False}
         # First account for every write in this batch; an earlier check cannot
         # close a problem against a later version in the same response.
@@ -549,7 +563,7 @@ class ExecutorCore:
             out = results.get(job['i'], ({}, 0))[0] or {}
             rid = job['args'].get('resource_id')
             revision = out.get('projectRevisionAfter') or out.get('checkRevision') or out.get('projectRevision')
-            if job['name'] in {'edit_project_file', 'write_project_file', 'create_project_file', 'delete_project_file'}:
+            if job['name'] in file_writes:
                 revision = revision or out.get('fileChangeRevision') or ('pending:' + str(job.get('action_id')))
             current = (out.get('ok') is not False if job['name'] != 'run_project_check' else
                        rid not in written and bool(out.get('projectRevisionAfter')))

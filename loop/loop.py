@@ -330,6 +330,14 @@ def run(task: str, provider, registry, verify, *,
         return row
 
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
+    from . import project_delivery, project_task_view
+    project_owner = Path(session.dir).name if executor_only and execution_core and not role_coordinator and session else None
+    hold_text = False
+    downloads = project_delivery.DownloadReceipts()
+    buffered_final = False
+    audit_notes = []
+    writeback_rows = None
+    recovered_answer = None
     review = None
     review_reason = None
     if executor_only and execution_core and not role_coordinator:
@@ -349,7 +357,7 @@ def run(task: str, provider, registry, verify, *,
         存档放在这里而不是散在各处调用的地方 —— 五个出口漏一个，
         那次中断就会「看起来跑完了，其实没存」，那是最难查的一类。
         """
-        nonlocal last_verify, final
+        nonlocal last_verify, final, writeback_rows
         _joined_at_exit = _join_children(cancel_pending=st in {'paused','failed','error','needs_human','stuck'}
                                         or bool(execution_core and st == 'budget'), closing=True)
         if _joined_at_exit and (_joined_at_exit.get('unknown') or st == 'success'):
@@ -431,10 +439,12 @@ def run(task: str, provider, registry, verify, *,
                         msgs.append(Msg("assistant", content=why))
                 if role_coordinator:
                     role_coordinator.state["executorAcceptance"] = gate
-        if st == 'success' and review and review_reason:
-            reviewed = review.state is not None
+        review_final = bool(st == 'success' and review and review_reason)
+        reviewed = bool(review and review.state is not None)
+        unmet = ((last_verify or {}).get('acceptance') or {}).get('ok') is False
+        changed = False
+        if review_final:
             task_input = getattr(session, 'task_input', None)
-            unmet = ((last_verify or {}).get('acceptance') or {}).get('ok') is False
             changed = reviewed and review.candidate_unverified(last_verify, task_input)
             unconfirmed = settlement and settlement['reason'] in {'deadline', 'unconfirmed'}
             if unmet or changed or unconfirmed:
@@ -447,14 +457,41 @@ def run(task: str, provider, registry, verify, *,
                     final = review.draft_text(last_verify, task_input)
                 final = closing_text(last_verify, settlement) + '\n\n' + final
 
+        if project_owner and writeback_rows is None:
+            write_status = 'unverified' if st == 'success' and unmet else st
+            writeback_rows = project_task_view.settle(project_owner, _run_id, write_status, downloads=downloads)
+            if writeback_rows:
+                session.save(projectWriteback=writeback_rows, projectWritebackRunId=_run_id,
+                             projectWritebackBoundary=dict(status=st, turns=turns, why=why))
+                rec('project_writeback', results=writeback_rows)
+        if writeback_rows:
+            receipt = project_delivery.receipt_message(writeback_rows)
+            if recovered_answer is None:
+                final, extra = project_delivery.close_answer(provider, task, final, writeback_rows, receipt,
+                    can_request=st == 'success' and turns < _limit,
+                    stop=lambda: stop_model() or bool(should_stop and should_stop()), review=review, record=rec, turn=turns)
+                turns += extra
+            else:
+                final, turns = recovered_answer['text'], recovered_answer.get('turn', turns)
+            from .working_context import append_update
+            append_update(msgs, 'project-writeback', receipt)
+            held = [row for row in writeback_rows if row['state'] not in {'published', 'unchanged'}]
+            if any(row['state'] != 'download_failed' for row in held):
+                reason = '；'.join(dict.fromkeys(row['reason'] for row in held))
+                last_verify = dict(last_verify or {}, ok=False, writeback='incomplete', reason=reason)
+                if st == 'success':
+                    st, why = 'error', reason
+        if review_final or writeback_rows or buffered_final:
             def say(text, **fields):
+                if writeback_rows:
+                    fields['projectWritebackRunId'] = _run_id
                 return rec('say', role='executor', turn=turns, text=text[:20000], roleSummary=True,
                            truncated=len(text) > 20000, full_len=len(text), attempt_id=_execution_attempt_id, **fields)
 
             if reviewed:
-                final = review.publish(final, review_reason, lambda text: say(text, completionReview=review.review_id),
-                                       refresh_unsent=unmet or changed)
-            elif final.strip():
+                final = review.publish(final, review_reason or st, lambda text: say(text, completionReview=review.review_id),
+                                       refresh_unsent=bool(writeback_rows) or unmet or changed)
+            elif final.strip() and recovered_answer is None:
                 say(final.strip(), reviewNotes=audit_notes)
             if final:
                 msgs.append(Msg('assistant', content=final))
@@ -638,7 +675,7 @@ def run(task: str, provider, registry, verify, *,
         return False
 
     def forward_delta(kind, value):
-        if review is None or kind != 'text':
+        if kind != 'text' or (review is None and not hold_text):
             on_delta(kind, value)
 
     def pause_or_handoff(turn, why):
@@ -661,6 +698,23 @@ def run(task: str, provider, registry, verify, *,
     _run_permission_token = _TOOLS.set_call(dict(runId=_run_id,sessionId=Path(session.dir).name,
         tool="__run__",cwd=str(_pol.root))) if getattr(session,"dir",None) else None
     try:
+        if project_owner and resume_msgs:
+            saved = session.load()
+            if saved.get('projectWritebackRunId') == _run_id and saved.get('projectWriteback'):
+                # The filesystem outcome is final even if the process stopped between
+                # the receipt, answer and end event. Never replay project tools here.
+                writeback_rows = saved['projectWriteback']
+                owned = [e for e in session.events() if e.get('run_id') == _run_id]
+                boundary = saved.get('projectWritebackBoundary') or {}
+                recovered_answer = next((e for e in reversed(owned) if e.get('roleSummary')
+                                         and e.get('projectWritebackRunId') == _run_id), None)
+                end = next((e for e in reversed(owned) if e['act'] == 'end'), None)
+                if recovered_answer and end:
+                    return _finish(end['status'], end['turns'], actions, recovered_answer['text'],
+                                   saved.get('verify'), trace_path, trace, why=end.get('why', ''))
+                if not any(e['act'] == 'project_writeback' for e in owned):
+                    rec('project_writeback', results=writeback_rows)
+                return _done(boundary.get('status', 'error'), boundary.get('turns', 0), why=boundary.get('why', ''))
         if review and review.state and (publication := review.state.get('publication')):
             final, review_reason = publication['text'], publication['reason']
             return _done('success', session.load().get('turns', 0))
@@ -826,6 +880,7 @@ def run(task: str, provider, registry, verify, *,
             except Exception:
                 # 面板没数据是可以接受的；让这一轮任务因此失败不行。
                 pass
+            hold_text = bool(project_owner and (downloads or project_task_view.pending_changes(project_owner, _run_id)))
             public_stream = review_notes.PublicStream(forward_delta) if audit_enabled and on_delta else None
             try:
                 # ★ 流式只在「调用方给了 on_delta」且「provider 声明支持」时才走。
@@ -904,7 +959,8 @@ def run(task: str, provider, registry, verify, *,
                 if review and review.active:
                     return finish_review(turn, 'model_output_limit')
                 final = reply.text or ''
-                msgs.append(Msg('assistant', content=final))
+                if not hold_text:
+                    msgs.append(Msg('assistant', content=final))
                 rec('model_output_truncated', role='executor', text=final[:20000],
                     discardedToolCalls=len(reply.tool_calls or []))
                 return _done('budget', turn, why='模型输出被截断，未执行本次工具请求；保留已有内容')
@@ -1395,6 +1451,8 @@ def run(task: str, provider, registry, verify, *,
                     # used by audit, the work recorder and downstream consumers.
                     if isinstance(out, dict):
                         out = dict(out)
+                        if project_owner and _j['name'] == 'download_project_file' and _j['tool'] is not None:
+                            downloads.observe(_j['args'], out)
                     if _j["tool"] is None:
                         rec("tool_missing", tool=_j["name"])
                     else:
@@ -1633,7 +1691,8 @@ def run(task: str, provider, registry, verify, *,
                 if review.timed_out():
                     return finish_review(turn, 'deadline')
                 review_reason = 'final_reply'
-            if (reply.text or "").strip() and review_reason != 'final_reply':
+            buffered_final = bool(project_owner and (hold_text or project_task_view.pending_changes(project_owner, _run_id)))
+            if (reply.text or "").strip() and review_reason != 'final_reply' and not buffered_final:
                 _say_txt = reply.text.strip()
                 # ★ 不再截到 500 字。原来流式时能看到全文、事件里只有前 500 字，
                 #   于是"它说完了"和"我看到的"对不上 —— 人分不清是模型输出坏了
@@ -1647,7 +1706,7 @@ def run(task: str, provider, registry, verify, *,
             #   而事件流里明明有一条 say。这两种结论对人完全相反。
             #   "判据没通过"是结论问题，不是"它没说话"。
             final = reply.text or final
-            if review_reason != 'final_reply':
+            if review_reason != 'final_reply' and not buffered_final:
                 msgs.append(Msg("assistant", content=reply.text))
 
             if role_coordinator:
