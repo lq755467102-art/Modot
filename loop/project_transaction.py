@@ -10,6 +10,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 import uuid
 
 from . import exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
@@ -62,15 +63,15 @@ class View:
         self.path_guard = lambda name,write: None
         self.readonly = False
         self.parent = None
-        self.generation = 0
+        self.generation = record.get('generation', 0)
         self.verified = None
-        self.failed_checks = {}
-        self.latest_test = None
+        self.failed_checks = record.get('failedChecks', {})
+        self.latest_test = record.get('latestTest')
         self.verified_test = None
         self.undo_edits = {}
 
     @classmethod
-    def create(cls, store, project, task):
+    def create(cls, store, project, task, *, delivery=None):
         store, project = Path(store).absolute(), Path(project).absolute()
         store.mkdir(parents=True, exist_ok=True)
         if (project != project.resolve(strict=True) or store.resolve(strict=True) != store
@@ -86,6 +87,8 @@ class View:
             record = dict(version=1, task=task, project=str(project), rootKey=_key(project),
                           stageKey=_key(path), storeKey=_key(store), pid=os.getpid(), owner=owner,
                           phase='open', entries={}, applying=[])
+            if delivery is not None:
+                record.update(delivery=delivery, active=True, created=time.time())
             view = cls(store, store / (key + '.json'), record)
             try:
                 view.save()
@@ -102,7 +105,52 @@ class View:
         self.verified = None
 
     def save(self):
+        self.record['generation'] = self.generation
         W.atomic_json(self.marker, self.record)
+
+    @classmethod
+    def load(cls, store, ident):
+        if not re.fullmatch(r'[0-9a-f]{32}', ident):
+            raise W.Problem('invalid_draft', '草稿编号无效')
+        marker = store / (ident + '.json')
+        _ordinary(marker.lstat())
+        record = json.loads(marker.read_bytes())
+        view = cls(store, marker, record)
+        if (record['version'] != 1 or _key(store) != record['storeKey']
+                or _key(view.directory) != record['stageKey']):
+            raise _conflict('草稿目录已变化')
+        return view
+
+    def park(self):
+        with self.lock:
+            self.record.update(active=False, updated=time.time())
+            self.save()
+
+    def assign_owner(self, task):
+        owner = W.RT.identity(os.getpid())
+        if not owner or owner == 'unknown':
+            raise W.Problem('owner_unknown', '不能核对当前运行的进程身份', 503)
+        self.record.update(task=list(task), active=True, pid=os.getpid(), owner=owner)
+        self.save()
+
+    def check_checkout(self, current=None):
+        if _key(self.project) != self.record['rootKey']:
+            raise _conflict('项目目录已变化')
+        if current is not None:
+            saved = self.record['delivery']['checkout']
+            branch = saved['branch']
+            if (current['branch'] != branch or current['available'] != saved['available']
+                    or branch == '(detached)' and current != saved):
+                raise W.Problem('checkout_changed', '请切回这批改动所属的工作树和分支', 409)
+
+    def ensure_backup(self, entry):
+        if entry['before'] not in (None, 'directory'):
+            path = self._data(entry, 'before')
+            _ordinary(path.lstat())
+            with path.open('r+b') as backup:
+                if hashlib.file_digest(backup, 'sha256').hexdigest() != entry['before']:
+                    raise _conflict('无法核实回滚文件 ' + entry['name'])
+                os.fsync(backup.fileno())
 
     def _usable(self, write=False):
         self.guard()
@@ -213,7 +261,7 @@ class View:
                 return f.read(count)
 
     def _capacity(self, entries, extra=0):
-        if len(entries) > safe_executor.MAX_FILES:
+        if not self.record.get('delivery') and len(entries) > safe_executor.MAX_FILES:
             raise W.Problem('stage_capacity', '本轮修改文件数已达暂存上限', 413)
         file_publish.require_space(self.directory, extra, '暂存')
 
@@ -318,20 +366,28 @@ class View:
             if offset < 0:
                 raise ValueError('invalid offset')
             e = self._entry(self.normalize(name))
+            layout = e['kind'], e['size']
             with self._file(name, max(e['size'], offset + len(data))).open('r+b') as f:
                 f.seek(offset)
-                return f.write(data)
+                count = f.write(data)
+            if self.record.get('delivery') and (e['kind'], e['size']) != layout:
+                self.save()
+            return count
 
     def replace(self, name, data):
         with self.lock:
             self._usable(True)
             self._file(name, len(data)).write_bytes(data)
+            if self.record.get('delivery'):
+                self.save()
 
     def resize(self, name, size):
         with self.lock:
             self._usable(True)
             with self._file(name, size).open('r+b') as f:
                 f.truncate(size)
+            if self.record.get('delivery'):
+                self.save()
 
     def mkdir(self, name):
         with self.lock:
@@ -539,6 +595,8 @@ class View:
                 with self.pinned(e['name']) as dst:
                     if self._current(dst) != e['before']:
                         raise _conflict(e['name'])
+                if self.record.get('delivery'):
+                    self.ensure_backup(e)
                 changed.append(key)
             changed.sort(key=lambda k: (0, k.count('/'), k) if self.entries[k]['after'] == 'directory'
                          else (2, -k.count('/'), k) if self.entries[k]['before'] == 'directory' else (1, 0, k))
@@ -569,18 +627,85 @@ class View:
                 if plan and after:
                     after(plan)
                 live()
-                self.record['phase'] = 'published'
+                self.record.update(phase='published', active=False, published=time.time(),
+                                   publishedKeys=changed)
                 self.save()
             except BaseException:
                 self._rollback()
                 raise
             try:
-                self.discard()
+                if self.record.get('delivery') and plan:
+                    self.finish_publication()
+                else:
+                    self.discard()
             except (OSError, W.Problem):
                 # Publication is already durable. Recovery owns any leftover backups.
                 if self.record['phase'] != 'published':
                     raise
             return [e['name'] for e in plan]
+
+    def release_swaps(self):
+        for entry in self.entries.values():
+            if 'fileSwap' in entry:
+                with self.pinned(entry['name']) as target:
+                    file_publish.settle(entry, target, rollback=False)
+                del entry['fileSwap']
+                self.save()
+
+    def finish_publication(self):
+        """Keep the originals needed for rollback and release the staged candidates."""
+        self.release_swaps()
+        with staging._pin(staging._kernel(), self.directory) as (_, info):
+            if list(staging._identity(info)) != self.record['stageKey']:
+                raise _conflict('暂存目录')
+            for entry in self.entries.values():
+                path = self._data(entry)
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                _ordinary(info)
+                if stat.S_ISDIR(info.st_mode):
+                    path.rmdir()
+                else:
+                    path.unlink()
+
+    def revert(self, live, path_guard):
+        """Stage the inverse from verified originals, then use the same write journal."""
+        live()
+        self.check_checkout()
+        if self.record['phase'] != 'published' or not self.record.get('publishedKeys'):
+            raise W.Problem('rollback_unavailable', '这批改动没有可回滚版本', 409)
+        inverse = View.create(self.store, self.project, self.record['task'],
+                              delivery=dict(self.record['delivery'], reverts=self.marker.stem))
+        inverse.guard, inverse.path_guard = live, path_guard
+        try:
+            for key in reversed(self.record['publishedKeys']):
+                live()
+                entry = self.entries[key]
+                name, previous = entry['name'], entry['before']
+                current = inverse._entry(name)
+                if current['before'] != entry['after']:
+                    raise _conflict(name)
+                if previous is None:
+                    inverse.remove(name)
+                elif previous == 'directory':
+                    inverse.mkdir(name)
+                else:
+                    self.ensure_backup(entry)
+                    inverse._capacity(inverse.entries, entry['beforeSize'] - current['size'])
+                    target = inverse._file(name, entry['beforeSize'])
+                    with self._data(entry, 'before').open('rb') as src, target.open('wb') as dst:
+                        while block := src.read(file_publish.BLOCK):
+                            live()
+                            dst.write(block)
+                inverse.save()
+            paths = inverse.publish(live)
+            return inverse.marker.stem, paths
+        except BaseException:
+            if inverse.record['phase'] == 'open':
+                inverse.discard()
+            raise
 
     def discard(self):
         with self.lock:
@@ -589,10 +714,7 @@ class View:
             if self.record.get('mounts'):
                 raise _conflict('暂存卷仍被进程持有')
             if self.record['phase'] == 'published':
-                for e in self.entries.values():
-                    if 'fileSwap' in e:
-                        with self.pinned(e['name']) as dst:
-                            file_publish.settle(e, dst, rollback=False)
+                self.release_swaps()
             with staging._pin(staging._kernel(), self.store) as (_, info):
                 if list(staging._identity(info)) != self.record['storeKey'] or self.store.resolve() != self.store:
                     raise _conflict('暂存目录')
@@ -604,13 +726,14 @@ class View:
             self.record['phase'] = 'closed'
 
 
-def recover(store):
+def recover(store, *, ident=None):
     store = Path(store).absolute()
     if not store.is_dir() or store.resolve() != store:
         return []
     reclaimed = []
+    markers = store.glob('*.json') if ident is None else (store / (ident + '.json'),)
     with FileLock(store / 'registry.lock'):
-        for marker in store.glob('*.json'):
+        for marker in markers:
             if not re.fullmatch(r'[0-9a-f]{32}', marker.stem):
                 continue
             try:
@@ -643,6 +766,16 @@ def recover(store):
                         with FileLock(W.writer_lock_path(view.project)):
                             view._rollback()
                 elif record['phase'] not in ('open', 'published'):
+                    continue
+                delivery = record.get('delivery')
+                if delivery and (record['phase'] == 'published' or view.entries and not delivery.get('reverts')):
+                    if record['phase'] == 'published':
+                        view.finish_publication()
+                    elif record.get('active'):
+                        # A writer may have updated bytes immediately before it
+                        # crashed. Preserve them without reusing its test claim.
+                        view.changed()
+                    view.park()
                     continue
                 view.discard()
                 reclaimed.append(marker.stem)

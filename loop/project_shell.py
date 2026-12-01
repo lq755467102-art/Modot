@@ -219,7 +219,7 @@ class WorkspaceChanges:
         return dict(ok=True, applied=applied, changeId=change_id)
 
 
-def run(root, resource_id, argv, timeout=60, outside_reason=None):
+def run(root, resource_id, argv, timeout=None, outside_reason=None):
     from .project_task_view import action_gate
     with action_gate(resource_id):
         return _run(root, resource_id, argv, timeout, outside_reason)
@@ -227,8 +227,8 @@ def run(root, resource_id, argv, timeout=60, outside_reason=None):
 
 def _run(root, resource_id, argv, timeout, outside_reason):
     if (not isinstance(argv, list) or not argv or any(not isinstance(a,str) or "\0" in a for a in argv)
-            or type(timeout) is not int or not 1 <= timeout <= 120):
-        raise W.Problem("invalid_command", "请提供 argv 和 1–120 秒的超时")
+            or timeout is not None and (type(timeout) is not int or timeout < 1)):
+        raise W.Problem("invalid_command", "请提供 argv，指定超时时请使用正整数秒")
     thread, resource, ws, owner = C.context_resource(root, resource_id, "execute")
     if (not owner.get("nativeExecutor") or owner.get("role") != "executor" or
             any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "scheduledRun", "archived"))):
@@ -288,13 +288,13 @@ def _run(root, resource_id, argv, timeout, outside_reason):
                            expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
                            readonly_source=mode == "read-only", stage_material=sync.capture_base if sync else None,
                            retain_output=sync.collect if sync else None)
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if timeout is not None else None
         ident = process["id"]
         timed_out = False
         try:
             while W.process_record(ident)["state"] in {"starting","running","stopping"}:
                 live()
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     W.stop_process(ident)
                     timed_out = True
                     break

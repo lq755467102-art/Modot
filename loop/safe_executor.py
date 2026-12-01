@@ -535,42 +535,14 @@ def _delete_profile(name):
     return api.DeleteAppContainerProfile(name)
 
 
-class Output:
-    def __init__(self, stream, owner):
-        self.stream, self.owner, self.used = stream, owner, 0
-
-    def read1(self, size=65536):
-        chunk = self.stream.read1(min(max(1,size),32*1024*1024-self.used+1))
-        self.used += len(chunk)
-        if self.used > 32*1024*1024:
-            self.owner.outputLimited = True
-            self.owner.kill()
-            return b""
-        return chunk
-
-    def read(self, size=-1):
-        if size >= 0:
-            return self.read1(size)
-        chunks = []
-        while True:
-            chunk = self.read1()
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-
-    def close(self):
-        self.stream.close()
-
-
 # `sandbox_windows.launch` 返回原进程和进程族句柄，由此对象持有。
 # `workspace_lease` 管理验证目录复用，`retained_output` 只记录收集结果，退出与清理分别确认。
 class Process:
-    def __init__(self, native, family, base, name, out, err, time_limit=120, stdin=None, *, defer_cleanup=False,
+    def __init__(self, native, family, base, name, out, err, time_limit=None, stdin=None, *, defer_cleanup=False,
                  retain_output=None, workspace_lease=None, project_mount=None):
         self.native, self.family, self.base, self.name = native, family, base, name
         self.pid, self.stdin = native.pid, stdin
-        self.stdout, self.stderr = Output(out,self), Output(err,self)
-        self.outputLimited = False
+        self.stdout, self.stderr = out, err
         self.returncode = None
         self._lock = threading.RLock()
         self._closed = False
@@ -585,9 +557,10 @@ class Process:
         self.exited = None
         self.cleaned = None
         self.startup_timings = {}
-        self._deadline = threading.Timer(time_limit, self.kill)
-        self._deadline.daemon = True
-        self._deadline.start()
+        self._deadline = threading.Timer(time_limit, self.kill) if time_limit is not None else None
+        if self._deadline:
+            self._deadline.daemon = True
+            self._deadline.start()
         self.isolation = "appcontainer-project-overlay" if project_mount else "appcontainer-task-copy"
 
     def poll(self):
@@ -627,7 +600,8 @@ class Process:
             if self._closed:
                 return
             self.family.close()
-            self._deadline.cancel()
+            if self._deadline:
+                self._deadline.cancel()
             self._closed = True
             self.native._k_close()
             self.exited = time.monotonic()
@@ -888,7 +862,7 @@ def _prepare_source(root, target, lease, *, source_revision, readonly_source, tr
     return direct
 
 
-def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=120, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None):
+def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None):
     """Start an actual Windows AppContainer or fail before any user code runs."""
     if os.name != "nt":
         raise W.Problem("sandbox_unavailable", "此平台尚无已验证隔离执行器，未降级执行", 503)
@@ -1036,6 +1010,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                     PATH=os.pathsep.join(map(str, [*runtime_paths, Path(os.environ.get("SystemRoot","C:/Windows"))/"System32"])))
         if preparation is not None:
             safe["MODOT_TEST_ENV"] = str(preparation)
+        if mount and mount.output_name:
+            safe["MODOT_TASK_OUTPUT"] = str(target / mount.output_name)
         if dsh_probe:
             # This profile is used only by the offline SDK diagnostic, never a
             # model-facing execution path or arbitrary environment passthrough.
@@ -1064,6 +1040,9 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             sourceMode=('readonly_overlay' if readonly_source else 'project_overlay') if mount else ('readonly' if readonly_source else 'writable_copy'),
             memoryLimitBytes=applied_memory,
             writableDirectories=[str(scratch), str(target/'.harness-check')] if readonly_source else [str(scratch), str(target)])
+        if safe.get('MODOT_TASK_OUTPUT'):
+            result.execution_environment['taskOutputDirectory'] = safe['MODOT_TASK_OUTPUT']
+            result.execution_environment['writableDirectories'].append(safe['MODOT_TASK_OUTPUT'])
         if staged_node:
             result.execution_environment['nodeTestWorkers'] = 'native; older libuv uses a separate process per named test file with inherited output'
         if python_command:
@@ -1093,39 +1072,6 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             except Exception:
                 result.kill()
         threading.Thread(target=reap, daemon=True).start()
-        def disk_watch():
-            while result.poll() is None:
-                try:
-                    protected = bool(lease and lease.get('preparedSource'))
-                    total = lease.get('protectedBytes', 0) if protected else 0
-                    count = lease.get('protectedFiles', 0) if protected else 0
-                    pending = [scratch, *([preparation] if preparation is not None else [])]
-                    if mount is None:
-                        pending.append(target / '.harness-check' if protected else target)
-                    while pending and result.poll() is None:
-                        try:
-                            with os.scandir(pending.pop()) as entries:
-                                for entry in entries:
-                                    try:
-                                        info = entry.stat(follow_symlinks=False)
-                                    except FileNotFoundError:
-                                        continue
-                                    if (stat.S_ISDIR(info.st_mode) and not
-                                            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                                        pending.append(entry.path)
-                                    else:
-                                        count += 1
-                                        total += info.st_size
-                                        if total > MAX_BYTES or count > MAX_FILES:
-                                            result.kill()
-                                            return
-                        except FileNotFoundError:
-                            continue
-                except OSError:
-                    result.kill()
-                    return
-                time.sleep(.5)
-        threading.Thread(target=disk_watch,daemon=True).start()
         return result
     except Exception as error:
         runtime_preparation.close()

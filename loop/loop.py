@@ -350,6 +350,12 @@ def run(task: str, provider, registry, verify, *,
         if saved.get('run_id') == _run_id and saved.get('status') in {'success', 'paused', 'budget', 'needs_human', 'error'}:
             return _finish(saved['status'], saved.get('turns', 0), actions, saved.get('final', ''),
                            saved.get('verify'), trace_path, trace, why=saved.get('why') or '')
+    resumed_drafts = (project_task_view.resume(execution_core.root, project_owner, _run_id,
+                      getattr(session, 'task_input', None), should_stop) if project_owner else [])
+    if resumed_drafts:
+        from .working_context import append_update
+
+        append_update(msgs, 'project-drafts', json.dumps(resumed_drafts, ensure_ascii=False))
 
     def _done(st, turns, why=""):
         """统一出口：先把状态存档，再走原来的 _finish。
@@ -366,7 +372,8 @@ def run(task: str, provider, registry, verify, *,
             st, why = "paused", "收到停止请求，保留已确认的进度和回执"
         settlement = None
         if st == 'success' and review and review.active and not review.state.get('publication'):
-            settlement = review.wait_for_checks(getattr(session, 'task_input', None))
+            settlement = (review.wait_for_checks(getattr(session, 'task_input', None))
+                          if not (project_owner and project_task_view.pending_changes(project_owner, _run_id)) else None)
             if settlement:
                 rec('completion_review_wait', **settlement)
                 if (settlement['reason'] == 'stopped' or (_stop_step and _stop_step())
@@ -407,7 +414,8 @@ def run(task: str, provider, registry, verify, *,
                         rec("say", role="executor", text=note, attempt_id=_execution_attempt_id)
                         final = (final + "\n\n" + note).strip()
                         msgs.append(Msg("assistant", content=note))
-                if summary["status"] == "unknown" or any(row["status"] == "unknown" for row in summary["resources"]):
+                if not project_owner and (summary["status"] == "unknown"
+                        or any(row["status"] == "unknown" for row in summary["resources"])):
                     st, why = "paused", "检查或工作区版本尚未核实，保留进度"
                 rec("executor_verification", **summary)
                 if role_coordinator:
@@ -458,8 +466,8 @@ def run(task: str, provider, registry, verify, *,
                 final = closing_text(last_verify, settlement) + '\n\n' + final
 
         if project_owner and writeback_rows is None:
-            write_status = 'unverified' if st == 'success' and unmet else st
-            writeback_rows = project_task_view.settle(project_owner, _run_id, write_status, downloads=downloads)
+            writeback_rows = project_task_view.settle(project_owner, _run_id, st, downloads=downloads)
+            writeback_rows.extend(v for v in resumed_drafts if v['state'] == 'retained')
             if writeback_rows:
                 session.save(projectWriteback=writeback_rows, projectWritebackRunId=_run_id,
                              projectWritebackBoundary=dict(status=st, turns=turns, why=why))
@@ -1686,11 +1694,14 @@ def run(task: str, provider, registry, verify, *,
                     return _done("paused", turn, why="收到停止请求，保留检查回执")
                 if _CORRECTIONS.deliver(session, msgs, _run_id, turn):
                     continue
-                if prepare_final_review(turn, reply.text or ''):
-                    continue
-                if review.timed_out():
-                    return finish_review(turn, 'deadline')
-                review_reason = 'final_reply'
+                if project_owner and project_task_view.pending_changes(project_owner, _run_id):
+                    rec('completion_review', status='skipped', reason='项目写回不等待收尾检查')
+                else:
+                    if prepare_final_review(turn, reply.text or ''):
+                        continue
+                    if review.timed_out():
+                        return finish_review(turn, 'deadline')
+                    review_reason = 'final_reply'
             buffered_final = bool(project_owner and (hold_text or project_task_view.pending_changes(project_owner, _run_id)))
             if (reply.text or "").strip() and review_reason != 'final_reply' and not buffered_final:
                 _say_txt = reply.text.strip()
@@ -1753,7 +1764,7 @@ def run(task: str, provider, registry, verify, *,
             # ★ 判据本身不可信 ⇒ 立刻找人，**不让它继续"努力达标"**。
             #   这时候它达的标可能是错的（契约被人改过 / 压根没锁）。
             #   让它接着跑，等于让它朝一个没人认可的目标越走越远。
-            if not v.get("ok") and v.get("blocked"):
+            if not project_owner and not v.get("ok") and v.get("blocked"):
                 rec("blocked", reason=str(v.get("reason") or "")[:300])
                 return _done("needs_human", turn,
                              why="判据本身不可信，要人处理（不是 agent 能解决的）：\n%s"

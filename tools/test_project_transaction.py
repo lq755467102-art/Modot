@@ -102,6 +102,34 @@ class ProjectTransactions(ConversationFixture, unittest.TestCase):
         self.assertFalse((self.project / "b.txt").exists())
         v.discard()
 
+    def test_interrupted_managed_writeback_restores_originals_and_keeps_draft(self):
+        script = """import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from loop.project_transaction import View
+store, root = Path(sys.argv[2]), Path(sys.argv[3])
+view = View.create(store, root, ['chat', 'run', 'resource'], delivery={'taskId': 'task'})
+view.replace('source.txt', b'candidate')
+view.write('a.txt', 0, b'mounted bytes')
+print(view.marker.stem, flush=True)
+view.publish(lambda: os._exit(33) if (root / 'a.txt').is_file() else None)
+"""
+        run = subprocess.run([sys.executable, '-I', '-B', '-c', script,
+                              str(Path(__file__).resolve().parents[1]), str(self.store), str(self.project)],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 33, run.stderr)
+        self.assertEqual((self.project / 'a.txt').read_bytes(), b'mounted bytes')
+        other = self.view('other')
+        other.replace('other.txt', b'unrelated')
+        transactions.recover(self.store)
+        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertFalse((self.project / 'a.txt').exists())
+        paused = transactions.View.load(self.store, run.stdout.strip())
+        self.assertEqual((paused.record['phase'], paused.record['active']), ('open', False))
+        self.assertEqual(paused.read('source.txt', 0, 20), b'candidate')
+        self.assertEqual(paused.read('a.txt', 0, 20), b'mounted bytes')
+        self.assertEqual(other.read('other.txt', 0, 20), b'unrelated')
+
     def test_crash_during_publish_rolls_back_only_its_own_changes(self):
         live = self.view("other")
         live.replace("other.txt", b"other candidate")

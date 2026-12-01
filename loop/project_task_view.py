@@ -2,12 +2,15 @@
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
+import os
+import sqlite3
 import threading
 from pathlib import Path
 from uuid import uuid4
 
 from . import baseline, code_service as C, permissions, project_transaction, workbench as W
-from .tools import current_call, current_stop
+from .filelock import FileLock
+from .tools import current_call, current_stop, reset_call, set_call
 
 _lock = threading.RLock()
 _views = {}
@@ -35,6 +38,53 @@ def check_scope(session, resource):
 
 def store():
     return W.home() / 'project-write-stages'
+
+
+def recorded(session):
+    directory = store()
+    for marker in directory.glob('*.json'):
+        try:
+            view = project_transaction.View.load(directory, marker.stem)
+        except (W.Problem, OSError, ValueError, KeyError, TypeError):
+            continue
+        if view.record.get('delivery', {}).get('conversationId') == session:
+            yield view
+
+
+def owned(view):
+    record = view.record
+    return record.get('active') and W.RT.identity(record['pid']) in (record['owner'], 'unknown')
+
+
+def _resume_candidates(session, task):
+    return (v for v in recorded(session) if v.record['phase'] in ('open', 'publishing')
+            and v.record['delivery']['taskId'] == task and not v.record['delivery'].get('reverts'))
+
+
+def _claim(project, key, delivery):
+    directory = store()
+    # Serialize discovery of a draft with creation, while leaving the recovery
+    # registry lock free during construction of a new view.
+    with FileLock(directory / 'claim.lock'):
+        candidates = [v for v in _resume_candidates(key[0], delivery['taskId'])
+                      if v.record['delivery']['resourceId'] == key[2] and v.project == project]
+        if candidates:
+            candidate = max(candidates, key=lambda v: v.record.get('updated', v.record['created']))
+            ident = candidate.marker.stem
+            if candidate.record.get('active') and not owned(candidate):
+                project_transaction.recover(directory, ident=ident)
+            with FileLock(directory / 'registry.lock'):
+                try:
+                    view = project_transaction.View.load(directory, ident)
+                except FileNotFoundError:
+                    view = None  # Recovery can release an empty view.
+                if view is not None:
+                    if (view.record['phase'] != 'open' or owned(view) or view.record.get('mounts')):
+                        raise W.Problem('draft_busy', '上次写回尚未恢复或草稿仍在使用，请在草稿与产物中核对', 409)
+                    view.check_checkout(delivery['checkout'])
+                    view.assign_owner(key)
+                    return view
+        return project_transaction.View.create(directory, project, list(key), delivery=delivery)
 
 
 def action_gate(resource):
@@ -70,7 +120,7 @@ def check_state(ws, view, *, fingerprint_folder=True):
     return dict(state, revision=view.revision(), folderObservation=True)
 
 
-def for_action(root, thread, resource, ws, source, capability):
+def for_action(root, thread, resource, ws, source, capability, *, stop=None):
     key = thread['id'], source.get('runId'), resource['id']
     if not source.get('nativeExecutor') or not key[1]:
         return None
@@ -81,11 +131,16 @@ def for_action(root, thread, resource, ws, source, capability):
         if v is not None:
             v.guard()
             return v
-        v = project_transaction.View.create(store(), Path(ws['path']), list(key))
+        checkout = W.file_workspace_state(ws)
+        delivery = dict(conversationId=key[0], taskId=source.get('logicalTaskId') or key[1],
+                        resourceId=key[2], workspaceId=ws['id'], checkout=checkout)
         revision = permissions.profile(thread['id'])['revision']
+        v = (_claim(Path(ws['path']), key, delivery) if active is None else
+             project_transaction.View.create(store(), Path(ws['path']), list(key)))
+        v.output_scope = delivery
         captured = copy_context()
-        stop = current_stop()
-        v.checkout = W.file_workspace_state(ws)
+        stop = stop or current_stop()
+        v.checkout = checkout
         def access(need):
             if (stop and stop()) or permissions.profile(key[0])['revision'] != revision:
                 raise W.Problem('approval_revoked', '任务已停止或本轮的权限已变化', 403)
@@ -96,14 +151,41 @@ def for_action(root, thread, resource, ws, source, capability):
         def publish_guard():
             captured.copy().run(access, 'write')
             state = W.file_workspace_state(ws)
-            if state != v.checkout or state.get('protected') or state.get('branch') == '(detached)':
-                raise W.Problem('protected_checkout', '工作树或分支已变化，暂存未写回', 409)
+            if state != v.checkout:
+                raise W.Problem('checkout_changed', '工作树或分支已变化，未写回，草稿已保留', 409)
             W.guard_workspace_writer(v.project, C.RuntimeView(), exclude_thread=thread['id'])
         v.publish_guard = publish_guard
         v.path_guard = lambda name, write: baseline.hit('write' if write else 'read', v.project / name, root=v.project)
         v.metadata = thread, resource, ws, source
         views[key] = v
         return v
+
+
+def resume(root, session, run, task, stop):
+    if not task or task.get('kind') == 'new':
+        return []
+    views = list(_resume_candidates(session, task['id']))
+    if not views:
+        return []
+    resumed = []
+    source = dict(sessionId=session, runId=run, role='executor', nativeExecutor=True,
+                  logicalTaskId=task['id'], demandRevision=task['revision'])
+    token = set_call(source)
+    try:
+        for view in views:
+            rid = view.record['delivery']['resourceId']
+            try:
+                thread, resource, ws, _ = C.context_resource(root, rid)
+                if Path(ws['path']) != view.project:
+                    raise W.Problem('checkout_changed', '目前选择的目录与草稿所属目录不同', 409)
+                active = for_action(root, thread, resource, ws, source, None, stop=stop)
+                resumed.append(dict(draftId=active.marker.stem, resourceId=rid, state='resumed'))
+            except (W.Problem, OSError, ValueError) as error:
+                resumed.append(dict(draftId=view.marker.stem, resourceId=rid, state='retained',
+                                    reason=str(getattr(error, 'message', error))))
+    finally:
+        reset_call(token)
+    return resumed
 
 
 def disposable(v):
@@ -153,6 +235,10 @@ def note_check(v, process, report, *, passed, check_key, revision=None, exit_cod
                 v.verified = test['revision']
                 v.verified_test = test
                 v.last_check = process
+        if v.record.get('delivery'):
+            v.record['latestTest'] = v.latest_test
+            v.record['failedChecks'] = v.failed_checks
+            v.save()
 
 
 def _publish(v):
@@ -164,22 +250,34 @@ def _publish(v):
         if names:
             operation = dict(id=uuid4().hex, operation='write', source=source,
                              branch=v.checkout.get('branch'), target=dict(relative_paths=names))
-            receipt['changeId'] = change_history.prepare(thread['id'], resource, ws, operation,
-                                                         check=v.publish_guard, targets_only=True)
+            try:
+                receipt['changeId'] = change_history.prepare(thread['id'], resource, ws, operation,
+                                                             check=v.publish_guard, targets_only=True)
+            except (OSError, W.Problem, sqlite3.Error):
+                # The durable per-file originals in this transaction are the
+                # rollback source. Optional diff history cannot veto writeback.
+                receipt['historyUnavailable'] = True
     def finish(plan):
-        if receipt:
+        if receipt.get('changeId'):
             verified = [dict(path=e['name'], before=e['before'], after=e['after']) for e in plan
                         if 'directory' not in (e['before'], e['after'])]
-            change_history.finish(thread['id'], receipt['changeId'], ws, verified=verified)
+            try:
+                change_history.finish(thread['id'], receipt['changeId'], ws, verified=verified)
+            except (OSError, W.Problem, sqlite3.Error):
+                receipt['historyUnavailable'] = True
     try:
         applied = v.publish(v.publish_guard, prepare, finish)
     except BaseException:
-        if receipt:
+        if receipt.get('changeId'):
             change_history.mark_unknown(thread['id'], receipt['changeId'])
         raise
-    if v.record['phase'] == 'published':
+    if any('fileSwap' in entry for entry in v.entries.values()):
         receipt['cleanupPending'] = True
-    return dict(state='published', paths=applied, verificationProcess=v.last_check, **receipt)
+    if v.record.get('delivery'):
+        receipt['rollbackId'] = v.marker.stem
+    if v.verified == v.revision() and v.verified_test:
+        receipt['verificationProcess'] = v.verified_test['processId']
+    return dict(state='published', paths=applied, **receipt)
 
 
 def settle(session, run, status, *, downloads=None):
@@ -188,7 +286,7 @@ def settle(session, run, status, *, downloads=None):
     # Its owner must finish recording the actual result before publishing or discarding this view.
     for job in check_sessions.owned_jobs():
         if (job.context['sessionId'], job.context['runId']) == (session, run):
-            if status != 'success':
+            if status != 'success' or pending_changes(session, run):
                 job.cancel.set()
             job.done.wait()
     outcomes = []
@@ -202,6 +300,14 @@ def settle(session, run, status, *, downloads=None):
         outcome = dict(resourceId=key[2], revision=v.revision())
         try:
             paths = list(v.changes())
+            if paths and status != 'success':
+                # The run's stop flag may already be set. Parking never writes
+                # to the checkout and does not require a live execution grant.
+                outcome.update(state='retained', draftId=v.marker.stem,
+                               reason=('等待用户回答，改动已保留为草稿' if status == 'needs_human'
+                                       else '本轮未正常收尾，改动已保留为草稿'))
+                outcomes.append(outcome)
+                continue
             if not paths and not v.generation:
                 # A transfer can fail before staging any bytes. Only query read access
                 # to decide whether to name its target; there is no writeback here.
@@ -225,17 +331,9 @@ def settle(session, run, status, *, downloads=None):
                     outcomes.append(outcome)
                 continue
             outcome.update(paths=paths, test=v.latest_test or dict(state='not_run'))
-            if status == 'success' and v.verified == v.revision():
-                outcome.update(_publish(v), test=v.verified_test)
-            else:
-                if v.failed_checks:
-                    outcome['blockingTest'] = next(reversed(v.failed_checks.values()))
-                reason = ('当前版本的必验项尚未确认' if status == 'unverified' else
-                          '本轮未成功结束' if status != 'success' else
-                          '仍有失败输出或测试未复验通过' if v.failed_checks else
-                          '测试后暂存版本已变化' if v.latest_test and v.latest_test['revision'] != v.revision() else
-                          '当前暂存版本尚无可核验的通过报告')
-                outcome.update(state='discarded', reason=reason)
+            if v.failed_checks:
+                outcome['failedTest'] = next(reversed(v.failed_checks.values()))
+            outcome.update(_publish(v))
             if downloads:
                 downloads.add_transfers(outcome, v.entries)
             outcomes.append(outcome)
@@ -244,7 +342,11 @@ def settle(session, run, status, *, downloads=None):
                 readable.discard(key[2])
                 outcome = dict(resourceId=key[2])
             state = 'unknown' if v.record['phase'] == 'publishing' else 'withheld'
-            outcome.update(state=state, reason=str(getattr(exc,'message',exc)))
+            code = getattr(exc, 'code', 'write_permission_denied' if isinstance(exc, PermissionError) else 'writeback_failed')
+            outcome.update(state=state, draftId=v.marker.stem, code=code,
+                           reason=str(getattr(exc,'message',exc)))
+            if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
+                outcome['nextStep'] = f'请核对 {v.project} 的会话写入授权或 Windows 文件权限，获得许可后可写回草稿。'
             if downloads and key[2] in readable:
                 downloads.add_transfers(outcome, v.entries)
             outcomes.append(outcome)
@@ -265,8 +367,11 @@ def settle(session, run, status, *, downloads=None):
                                 value['state'] = path_result['state'] = 'completed' if completed else 'failed'
                                 path_result['staged'] = False
                                 W.atomic_json(path, value)
-                if v.record['phase'] == 'open' and not v.record.get('mounts'):
-                    v.discard()
+                if v.record['phase'] == 'open':
+                    if v.record.get('delivery') and (v.record.get('mounts') or outcome.get('state') in {'retained', 'withheld'}):
+                        v.park()
+                    elif not v.record.get('mounts'):
+                        v.discard()
             except (OSError, ValueError, W.Problem):
                 # Cleanup/restore bookkeeping can be retried. Never erase an observed checkout outcome.
                 if outcomes and outcomes[-1].get('resourceId') == key[2]:

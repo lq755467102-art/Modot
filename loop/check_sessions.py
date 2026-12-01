@@ -189,7 +189,7 @@ def _preparation_key(root, context, args, binding=None):
         environment = C.check_environment_observation()
         if environment is None:
             return None
-        options = dict(timeout=30, purpose='acceptance', writable_copy=False,
+        options = dict(timeout=None, purpose='acceptance', writable_copy=False,
                        capture_changes=False, expected_revision=None)
         options.update(args)
         options['directory'] = C.check_directory(thread, resource['id'], ws, options)
@@ -383,9 +383,9 @@ class Job:
             if self.working_directory is not None:
                 args['directory'] = self.working_directory
             rid = args.pop('resource_id', None)
-            requested = args.get('timeout', 30)
+            requested = args.get('timeout')
             remaining = remaining_time(self.context)
-            if remaining is not None and type(requested) is int and 1 <= requested <= 120:
+            if remaining is not None and type(requested) is int and requested >= 1:
                 args['timeout'] = min(requested, max(1, math.ceil(remaining)))
             from . import project_task_view
             with project_task_view.check_scope(ident, rid):

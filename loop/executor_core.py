@@ -116,7 +116,8 @@ class ExecutorCore:
         if check:
             check.description = ('在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或powershell.exe -Command，'
                 '临时Python传script，复跑旧脚本传script_operation_id=旧operationId。同条件在途检查可共用一个操作。'
-                '默认源码只读，临时文件用TEMP或.harness-check；writable_copy仅允许改隔离副本。'
+                '默认源码只读。需要留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT；一次性中间文件用 TEMP。'
+                'writable_copy 只改检查用副本。检查结果只记录，不决定草稿能否写回。'
                 '返回进程/输出/退出码和源版本，不推断任务完成。普通调用省略expected_revision；'
                 '长检查可先返回starting/operationId或running/processId。可继续独立工作；只等结果时按回执readOutput调用read_check_output有界等待。'
                 '指定版本用Git项目projectRevision或普通目录checkRevision。capture_changes需要Git基线和写入授权。')
@@ -167,18 +168,26 @@ class ExecutorCore:
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
         if has_checkout:
+            from . import project_work
+
+            registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录和临时产物。'
+                '终端用 MODOT_TASK_OUTPUT 访问当前项目的临时产物；用户也可在「草稿与产物」中打开和管理。',
+                dict(type='object', properties={}, additionalProperties=False),
+                lambda: project_work.listing(self.session.dir.name, root=self.root),
+                zone='offflow', kind='read', readonly=True))
             registry.add(Tool('download_project_file',
                 '通过宿主网络将公开 HTTP(S) 文件下载到用户指定的项目目标。工具自行暂存和清理，'
-                '终端在同一相对路径验证完整文件，验证通过后才写回原件。联网沿用聊天框权限。',
+                '下载成功后暂存完整文件。任务正常收尾且可回滚时写回。联网沿用聊天框权限。',
                 dict(type='object', properties=dict(resource_id=string, url=string,
                      relative_path=dict(type='string', description='最终交付的项目相对路径，含文件名。用户给了目标就使用该路径，网址中的文件名可以不同。'),
-                     replace_existing=dict(type='boolean', description='用户明确要求覆盖已有目标时填 true。工具负责保留原件直到验证通过。'),
+                      replace_existing=dict(type='boolean', description='用户明确要求覆盖已有目标时填 true。写回时保留原版以便回滚。'),
                      expected_sha256=string),
                      required=['resource_id','url','relative_path'], additionalProperties=False),
                 lambda **args: project_download.run(self.root, **args), zone='offflow', kind='write'))
-        registry.add(Tool('run_project_shell', '运行项目终端命令。三档均从本轮视图读取项目，终端及子进程与编辑工具共享暂存。用已有测试验证改动；回执区分命令退出与测试结果。本轮成功结束后才写回已验证的文件。下载单个网络文件用 download_project_file，查看仓库用 inspect_git_repository，克隆用 workspace 组的导入工具。项目命令及子进程使用同一隔离范围。',
+        registry.add(Tool('run_project_shell', '运行项目终端命令。三档共享当前任务的暂存文件。需要保留的日志和构建产物用 MODOT_TASK_OUTPUT，'
+            '它们可在「草稿与产物」管理。省略 timeout 就没有固定时限。正常收尾、具备写权限且可回滚时写回，检查结果照实报告。',
             dict(type='object', properties=dict(resource_id=dict(type='string'),
-                 argv=dict(type='array',items=dict(type='string')),timeout=dict(type='integer',minimum=1,maximum=120),
+                 argv=dict(type='array',items=dict(type='string')),timeout=dict(type='integer',minimum=1),
                  outside_reason=dict(type='string',description='兼容原调用参数，本轮项目终端始终使用项目暂存视图。')),required=['resource_id','argv'],additionalProperties=False),
             lambda **args: project_shell.run(self.root, **args), zone='offflow', kind='exec'))
         registry.add(Tool("inspect_git_repository",
@@ -297,7 +306,7 @@ class ExecutorCore:
         advertised = set(registry.names())
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
-            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','download_project_file',
+            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','download_project_file','inspect_project_work',
             'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
             'read_local_file','get_account_balance',
             'record_working_summary','read_task_requirements',
@@ -387,7 +396,9 @@ class ExecutorCore:
                 '日志用原process_id和after/query定点读取，不为读日志重跑；环境未变可复用目录。'
                 '\n用图说明流程或分支时，优先在答复正文写 Markdown 的 ```mermaid 围栏，首行使用 flowchart TD，'
                 '节点文字用双引号括住。用户明确要求 PNG 等图片文件时，按要求生成图片成果。'
-                '普通任务直接引用自动回执，不必创建要求或手工登记覆盖。最终答复可结束运行，结束不表示验收通过。')
+                 '正常收尾自动尝试写回可回滚的改动，失败、未执行或未确认的检查只作为结果报告。'
+                 '停止或等待用户时保留草稿。最终答复应区分写回状态、测试覆盖和下一步。'
+                 '若工具拒绝写入或执行，告知被拒绝的目标、回执说明的原因及所需权限。')
         if self.vision_available:
             text += ('\n需要精确转写图片中的文字（区分大小写、标点和顺序）时，优先调用 transcribe_image。'
                      '如果源文件需先渲染，就先生成清晰图片再转写。根据工具返回的正文完成用户要求的交付。')

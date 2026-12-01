@@ -2,6 +2,7 @@
 
 import ctypes as C
 from ctypes import wintypes as T
+import errno
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -103,7 +104,8 @@ def _status(error):
         return 0xc0000103
     if isinstance(error, IsADirectoryError):
         return 0xc00000ba
-    if isinstance(error, W.Problem) and error.code == 'stage_capacity':
+    if ((isinstance(error, W.Problem) and error.code == 'stage_capacity')
+            or isinstance(error, OSError) and (error.errno == errno.ENOSPC or getattr(error, 'winerror', None) in (39, 112))):
         return 0xc000007f
     return 0xc0000022
 
@@ -137,7 +139,7 @@ class CommandScratch:
         self.root = parent / ('c' + uuid4().hex[:12])
         self.root.mkdir()
         self.key = _key(self.root)
-        self.sizes = {}
+        self.output = None
 
     def normalize(self, name):
         from .project_transaction import _check_path
@@ -147,6 +149,11 @@ class CommandScratch:
         if not name:
             return self.root
         parts = self.normalize(name).split('/')
+        if parts[0].casefold() == 'output' and self.output:
+            target = W.file_path_from_root(self.output, '/'.join(parts[1:]))
+            if target != self.output.joinpath(*parts[1:]):
+                raise PermissionError('临时产物目录不跟随重解析点')
+            return target
         if parts[0].casefold() != 'material':
             raise PermissionError(name)
         return self.root.joinpath('.harness-check', *parts[1:])
@@ -165,32 +172,32 @@ class CommandScratch:
             f.seek(offset)
             return f.read(count)
 
-    def _size(self, name, value):
-        from .safe_executor import MAX_BYTES, MAX_FILES
-        if (len(self.sizes) >= MAX_FILES and name not in self.sizes
-                or sum(self.sizes.values()) - self.sizes.get(name, 0) + value > MAX_BYTES):
-            raise W.Problem('stage_capacity', '命令临时产物超过额度', 413)
-        self.sizes[name] = value
-
     def write(self, name, offset, data):
-        self._size(name, max(self.sizes.get(name, 0), offset + len(data)))
         with self.path(name).open('r+b') as f:
             f.seek(offset)
             return f.write(data)
 
     def replace(self, name, data):
-        self._size(name, len(data))
         self.path(name).write_bytes(data)
 
     def resize(self, name, size):
-        self._size(name, size)
         with self.path(name).open('r+b') as f:
             f.truncate(size)
 
     def remove(self, name):
         p = self.path(name)
+        if p == self.output:
+            raise PermissionError('请在草稿与产物中清理任务产物目录')
         p.rmdir() if p.is_dir() else p.unlink()
-        self.sizes.pop(name, None)
+
+    def move(self, old, new, replace):
+        source, target = self.path(old), self.path(new)
+        if self.output in (source, target):
+            raise PermissionError('任务产物根目录不可移动')
+        if replace:
+            source.replace(target)
+        else:
+            source.rename(target)
 
     def discard(self):
         from . import repository_staging as staging
@@ -204,8 +211,14 @@ class Mount:
         self.readonly = readonly
         self.excluded = frozenset(name.casefold() for name in excluded)
         self.material = None
+        self.output_name = None
         if scratch is not None:
             self.material = CommandScratch(view.directory)
+            from .project_work import output_directory
+
+            self.material.output = output_directory(view)
+            if self.material.output:
+                self.output_name = '.modot-output-' + self.material.output.name
         self.lib = _driver()
         self.security = _descriptor(sandbox_sid)
         self.options, self.ops, self.handle = Options(), Operations(), P()
@@ -277,6 +290,8 @@ class Mount:
                 raise FileNotFoundError(name)
             if self.material and first.casefold() == '.harness-check':
                 return self.material, 'material' + slash + tail
+            if self.output_name and first.casefold() == self.output_name:
+                return self.material, 'output' + slash + tail
             return self.view, name
 
         def writable(name):
@@ -356,6 +371,8 @@ class Mount:
         @bind('flush', U32, w, f)
         def flush(raw, fi):
             self.view._usable()
+            if self.view.record.get('delivery'):
+                self.view.save()
 
         @bind('info', U32, w, PTR(ByHandle), f)
         def info(raw, output, fi):
@@ -373,6 +390,8 @@ class Mount:
             children = storage.list(local)
             if not name and self.material and 'material' in self.material.list():
                 children.append('.harness-check')
+            if not name and self.output_name:
+                children.append(self.output_name)
             for child in children:
                 try:
                     child_store, path = mapping((name + '/' if name else '') + child)
@@ -436,14 +455,17 @@ class Mount:
                     raise FileExistsError(new)
             except FileNotFoundError:
                 pass
-            info = storage.info(old)
-            if stat.S_ISDIR(info.st_mode):
-                return 0xc00000bb  # Directory tree moves need a subtree journal.
-            if info.st_size > 512 * 1024 * 1024:
-                return 0xc000007f
-            data = storage.read(old, 0, info.st_size)
-            storage.replace(new, data)
-            storage.remove(old)
+            if storage is self.material:
+                storage.move(old, new, replace)
+            else:
+                info = storage.info(old)
+                if stat.S_ISDIR(info.st_mode):
+                    return 0xc00000bb  # A checkout tree move needs a subtree journal.
+                if info.st_size > 512 * 1024 * 1024:
+                    return 0xc000007f
+                data = storage.read(old, 0, info.st_size)
+                storage.replace(new, data)
+                storage.remove(old)
             for context, name in self.open_names.items():
                 if name.casefold() == old_name.casefold():
                     self.open_names[context] = new_name

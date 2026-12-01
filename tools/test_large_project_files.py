@@ -44,6 +44,21 @@ class LargeProjectFiles(ConversationFixture, unittest.TestCase):
             if view.record['phase']=='open':
                 view.discard()
 
+    def test_managed_rollback_uses_only_the_saved_original(self):
+        view = tx.View.create(self.store, self.project, ['chat', 'run', 'resource'],
+                              delivery={'taskId': 'task'})
+        previous = view.download_base('asset.bin')
+        view.receive_file('asset.bin', previous, (self.candidate,), lambda: None)
+        self.assertEqual(view.publish(lambda: None), ['asset.bin'])
+        self.assertEqual(self.target.read_bytes(), self.candidate)
+        self.assertEqual(list(view.directory.glob('*.upper')), [])
+        self.assertEqual(len(list(view.directory.glob('*.before'))), 1)
+        loaded = tx.View.load(self.store, view.marker.stem)
+        rollback_id, paths = loaded.revert(lambda: None, lambda path, write: False)
+        self.assertEqual(paths, ['asset.bin'])
+        self.assertNotEqual(rollback_id, view.marker.stem)
+        self.assertEqual(self.target.read_bytes(), self.original)
+
     def test_low_space_keeps_old_bytes_and_cleans_attempt_files(self):
         from loop import project_file_publish as publish
         view = tx.View.create(self.store, self.project, 'low')

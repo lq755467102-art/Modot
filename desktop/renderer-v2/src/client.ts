@@ -22,6 +22,7 @@ declare global {
       openOAuth: (url:string) => Promise<void>;
       management: (command:Record<string,unknown>)=>Promise<any>;
       browser: (command: Record<string, unknown>) => Promise<any>;
+      openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;
       linkedFileAction: (selection: Pick<LinkedWorkroomFile, "conversationId" | "resourceId" | "scopeRevision" | "path" | "absolutePath"> & {
         action:"open" | "choose" | "reveal" | "save"; line?:number;
       }) => Promise<{cancelled?:boolean;path?:string}>;

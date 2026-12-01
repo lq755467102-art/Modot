@@ -218,6 +218,7 @@
     "loop/project_mount.py",
     "loop/project_shell.py",
     "loop/project_task_view.py",
+    "loop/project_work.py",
     "loop/project_delivery.py",
     "loop/project_download.py",
     "loop/project_file_publish.py",
