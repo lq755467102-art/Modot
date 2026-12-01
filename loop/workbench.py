@@ -2267,7 +2267,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
                     data["threads"][item["id"]]["forkOf"] = fork_origin
                 owner = data.get('projects', {}).get(pid, {})
                 root = owner.get('resources', {}).get(owner.get('folderResourceId'), {})
-                ids = [root['id']] if root.get('kind') == 'code' and root.get('permission') == 'read' else []
+                ids = [root['id']] if root.get('kind') == 'code' else []
                 if own:
                     data['threads'][item['id']]['workResource'] = own
                     ids.append(own['id'])

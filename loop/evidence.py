@@ -38,6 +38,7 @@ def impact(result):
             "code",
             "path",
             "readKind",
+            "readBytes",
             "written",
             "edited",
             "operationId",

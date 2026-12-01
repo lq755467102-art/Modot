@@ -181,7 +181,7 @@ export function Settings({
   async function changePolicy(value: string) {
     const current = policy.data?.permissions;
     if (!current || (current.mode === value && current.sandboxMode !== "read-only")) return;
-    if (value === "full" && !window.confirm(t("为新会话默认开启完全访问权限？新会话的终端将能访问本机文件和互联网。"))) return;
+    if (value === "full" && !window.confirm(t("为新会话默认开启完全访问权限？本机文件和联网免常规审批，项目改动按文件暂存。系统关键位置禁止写入。"))) return;
     try {
       const result = await api("/api/v2/permissions", {mode:value, expectedRevision:current.revision, confirm:value === "full"});
       onPolicy(result.mode);

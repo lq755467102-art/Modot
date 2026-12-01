@@ -265,7 +265,7 @@ obj(
 )
 obj(
     "ProjectCheckoutAccess",
-    "resourceId permissionAt",
+    "resourceId",
     resourceId=S,
     permissionAt={"type": ["number", "null"]},
 )

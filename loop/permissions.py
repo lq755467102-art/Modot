@@ -69,12 +69,9 @@ def _read_profile(p):
         if any(k not in SANDBOX or type(v) is not int or not 0 < v <= row["revision"]
                for k, v in row.get("sandboxCeilings", {}).items()):
             raise ValueError("invalid shell revocations")
-        # Old installations configured review and host execution separately. Never
-        # promote either half of an incomplete full-access grant during upgrade.
-        if row["mode"] == "full" and row["sandboxMode"] != "danger-full-access":
-            row["mode"] = "ask"
-        if row["mode"] != "full" and row["sandboxMode"] == "danger-full-access":
-            row["sandboxMode"] = DEFAULT_SANDBOX
+        # The chat selector is authoritative, including profiles from older releases.
+        # A stale, separately stored sandbox setting must not silently demote it.
+        row['sandboxMode'] = 'danger-full-access' if row['mode'] == 'full' else DEFAULT_SANDBOX
         return row
     except (ValueError, KeyError, TypeError, OSError) as e:
         raise W.Problem("security_unavailable", "权限配置损坏，未执行；请修复后重试", 503) from e
@@ -294,6 +291,15 @@ def _sandbox_ceiling(run, now):
     choices.extend(mode for mode, revision in now.get("sandboxCeilings", {}).items()
                    if run["revision"] < revision)
     return min(choices, key=SANDBOX.__getitem__)
+
+
+def run_sandbox(run_id, session_id):
+    """Advertise host capabilities under the same frozen ceiling used at invocation."""
+    active = profile(session_id)
+    if not run_id:
+        return DEFAULT_SANDBOX
+    run = freeze(run_id, session_id)
+    return DEFAULT_SANDBOX if run.get('stopped') else _sandbox_ceiling(run, active)
 
 
 def effective_sandbox():

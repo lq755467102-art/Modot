@@ -5,6 +5,7 @@ import { useUiLanguage } from "./UiLanguage";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
 import { chooseFolderProject } from './projectFolder';
+import { usePermissionRequests } from './PermissionReview';
 import type { Project, ConversationScope as Scope } from "./generated";
 export function ProjectScope({
   conversationId,
@@ -18,6 +19,7 @@ export function ProjectScope({
   onBusyChange: (value: boolean) => void;
 }) {
   const {t} = useUiLanguage();
+  const permissions = usePermissionRequests(true, conversationId);
   const [kind, setKind] = useState("documents"),
     [busy, setBusy] = useState(false);
   const projects = useQuery<{ projects: Project[] }>({
@@ -70,7 +72,7 @@ export function ProjectScope({
           value={scope.data?.projectId || ""}
           onChange={(e) => {const p=projects.data?.projects.find(p=>p.id===e.target.value);
             const root=p?.resources[p.folderResourceId||''];
-            void run(() => bind(p?.id||null,root?.permission==='read'?[root.id]:[]));}}
+            void run(() => bind(p?.id||null,root?[root.id]:[]));}}
         >
           <option value="">独立对话</option>
           {projects.data?.projects.map((p) => (
@@ -119,13 +121,14 @@ export function ProjectScope({
             const active = scope.data?.resources.find(item => (item.worktreeOf || item.id) === r.id);
             const primary = r.id === project.folderResourceId;
             const inherits = !!active && scope.data?.checkoutAccess?.resourceId === active.id;
+            const presetDriven = primary || permissions.data?.mode === "full";
             return <div key={r.id}>
               <label>
                 <input
                   type="checkbox"
                   disabled={
                     busy ||
-                    (r.permission !== "read" &&
+                    (!presetDriven && r.permission !== "read" &&
                       !selectedIds.includes(r.id))
                   }
                   checked={selectedIds.includes(r.id)}
@@ -141,12 +144,12 @@ export function ProjectScope({
                   }
                 />
                 {t("在本会话使用 {name}", {name: r.name})} · {t(r.kind === "code" ? "代码" : "资料")} ·{" "}
-                {inherits ? t("读写和运行随会话权限档") :
-                  r.permission !== "read" ? t("尚未授权") : primary && !active ? t("尚未选入本会话") : t(r.write && r.execute ? "目录允许读取、修改和运行" :
+                {inherits || presetDriven && active ? t("读写和运行随会话权限档") :
+                  primary && !active ? t("尚未选入本会话") : !presetDriven && r.permission !== "read" ? t("尚未授权") : t(r.write && r.execute ? "目录允许读取、修改和运行" :
                     r.write ? "目录允许读取和修改" : r.execute ? "目录允许读取和运行" : "目录仅允许读取")}
               </label>
               <small>{active?.path || r.path}</small>
-              {r.kind === "code" && r.permission === "read" && !primary && (
+              {r.kind === "code" && r.permission === "read" && !presetDriven && (
                 <details><summary>{t("目录权限")}</summary>
                   <label>
                     <input
@@ -193,7 +196,7 @@ export function ProjectScope({
                   </small>
                 </details>
               )}
-              <button
+              {!presetDriven && <button
                 disabled={busy}
                 onClick={() =>
                   run(() =>
@@ -211,10 +214,8 @@ export function ProjectScope({
                   )
                 }
               >
-                {primary
-                  ? t(r.permission === "read" ? "撤销项目访问" : "按会话权限档允许访问项目")
-                  : t(r.permission === "read" ? "撤销读取" : "允许读取此目录")}
-              </button>
+                {t(r.permission === "read" ? "撤销读取" : "允许读取此目录")}
+              </button>}
             </div>;
           })}
         </>

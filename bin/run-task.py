@@ -1302,7 +1302,7 @@ def main(argv=None) -> int:
             if _native_l0:
                 _sys, _prompt_fragments, _task_agent, _task_parts = _entry.prepare(
                     reg, _sys, a.system or '', _task_input, _resume_msgs, _task_agent,
-                    _task_parts, _contract_dir)
+                    _task_parts, _contract_dir, provider=prov)
             else:
                 _sys, _task_agent, _task_parts = _entry.prepare(reg, _sys, _task_agent, _task_parts,
                     _resume_msgs, _followup_msg, _display, _intr, _contract_dir, recent_dialogue)

@@ -35,7 +35,7 @@ class ExecutorCore:
     def save(self):
         self.session.save(executorWork=self.state)
 
-    def install(self, registry):
+    def install(self, registry, *, provider=None):
         from .memory_providers import acquire
         lease = next((getattr(registry.get(name), 'memory_provider', None) for name in registry.names()
                       if getattr(registry.get(name), 'memory_provider', None)), None)
@@ -157,6 +157,11 @@ class ExecutorCore:
         check_environments = C.adapter(self.root, 'check_environments')
         from . import project_download, project_shell
         thread = W.registry()["threads"].get(self.session.dir.name, {})
+        if project_download.accepts_thread(thread):
+            from . import account_balance, local_file_access, permissions
+            if permissions.run_sandbox(self.session.run_id, self.session.dir.name) == 'danger-full-access':
+                local_file_access.install(registry, self.session)
+            account_balance.install(registry, self.session, provider)
         has_checkout = project_download.accepts_thread(thread) and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
@@ -294,6 +299,7 @@ class ExecutorCore:
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
             'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','download_project_file',
             'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
+            'read_local_file','get_account_balance',
             'record_working_summary','read_task_requirements',
         }
         if local_skills:
@@ -366,6 +372,8 @@ class ExecutorCore:
         required = any(row.get('required') and row.get('logicalTaskId') in {None, self.task.get('id')} for row in rows)
         text = ('\n从用户原话、原文档/调用或fixture取验证输入，串到实际输出；别名与输出标识分开。'
                 '查看项目原图用 read_image，传相对路径；生成投影或裁切时加 view。附件和目录列表用 read_project_resource。'
+                '项目资料入口仅接受资料内相对路径；越界回执只说明该入口的范围。项目外普通路径可用本轮列出的本机读取工具。'
+                '查账户余额用本轮的账户专用工具；没有可用入口时说明原因，指向服务商控制台。勿索取、复制或展示密钥。'
                 '用户要求把读到的文字、数值或机器格式写入指定文件时，文件只写目标内容；来源、解释和不确定项放在答复或回执中。'
                 '沿既有兼容分支扩展，新要求优先；自建预期冲突时先核对依据，不用新实现反过来定义需求。'
                 '返回约定不明先读定义/调用示例，必要时短探查确认，勿连续猜。'

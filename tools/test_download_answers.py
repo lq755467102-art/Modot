@@ -122,12 +122,13 @@ class DownloadAnswers(unittest.TestCase):
         self.assertIn('5 字节', public)
         self.assertIn('后续', public)
 
-    def test_revoked_checkout_does_not_disclose_previous_download(self):
+    def test_legacy_primary_directory_switch_does_not_hide_download_receipt(self):
         self.transfer('existing.txt', b'old private material')
         self.case.grant(self.case.rid, 'none')
         rows, public, request = self.settle()
-        self.assertNotIn('downloads', request['resources'][0])
-        self.assertNotIn('existing.txt', public)
+        self.assertEqual(request['resources'][0]['downloads'][0]['bytes'], len(b'old private material'))
+        self.assertEqual(request['resources'][0]['state'], 'discarded')
+        self.assertIn('existing.txt', public)
         self.assertEqual((self.case.folder/'existing.txt').read_bytes(), b'original')
 
     def test_unrelated_check_does_not_replace_initial_blocker(self):

@@ -49,7 +49,7 @@ def for_request(session, body, *, reuse=True):
     from . import projects, workbench as W
     from .subtasks import validate_child
 
-    calls, rows = {}, []
+    calls, rows, replacements = {}, [], {}
     for i, msg in enumerate(body['messages']):
         batch = msg.get('tool_calls') or []
         if batch:
@@ -76,7 +76,7 @@ def for_request(session, body, *, reuse=True):
             continue
         if isinstance(args.get('resource_id'), str):
             rows.append((i, group, count, name, args['resource_id'], value, ref))
-    if not rows:
+    if not rows and not replacements:
         return body
     ident = Path(session.dir).name
     try:
@@ -89,7 +89,7 @@ def for_request(session, body, *, reuse=True):
     except W.Problem:
         readable = set()
 
-    replacements, listings, duplicates, write_batches = {}, {}, {}, {}
+    listings, duplicates, write_batches = {}, {}, {}
     for i, group, count, name, resource, value, ref in rows:
         out = None
         if resource not in readable:

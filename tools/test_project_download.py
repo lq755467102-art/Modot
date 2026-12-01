@@ -84,14 +84,14 @@ class ProjectDownloads(unittest.TestCase):
             self.assertEqual((self.case.folder / "existing.txt").read_text(), "original")
             self.assertFalse((self.case.folder / "remote.bin").exists())
 
-    def test_revocation_midstream_discards_partial_overwrite(self):
+    def test_chat_mode_change_midstream_discards_partial_overwrite(self):
         with self.running("full") as (session, root):
             def stream(url, check, check_length=None):
                 yield b"x" * 32768
                 view = project_task_view.lookup(session, self.case.rid)
                 self.assertEqual(view.read("existing.txt", 0, 80), b"original")
                 self.assertTrue(any(p.stat().st_size for p in view.directory.glob("*.incoming")))
-                self.case.grant(self.case.rid, "none")
+                permissions.change_preset(dict(mode="ask", expectedRevision=permissions.profile(session)["revision"]), session)
                 yield b"trailing bytes"
             with patch.object(project_download, "download_chunks", stream), self.assertRaises(W.Problem):
                 project_download.run(root, self.case.rid, "https://files.example.org/a", "existing.txt", True)

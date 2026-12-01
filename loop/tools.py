@@ -393,6 +393,10 @@ def describe(name: str, args: dict) -> str:
 
     if name == "read_project_resource":
         return "读取项目资料" + ("：" + leaf(a["path"]) if a.get("path") else "")
+    if name == "read_local_file":
+        return "查看本机路径：" + leaf(a.get("local_path"))
+    if name == "get_account_balance":
+        return "查询 DeepSeek 账户余额"
     if name == "download_project_file":
         return "下载项目文件：" + leaf(a.get("relative_path"))
     if name in {"write_project_file", "edit_project_file"}:
