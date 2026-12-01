@@ -402,7 +402,9 @@ class Policy:
 
         if kind == "read":
             if p and not self.inside(p):
-                return False, "读工作目录外的文件（%s）—— 这一档只允许读工作目录内" % p
+                if tool in {"read_project_resource", "inspect_code", "search_project_code", "read_image"}:
+                    return False, "此项目资料工具只接受资料目录内的相对路径；所给路径超出此入口范围。"
+                return False, "此工具只接受工作目录内的读取路径。"
             return True, ""
 
         if kind in {"output", "lifecycle"}:

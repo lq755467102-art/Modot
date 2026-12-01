@@ -1162,7 +1162,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   async function changePolicy(value: PermissionMode) {
     const owner = selected;
     const draftOwner = inputOwner;
-    if (!savedPermission || (value === "full" && !window.confirm(t("为这条会话开启完全访问权限？终端将以你的 Windows 身份访问本机文件和互联网。")))) return;
+    if (!savedPermission || (value === "full" && !window.confirm(t("为这条会话开启完全访问权限？本机文件和联网免常规审批，项目改动按文件暂存。系统关键位置禁止写入。")))) return;
     if (!owner) {
       saveSetup(draftOwner, {...setup, permissionMode: value});
       return;

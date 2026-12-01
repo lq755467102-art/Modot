@@ -100,6 +100,10 @@ def _exact() -> dict[str, dict]:
         put(root / ".harness" / "mem-audit.jsonl", "selfpower", "记忆改动的审计表", W)
         put(root / "api-token", "creds", "本机接口的钥匙", WD)
     put(P.token_file(), "creds", "本机接口的钥匙", WD)
+    from . import models
+    put(models.path(), "creds", "模型账户凭据由宿主管理", WD)
+    if configured := os.environ.get("HARNESS_CREDS"):
+        put(configured, "creds", "模型账户凭据由宿主管理", WD)
     from . import grants as G
 
     put(G.path(), "creds", "一次性许可表（能写就能自己批条子）", WD)

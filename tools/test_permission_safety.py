@@ -54,9 +54,10 @@ class PermissionSafety(unittest.TestCase):
     def test_default_does_not_migrate_legacy_trusted(self):
         self.assertEqual(P.profile()["mode"],"ask")
 
-    def test_old_full_approval_never_enables_the_host_terminal(self):
+    def test_old_full_selector_keeps_its_selected_mode_without_a_second_sandbox_switch(self):
         (P.directory() / "profile.json").write_text(json.dumps({"mode":"full", "revision":5}))
-        self.assertEqual(P.effective_sandbox(), "workspace-write")
+        self.assertEqual(P.effective_sandbox(), "danger-full-access")
+        self.assertEqual(P.profile()["mode"], "full")
         for value in ("danger-full-access", ["not-a-mode"]):
             with self.assertRaises(W.Problem):
                 P.route("POST", [], dict(sandboxMode=value, expectedRevision=5))
@@ -69,7 +70,7 @@ class PermissionSafety(unittest.TestCase):
         self.mode("full")
         self.assertEqual(P.effective_sandbox(), "workspace-write")
 
-    def test_legacy_mixed_modes_never_upgrade_and_new_defaults_are_independent(self):
+    def test_chat_selector_overrides_stale_sandbox_field_and_defaults_are_independent(self):
         name = self.owner["sessionId"]
         path = P.directory() / "profile.json"
         path.write_text(json.dumps(dict(mode="auto", sandboxMode="danger-full-access", revision=8)))
@@ -79,7 +80,7 @@ class PermissionSafety(unittest.TestCase):
             self.assertEqual(P.profile(name)["mode"], "auto")
             self.assertEqual(P.new_chat_profile({})["mode"], "full")
             path.write_text(json.dumps(dict(mode="ask", sandboxMode="read-only", revision=8)))
-            self.assertEqual(P.profile(name)["sandboxMode"], "read-only")
+            self.assertEqual(P.profile(name)["sandboxMode"], "workspace-write")
             P.change_preset(dict(mode="ask", expectedRevision=8), name)
             self.assertEqual(P.profile(name)["sandboxMode"], "workspace-write")
             self.assertEqual(P.default_profile()["mode"], "full")

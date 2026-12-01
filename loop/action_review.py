@@ -19,7 +19,7 @@ REPLAY_TOOLS = {
     "read_selected_evidence", "read_context_history",
 }
 SCOPED_OUTPUT_TOOLS = CODE_TOOLS | REPLAY_TOOLS | {
-    "read_code_history", "read_project_resource", "read_artifact", "record_delivery_evidence",
+    "read_code_history", "read_project_resource", "read_artifact", "read_local_file", "record_delivery_evidence",
 }
 CONFLICT_ERRORS = {
     "磁盘文件已改变，请比较后重试", "文件已存在，未覆盖",
@@ -105,6 +105,9 @@ def scoped_read_restricted(ident, action):
     """Check a retained read against its original target without reading live bytes."""
     tool = action.get("tool")
     try:
+        if tool == "read_local_file":
+            # These are past observations in this conversation, not directory grants.
+            return False
         image = (action.get("impact") or {}).get("imageView")
         if image and (image.get("source") or {}).get("resourceId"):
             from .image_evidence import authorize
@@ -165,7 +168,7 @@ def graph(ident, action, offset):
         # original evidence entry is the authoritative place to inspect them.
         return dict(files=[], nextOffset=None, restricted=True, conflict=False,
                     reason="回查结果请从原始证据入口查看。")
-    if tool in {"read_code_history", "read_project_resource", "read_artifact"} or ((action.get("impact") or {}).get("imageView", {}).get("source") or {}).get("resourceId"):
+    if tool in {"read_code_history", "read_project_resource", "read_artifact", "read_local_file"} or ((action.get("impact") or {}).get("imageView", {}).get("source") or {}).get("resourceId"):
         return dict(files=[], nextOffset=None, restricted=scoped_read_restricted(ident, action), conflict=False)
     if tool not in CODE_TOOLS and not rid:
         return dict(files=[], nextOffset=None, restricted=False, conflict=False)

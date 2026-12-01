@@ -76,23 +76,21 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
         self.assertFalse(stored["write"])
         self.assertFalse(stored["execute"])
 
-    def test_revocation_and_regrant_do_not_reactivate_frozen_checkout(self):
-        ident = self.chat("full")
-        self.start(ident)
-        with self.owner(ident) as root:
-            code_service.context_resource(root, self.rid, "execute")
-            self.grant(self.rid, "none")
-            for capability in (None, "write", "execute"):
-                with self.assertRaises(W.Problem):
-                    code_service.context_resource(root, self.rid, capability)
-            self.grant(self.rid, "read")
-            for capability in (None, "write", "execute"):
-                with self.assertRaises(W.Problem):
-                    code_service.context_resource(root, self.rid, capability)
-            self.assertNotIn(self.rid, projects.history_read_resources(ident))
-        self.assertEqual(self.start(ident), "workspace")
-        with self.owner(ident) as root:
-            code_service.context_resource(root, self.rid, "write")
+    def test_legacy_primary_directory_switch_cannot_override_any_preset(self):
+        for mode in ('ask', 'auto', 'full'):
+            with self.subTest(mode=mode):
+                W.change_registry(lambda db: db['projects'][self.pid]['resources'][self.rid].update(
+                    permission='none', permissionAt=123, write=False, execute=False))
+                ident = self.chat(mode)
+                self.assertEqual(self.start(ident), 'workspace')
+                with self.owner(ident) as root:
+                    before = projects.scope(ident)['revision']
+                    for legacy in ('none', 'read'):
+                        self.grant(self.rid, legacy)
+                        for capability in (None, 'write', 'execute'):
+                            code_service.context_resource(root, self.rid, capability)
+                        self.assertEqual(projects.scope(ident)['revision'], before)
+                        self.assertIn(self.rid, projects.history_read_resources(ident))
 
     def test_only_selected_checkout_inherits_and_additional_directory_keeps_explicit_grants(self):
         ident = self.chat()
@@ -120,8 +118,7 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
             with self.assertRaises(W.Problem):
                 code_service.context_resource(root, other, "write")
             self.grant(self.rid, "none")
-            with self.assertRaises(W.Problem):
-                code_service.context_resource(root, binding["id"], "execute")
+            code_service.context_resource(root, binding["id"], "execute")
             code_service.context_resource(root, other, "execute")
 
     def test_old_snapshot_only_acquires_access_on_a_new_run(self):
@@ -149,10 +146,12 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
             code_service.context_resource(root, self.rid, "write")
 
     def test_archiving_keeps_authorized_history_readable_without_inheriting_writes(self):
+        W.change_registry(lambda db: db['projects'][self.pid]['resources'][self.rid].update(permission='none'))
         ident = self.chat()
         self.start(ident)
         W.change_registry(lambda db: db["threads"][ident].update(archived=True))
         self.assertIn(self.rid, projects.history_read_resources(ident))
+        self.assertIsNotNone(projects.retained_code(ident, self.rid))
         with self.owner(ident) as root:
             code_service.context_resource(root, self.rid)
             with self.assertRaises(W.Problem):

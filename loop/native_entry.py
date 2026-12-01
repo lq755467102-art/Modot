@@ -19,7 +19,7 @@ class NativeEntry:
         self.core = None
 
     def prepare(self, registry, system, base_system, task_input, messages,
-                task_agent, task_parts, contract_dir):
+                task_agent, task_parts, contract_dir, *, provider=None):
         brief = agreement_context(str(contract_dir)) if contract_dir else ''
         if brief:
             if messages:
@@ -29,7 +29,7 @@ class NativeEntry:
                 task_parts.append(('agreement', brief))
         from .executor_core import ExecutorCore
         self.core = ExecutorCore(self.session, self.root, stop=self.stop)
-        self.core.install(registry)
+        self.core.install(registry, provider=provider)
         if self.delegated:
             from .subtasks import adapt_registry
             adapt_registry(registry, self.session.dir.name)

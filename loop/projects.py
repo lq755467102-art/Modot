@@ -83,6 +83,8 @@ def retained_code(ident, resource_id):
     resource = code_checkout(thread, resource_id, historical=True)
     if not resource and resource_id in thread.get("resourceIds", []):
         resource = project(thread["projectId"])["resources"].get(resource_id)
+    if resource:
+        resource = _preset_resources(thread, project(thread['projectId']), {resource_id:resource})[resource_id]
     if resource and resource["kind"] == "code" and resource["permission"] == "read":
         if scheduled := thread.get("scheduledRun"):
             from .scheduled_execution import scoped_resource
@@ -103,6 +105,29 @@ def scope(ident):
     return _scope(conversation(ident))
 
 
+def _preset_resources(thread, owner, available):
+    """Directory flags from old clients do not override the current chat preset."""
+    from .project_download import accepts_thread
+    from .permissions import profile
+
+    if not accepts_thread(dict(thread, archived=False)):
+        return available
+    full = profile(thread["id"])["mode"] == "full"
+    primary = (owner or {}).get("folderResourceId")
+    result = {}
+    for key, resource in available.items():
+        main = (resource.get("worktreeOf") or resource["id"]) == primary
+        if resource["kind"] != "attachment" and (main or full):
+            resource = dict(resource, permission="read")
+            resource.pop("permissionAt", None)
+            if resource['kind'] == 'code' and thread.get('archived'):
+                resource.update(write=False, execute=False)
+            elif full and not main and resource["kind"] == "code":
+                resource.update(write=True, execute=True)
+        result[key] = resource
+    return result
+
+
 def _scope(t):
     p = project(t["projectId"]) if t.get("projectId") else None
     selected = t.get("resourceIds", [])
@@ -114,6 +139,7 @@ def _scope(t):
         checkout = code_checkout(t, binding["id"])
         if checkout:
             available[origin] = checkout
+    available = _preset_resources(t, p, available)
     scheduled = t.get("scheduledRun")
     if scheduled:
         from .scheduled_execution import scoped_resource
@@ -126,6 +152,8 @@ def _scope(t):
         if not binding.get("used") or origin not in selected or origin not in available:
             continue
         item = (p or {}).get("resources", {}).get(origin) if binding.get("active") else code_checkout(t, binding["id"], historical=True)
+        if item:
+            item = _preset_resources(t, p, {origin:item})[origin]
         if item and scheduled:
             item = scoped_resource(scheduled, t.get("projectId"), item)
         if item and item["permission"] == "read":
@@ -192,14 +220,15 @@ def _checkout_access(thread, resources, folder_id):
     from .permissions import profile
 
     if profile(thread["id"])["sandboxMode"] != "read-only":
-        return dict(resourceId=root["id"], permissionAt=root.get("permissionAt"))
+        return dict(resourceId=root["id"])
     return None
 
 
 def checkout_grant_changed(scope, resource):
-    """A later grant for the same folder cannot revive an earlier run."""
+    """Honor legacy additional-scope records, without reviving a primary-directory gate."""
     frozen = (scope.get("lastRun") or {}).get("checkoutAccess")
-    return bool(frozen and frozen["resourceId"] == resource["id"]
+    return bool(frozen and "permissionAt" in frozen and frozen["resourceId"] == resource["id"]
+                and scope.get('checkoutAccess', {}).get('resourceId') != resource['id']
                 and frozen.get("permissionAt") != resource.get("permissionAt"))
 
 
@@ -207,10 +236,11 @@ def run_code_permissions(scope, resource, captured, *, inherit_checkout=False):
     """Combine explicitly granted capabilities with the current, frozen preset grant."""
     planned = scope.get("checkoutAccess")
     frozen = (scope.get("lastRun") or {}).get("checkoutAccess")
-    if frozen and frozen["resourceId"] == resource["id"] and frozen != planned:
+    same_checkout = bool(frozen and planned and frozen['resourceId'] == planned['resourceId'])
+    if frozen and frozen["resourceId"] == resource["id"] and not same_checkout:
         return dict(write=False, execute=False)
     inherited = bool(inherit_checkout and planned and planned["resourceId"] == resource["id"]
-                     and frozen == planned)
+                     and same_checkout)
     return {
         key: inherited or bool(resource.get(key) and captured.get(key))
         for key in ("write", "execute")
@@ -298,6 +328,8 @@ def set_scope(ident, body, sv):
         )
         if not r and own and own['id'] == ident_r:
             r = own
+        if r:
+            r = _preset_resources(t, p, {ident_r: r})[ident_r]
         if not r or r["permission"] != "read":
             raise W.Problem("resource_denied", "资料未获读取授权或不属于此项目", 403)
     def update(data):
@@ -937,8 +969,12 @@ def route(method, parts, body, sv=None):
             owner = data["projects"][p["id"]]
             r = owner["resources"][parts[3]]
             primary = r["id"] == owner.get("folderResourceId")
-            # Older clients may still send write/execute for the primary folder.
-            # Only additional directories have independent capability switches.
+            # The selected primary folder has no separate revoke/write/execute switch.
+            # Keep old API callers harmless; the chat preset owns these capabilities.
+            if primary:
+                return dict(r, permission='read')
+            # Additional directories in a full-access chat also derive their capabilities
+            # at use time; legacy records remain readable by older clients.
             for capability in ("write", "execute"):
                 if capability in body and type(body[capability]) is not bool:
                     raise W.Problem("invalid_permission", "权限值必须是布尔值")
@@ -952,8 +988,6 @@ def route(method, parts, body, sv=None):
                     r[capability] = body[capability]
                 if value == "none":
                     r[capability] = False
-            if primary and value == r.get("permission"):
-                return r
             r.update(
                 permission=value, permissionAt=time.time(), permissionSource="user"
             )

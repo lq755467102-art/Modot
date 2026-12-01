@@ -7,7 +7,7 @@ import { UiIcon } from "./UiIcon";
 export const permissionOptions = [
   ["ask", "请求批准", "编辑外部文件和使用互联网时始终询问", "hand"],
   ["auto", "帮我批准", "仅对检测到的风险操作请求批准", "terminal"],
-  ["full", "完全访问权限", "可不受限制地访问互联网和你电脑上的任何文件", "shield"],
+  ["full", "完全访问权限", "可访问本机文件并执行普通操作，联网免常规审批。项目改动按文件暂存，系统关键位置禁止写入。", "shield"],
 ] as const;
 export type PermissionMode = typeof permissionOptions[number][0];
 
