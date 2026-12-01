@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke("workbench:open-preview", selection),
     browser: (command) => ipcRenderer.invoke("workbench:browser",command),
     linkedFileAction: selection => ipcRenderer.invoke("workbench:linked-file-action",selection),
+    openProjectOutput: selection => ipcRenderer.invoke("workbench:open-project-output",selection),
     openIDE: (workspaceId, path, line) =>
       ipcRenderer.invoke("workbench:open-ide", { workspaceId, path, line }),
     management: command=>ipcRenderer.invoke("workbench:management",command),

@@ -123,7 +123,7 @@ class OverlayActions(unittest.TestCase):
             self.assertEqual((receipt['state'], receipt['paths']), ('unchanged', []))
             self.assertFalse((self.folder / 'trial.txt').exists())
 
-    def test_failed_child_and_bare_zero_do_not_publish(self):
+    def test_exit_status_does_not_decide_writeback(self):
         for mode in ('fail','exit-zero'):
             with self.subTest(mode=mode), self.case.owner(self.chat) as root:
                 fn = mode+'.txt'
@@ -132,5 +132,6 @@ class OverlayActions(unittest.TestCase):
                 result = project_shell.run(root,self.rid,['python','-c',command])
                 self.assertEqual(result['exitCode'],1 if mode=='fail' else 0,result)
                 outcome = views.settle(self.chat,current_call()['runId'],'success')
-                self.assertEqual(outcome[0]['state'],'discarded',outcome)
-                self.assertFalse((self.folder/fn).exists())
+                self.assertEqual(outcome[0]['state'],'published',outcome)
+                self.assertEqual(outcome[0]['test']['exitCode'], result['exitCode'])
+                self.assertEqual((self.folder/fn).read_text(), 'pending')

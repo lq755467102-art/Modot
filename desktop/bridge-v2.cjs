@@ -154,7 +154,8 @@ module.exports = function install({
           port,
           path: route,
           method,
-          timeout: method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
+          timeout: method==='POST' && /\/project-work\/(drafts|rollbacks|outputs)\/[0-9a-f]{32}$/.test(route) ? 0
+            : method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
             ? 15*60*1000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(route.split('?')[0]) ? 45000 : 20000,
           headers: {
             "X-Harness-Token": readToken(),
@@ -464,6 +465,20 @@ module.exports = function install({
   ipcMain.handle('workbench:linked-file-action',(event,selection)=>{
     origin(event);
     return linkedFileAction(selection);
+  });
+  ipcMain.handle('workbench:open-project-output',async(event,selection)=>{
+    origin(event);
+    const {conversationId,id}=selection||{};
+    if(typeof conversationId!=='string'||! /^[A-Za-z0-9._-]{1,100}$/.test(conversationId)||
+       typeof id!=='string'||! /^[0-9a-f]{32}$/.test(id))throw Error('临时产物来源无效');
+    const result=await request({path:'/api/v2/conversations/threads/'+encodeURIComponent(conversationId)+'/project-work/outputs/'+id});
+    if(result.status!==200)throw Error(result.body.error||'无法打开临时产物目录');
+    const expected=path.join(fs.realpathSync(dataRoot),'runs','workbench','project-task-outputs',id);
+    const directory=result.body.directory;
+    if(typeof directory!=='string'||path.relative(expected,fs.realpathSync(directory))!=='')
+      throw Error('临时产物目录已变化');
+    const error=await shell.openPath(expected);
+    if(error)throw Error(error);
   });
   ipcMain.handle('workbench:choose-editor',async event=>{
     origin(event);

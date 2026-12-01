@@ -2183,6 +2183,10 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         from . import project_activity
 
         return project_activity.route(parts[2], method, q, b)
+    if len(parts) >= 4 and parts[3] == "project-work":
+        from . import project_work
+
+        return project_work.route(parts[2], parts[4:], method, b, sv)
     if len(parts) >= 4 and parts[3] == "change-ranges":
         from . import change_ranges
         return change_ranges.route(parts[2], parts[4:], method, q)

@@ -127,9 +127,9 @@ class DownloadAnswers(unittest.TestCase):
         self.case.grant(self.case.rid, 'none')
         rows, public, request = self.settle()
         self.assertEqual(request['resources'][0]['downloads'][0]['bytes'], len(b'old private material'))
-        self.assertEqual(request['resources'][0]['state'], 'discarded')
+        self.assertEqual(request['resources'][0]['state'], 'published')
         self.assertIn('existing.txt', public)
-        self.assertEqual((self.case.folder/'existing.txt').read_bytes(), b'original')
+        self.assertEqual((self.case.folder/'existing.txt').read_bytes(), b'old private material')
 
     def test_unrelated_check_does_not_replace_initial_blocker(self):
         self.transfer('existing.txt', W.Problem('stage_capacity', '暂存磁盘空间不足。', 507))
@@ -137,9 +137,9 @@ class DownloadAnswers(unittest.TestCase):
         project_task_view.note_check(view, 'prior', dict(state='passed'), passed=True, check_key='test', exit_code=0)
         view.write('existing.txt', 0, b'incidental')
         rows, public, request = self.settle()
-        self.assertEqual([row['state'] for row in rows], ['download_failed', 'discarded'])
-        self.assertLess(public.index('暂存磁盘空间不足'), public.index('测试后暂存版本已变化'))
-        self.assertEqual((self.case.folder/'existing.txt').read_bytes(), b'original')
+        self.assertEqual([row['state'] for row in rows], ['download_failed', 'published'])
+        self.assertLess(public.index('暂存磁盘空间不足'), public.index('测试对应之前的暂存版本'))
+        self.assertEqual((self.case.folder/'existing.txt').read_bytes(), b'incidental')
 
     def test_identical_download_and_different_failed_target_are_separate(self):
         self.transfer('bad.txt', W.Problem('download_network', '连接中断', 502))

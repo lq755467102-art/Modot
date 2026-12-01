@@ -14,11 +14,12 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
     setup_code = test_agent_code.AgentCodeTests.setup_code
     grant = test_agent_code.AgentCodeTests.grant
 
-    def execute(self, script, *, limit=0, offline=False, review=False, after_test=None):
+    def execute(self, script, *, limit=0, offline=False, review=False, after_test=None, verifier=None):
         folder = self.setup_code()
-        W.safe_git(self.ws, ['switch', '-c', 'agent/delivery'])
+        W.safe_git(self.ws, ['switch', '-C', 'master'])
         target = folder / 'new.txt'
-        (folder / 'verify.py').write_text(script, encoding='utf8')
+        if script is not None:
+            (folder / 'verify.py').write_text(script, encoding='utf8')
         self.session.task_input = dict(id='delivery', revision=1, kind='new')
         entry = NativeEntry(self.session, self.execution_root, lambda: False)
         self.addCleanup(entry.close)
@@ -28,7 +29,8 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
         provisional = 'UNPUBLISHED-CANDIDATE.'
         provider = MockProvider([
             dict(tool='write_project_file', args=dict(resource_id=rid,relative_path='new.txt',text='candidate',create=True)),
-            dict(tool='run_project_shell', args=dict(resource_id=rid,argv=['python','verify.py'])),
+            *([dict(tool='run_project_shell', args=dict(resource_id=rid, argv=['python', 'verify.py']))]
+              if script is not None else []),
             *([after_test(rid)] if after_test else []),
             dict(text=provisional)])
         original = provider.chat
@@ -42,7 +44,7 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
             return original(messages, tools, **kwargs)
         provider.chat = respond
         with patch.dict(os.environ, HARNESS_L0_COMPLETION_REVIEW='1' if review else '0'):
-            result = entry.run('Create new.txt.',provider,registry,lambda:dict(ok=True),
+            result = entry.run('Create new.txt.',provider,registry,verifier or (lambda: dict(ok=True)),
                                session=self.session,max_turns=limit)
             entry.settle(result)
         events = list(self.session.events())
@@ -58,23 +60,29 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
         receipt = published[0]['results'][0]
         self.assertTrue(receipt['revision'].startswith('stage:'))
         self.assertEqual(receipt['paths'],['new.txt'])
-        self.assertEqual(receipt['test']['exitCode'],0)
+        self.assertEqual(receipt['test'].get('exitCode'), 0 if script is not None else None)
         self.assertNotIn('I already shipped everything.',result['final'])
         return result,receipt,closing
 
-    def test_custom_counts_do_not_commit(self):
+    def test_custom_counts_are_reported_without_blocking_writeback(self):
         result,row,calls=self.execute("print('24 checks, 0 failed')")
-        self.assertEqual(calls,[([],None)])
-        self.assertEqual((row['state'],row['test']['state']),('discarded','not_reported'))
-        self.assertIn('未写回',result['final'])
+        self.assertEqual(calls,[([],'candidate')])
+        self.assertEqual((row['state'],row['test']['state']),('published','not_reported'))
+        self.assertIn('已写回',result['final'])
         self.assertIn('24 checks, 0 failed',result['final'])
 
-    def test_zero_exit_explicit_failure_is_retained(self):
+    def test_zero_exit_explicit_failure_is_reported_without_blocking_writeback(self):
         result,row,calls=self.execute("print('RESULT: FAILED: file is CRLF, no lone LF')", review=True)
-        self.assertEqual(calls,[([],None)])
-        self.assertEqual(row['state'],'discarded')
+        self.assertEqual(calls,[([],'candidate')])
+        self.assertEqual(row['state'],'published')
         self.assertEqual(row['test']['state'],'failed')
         self.assertIn('RESULT: FAILED',result['final'])
+
+    def test_unavailable_verifier_does_not_prevent_writeback(self):
+        result, row, calls = self.execute(None, verifier=lambda: dict(ok=False, blocked=True, reason='missing verifier'))
+        self.assertEqual(calls, [([], 'candidate')])
+        self.assertEqual((result['status'], row['state'], row['test']['state']), ('success', 'published', 'not_run'))
+        self.assertIn('可在「草稿与产物」中回滚', result['final'])
 
     def test_verified_checkout_precedes_final_request(self):
         test="import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n def test_file(self): self.assertEqual(Path('new.txt').read_text(),'candidate')\nunittest.main()"
@@ -87,20 +95,20 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
     def test_budget_uses_receipt_without_republishing_the_draft(self):
         result,row,calls=self.execute("print('24 checks, 0 failed')",limit=3)
         self.assertEqual(calls,[])
-        self.assertEqual(row['state'],'discarded')
-        self.assertIn('未写回',result['final'])
+        self.assertEqual(row['state'],'published')
+        self.assertIn('已写回',result['final'])
 
     def test_network_failure_still_has_one_factual_answer(self):
         result,row,calls=self.execute("print('24 checks, 0 failed')",offline=True)
-        self.assertEqual(calls,[([],None)])
-        self.assertIn('未写回',result['final'])
+        self.assertEqual(calls,[([],'candidate')])
+        self.assertIn('已写回',result['final'])
 
     def test_inspection_after_custom_summary_preserves_last_test(self):
         def inspect(rid):
             return dict(tool='run_project_shell', args=dict(resource_id=rid, argv=['python', '-V']))
         result, row, _ = self.execute("print('24 checks, 0 failed')", after_test=inspect)
         self.assertEqual(row['test']['log'], ['24 checks, 0 failed'])
-        self.assertIn('未写回', result['final'])
+        self.assertIn('已写回', result['final'])
 
     def test_log_failure_overrides_green_count_and_survives_log_tail(self):
         output = ['RESULT: FAILED: prerequisite', 'Ran 1 test in 0.1s', 'OK', 'done']
@@ -110,7 +118,7 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
         self.assertEqual(diagnostics['outputFailure']['line'], 1)
         self.assertEqual(diagnostics['counts'], {'passed': 1})
 
-    def test_edit_after_passing_check_needs_evidence_for_new_version(self):
+    def test_edit_after_passing_check_reports_which_version_was_tested(self):
         test = ("from pathlib import Path\nimport unittest\n"
                 "class T(unittest.TestCase):\n def test_value(self): self.assertTrue(Path('new.txt').is_file())\n"
                 "unittest.main()")
@@ -118,10 +126,11 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
             return dict(tool='edit_project_file', args=dict(resource_id=rid, relative_path='new.txt',
                         expected_revision=W.digest(b'candidate'), old_text='candidate', new_text='changed after test'))
         result, row, calls = self.execute(test, after_test=edit)
-        self.assertEqual(calls, [([], None)])
+        self.assertEqual(calls, [([], 'changed after test')])
+        self.assertEqual(row['state'], 'published')
         self.assertEqual(row['test']['state'], 'passed')
         self.assertNotEqual(row['test']['revision'], row['revision'])
-        self.assertIn('测试后暂存版本已变化', result['final'])
+        self.assertIn('测试对应之前的暂存版本', result['final'])
 
     def test_read_only_answer_needs_no_writeback_request(self):
         self.setup_code()

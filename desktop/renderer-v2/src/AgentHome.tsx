@@ -62,6 +62,7 @@ import { NewConversationHome, newChatWorktreeRoots, type CreationAttempt, type S
 import { WorkroomChangeLinks, type WorkroomFileTarget } from "./WorkroomChangeLink";
 import {ResourceLinkOwner, type ResourceSidePage} from "./ResourceLinks";
 import { ProjectActivity } from "./ProjectActivity";
+import { ProjectWork } from "./ProjectWork";
 import { AttachmentPane } from "./AttachmentPane";
 import {attachmentImageKey,MessageAttachments} from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
@@ -1239,6 +1240,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     </div>}
     {thread?.projectId&&!thread.readonlyEvidence&&<ProjectActivity key={selected + thread.projectId} conversationId={selected}
       onSelect={(owner,id)=>{showConversation(owner);setRoundJump({owner,id});}}/>}
+    {thread&&!thread.readonlyEvidence&&(thread.projectId||currentScope.data?.resources.some(resource=>resource.kind==="code"))&&
+      <ProjectWork key={selected} conversationId={selected}/>}
   </> : null;
   // 进度入口可定位时间线和工具原动作。
   const progress=(close:()=>void)=><><StageProgress conversationId={selected} onInspect={(run,gap)=>{

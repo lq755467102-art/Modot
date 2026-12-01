@@ -427,6 +427,20 @@
 .restored-legacy .project-activity-task {flex:1 0 100%;order:1;}
 .restored-legacy .project-activity small {color:var(--dim);}
 .restored-legacy .project-activity section > button + :is(button,small) {margin-inline-start:8px;}
+.project-work { display:grid; gap:16px; padding-block:12px; }
+.project-work section { min-width:0; }
+.project-work h3 { margin:0 0 8px; }
+.project-work section > ul { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
+.project-work section > ul > li, .project-work-confirm {
+  display:grid; gap:8px; min-width:0; padding:12px;
+  border:1px solid var(--line); border-radius:8px;
+}
+.project-work-location { overflow-wrap:anywhere; font-weight:600; }
+.project-work small, .project-work section > p { color:var(--dim); }
+.project-work summary { cursor:pointer; }
+.project-work details ul { padding-inline-start:20px; overflow-wrap:anywhere; }
+.project-work-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.project-work-confirm p { margin:0; }
 .restored-legacy .role-heartbeats {display:flex;align-items:center;gap:4px 18px;flex-wrap:wrap;min-height:22px;color:var(--conversation-secondary);font-size:var(--conversation-meta-size);}
 .completion-summary {min-width:0;overflow-wrap:anywhere;color:var(--ink,var(--app-ink));font-size:12px;line-height:1.5;}
 .completion-summary p {margin:4px 0;}

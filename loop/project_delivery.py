@@ -80,8 +80,8 @@ def _test_detail(test, revision):
     state = test.get('state')
     if state == 'passed' and not stats:
         parts.append('有通过报告')
-    elif state == 'not_reported' and earlier:
-        parts.append('未取得可核验的测试通过报告')
+    elif state == 'not_reported':
+        parts.append('未识别到测试报告')
     elif state == 'failed' and not stats and not test.get('outputFailure'):
         parts.append('测试报告判定失败')
     elif state == 'modified_test_copy':
@@ -106,6 +106,8 @@ def facts(rows):
             continue
         if state == 'published':
             text = f'{quantity}已写回项目。'
+            if row.get('rollbackId'):
+                text += '可在「草稿与产物」中回滚这批改动。'
         elif state == 'unchanged':
             text = '项目无需写回。'
         elif state == 'unknown':
@@ -114,6 +116,8 @@ def facts(rows):
             text = f'{quantity}未写回项目。'
         if row.get('reason'):
             text += row['reason'].rstrip('。') + '。'
+        if row.get('nextStep'):
+            text += row['nextStep']
         downloads = row.get('downloads', [])
         if (state == 'published' and len(paths) == len(downloads) == 1
                 and downloads[0]['state'] == 'published'):
@@ -124,9 +128,9 @@ def facts(rows):
             text += f"{_code(downloaded['path'])} 实际下载 {downloaded['bytes']:,} 字节，{disposition}。"
         if 'test' in row:
             text += _test_detail(row['test'], row.get('revision'))
-        blocking = row.get('blockingTest')
-        if blocking and blocking != row.get('test'):
-            text += '阻止写回的检查仍需复验。' + _test_detail(blocking, row.get('revision'))
+        failure = row.get('failedTest') or row.get('blockingTest')
+        if failure and failure != row.get('test'):
+            text += '本轮另有失败的检查。' + _test_detail(failure, row.get('revision'))
         if len(rows) > 1 and not downloads and (paths or not any(r['state'] == 'download_failed' for r in rows)):
             text = _code(paths[0] if paths else row['resourceId']) + '　' + text
         paragraphs.append(text)
@@ -137,12 +141,13 @@ def receipt_message(rows):
     # Retain the complete rows in the local receipt; cap the material in this closing request.
     compact = []
     for row in rows:
-        item = {key: row[key] for key in ('resourceId', 'state', 'revision', 'changeId', 'reason', 'code', 'target') if key in row}
+        item = {key: row[key] for key in ('resourceId', 'state', 'revision', 'changeId', 'reason',
+                                         'code', 'target', 'draftId', 'rollbackId', 'nextStep') if key in row}
         if 'paths' in row:
             item.update(pathCount=len(row['paths']), paths=[p[:200] for p in row['paths'][:12]])
         if row.get('downloads'):
             item.update(downloadCount=len(row['downloads']), downloads=row['downloads'][:12])
-        for key in ('test', 'blockingTest'):
+        for key in ('test', 'failedTest', 'blockingTest'):
             if row.get(key):
                 item[key] = row[key]
         compact.append(item)
@@ -157,11 +162,8 @@ def answer_request(task, draft, receipt, held, *, has_downloads=False):
         # Only offer advice applicable to these receipts. Freely reusing the earlier
         # draft can reintroduce a success claim about files that were discarded.
         advice = {}
-        if any(r['state'] == 'discarded' and r.get('blockingTest') for r in held):
-            advice['repair'] = '下一步应修复失败的检查，并在待写回版本上复验。'
-        if (not any(r['state'] == 'download_failed' for r in held)
-                and any(r['state'] == 'discarded' and not r.get('blockingTest') for r in held)):
-            advice['verify'] = '再次交付时，应在同一暂存版本上运行能给出可核验结果的项目测试。'
+        if any(r.get('draftId') for r in held):
+            advice['draft'] = '可在「草稿与产物」查看未写回的文件，再继续处理或明确写回。'
         instructions = ('项目已经结算。用户会看到宿主据实生成的文件、测试和未写回原因。'
                         '请根据用户的问题与回执选择最相关的一条后续建议，输出 JSON 对象 {"next":"选项键"}；'
                         '没有适用建议时返回 {}。不得更改写回事实。备选建议 ' +

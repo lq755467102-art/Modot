@@ -118,9 +118,12 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
         )
         capabilities = projects.run_code_permissions(scope, resource, captured, inherit_checkout=inherit_checkout)
         if thread.get("readonlyEvidence") or not capabilities.get(capability):
+            action = "写入" if capability == "write" else "执行"
+            reason = ("当前会话仅用于读取证据" if thread.get("readonlyEvidence")
+                      else f"请在会话的项目与资料范围中核对该目录的{action}授权")
             raise W.Problem(
                 "resource_denied",
-                "本轮未授权代码" + ("写入" if capability == "write" else "执行"),
+                f"本轮未授权代码{action}：{resource['path']}。{reason}。",
                 403,
             )
         resource = dict(resource, **capabilities)
@@ -510,7 +513,7 @@ def review_check_receipt(root, resource_id, args, *, prior_operations=()):
             or args.get('environment_id') is not None or args.get('purpose', 'acceptance') != 'acceptance'):
         return None
     if (type(args.get('writable_copy', False)) is not bool
-            or type(args.get('timeout', 30)) is not int or not 1 <= args.get('timeout', 30) <= 120
+            or args.get('timeout') is not None and (type(args['timeout']) is not int or args['timeout'] < 1)
             or type(args.get('yield_time_ms', 0)) is not int or not 0 <= args.get('yield_time_ms', 0) <= 30000
             or not isinstance(args.get('scope_reason', ''), str) or len(args.get('scope_reason', '')) > 320):
         return None
@@ -849,7 +852,7 @@ def check_boundary(ident, resource_id, workspace_id, source, state, argv, timeou
             if previous == command:
                 return op, "passed", "当前版本已有相同命令的通过回执；总结结果与未覆盖范围"
         if status in {"failed", "timed_out", "unknown", "blocked"}:
-            if previous == command and target.get("timeout", 30) == timeout:
+            if previous == command and target.get("timeout") == timeout:
                 return op, status, "当前版本已执行过相同检查。核对原回执，或在有新证据时采用不同检查"
     return None
 
@@ -1715,7 +1718,7 @@ def _invoke(root, operation, resource_id, **args):
                     "此操作需要已提交的 Git 基线。普通目录可直接隔离运行命令，并用文件编辑工具保存改动。",
                     409,
                 )
-            if operation != "branch" and not isolated_check and (
+            if operation != "branch" and not isolated_check and project_view is None and (
                 state.get("protected") or state.get("branch") == "(detached)"
             ):
                 raise W.Problem(
@@ -1754,7 +1757,7 @@ def _invoke(root, operation, resource_id, **args):
                     if 'argv' in args and args['argv'] != ['python', '.harness-check/input.py']:
                         raise W.Problem('invalid_arguments', 'script 会直接作为隔离副本 .harness-check/input.py 执行，请省略argv')
                     args = dict(args, argv=['python', '.harness-check/input.py'])
-                argv, timeout = args.get("argv"), args.get("timeout", 30)
+                argv, timeout = args.get("argv"), args.get("timeout")
                 if args.get("purpose", "acceptance") not in {"exploration", "acceptance"}:
                     raise W.Problem("invalid_arguments", "purpose 为 exploration 或 acceptance")
                 scope_reason = args.get("scope_reason", "")
@@ -1778,8 +1781,8 @@ def _invoke(root, operation, resource_id, **args):
                 if (not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv)
                         or not argv[0].strip() or argv[0].lstrip().startswith("-")):
                     raise W.Problem("invalid_arguments", "argv 需要非空的字符串数组")
-                if type(timeout) is not int or not 1 <= timeout <= 120:
-                    raise W.Problem("invalid_timeout", "检查时限需为 1—120 秒")
+                if timeout is not None and (type(timeout) is not int or timeout < 1):
+                    raise W.Problem("invalid_timeout", "指定检查时限时请使用正整数秒")
                 # 普通检查绑定锁内观察到的当前版本；显式候选或写回必须匹配预期版本，冲突时不启动。
                 expected = args.get("expected_revision")
                 if (project_view is not None and expected and expected != state['revision']
@@ -1953,7 +1956,7 @@ def _invoke(root, operation, resource_id, **args):
                 project_view.edit(path, op['id'], original, replacement)
                 result = dict(path=path, revision=W.digest(replacement), previousRevision=old["revision"] if old else None,
                               projectRevision=project_view.revision(), staged=True,
-                              summary="改动已暂存。本轮终端与检查可读取它；结束时按当前版本的测试回执写回。")
+                              summary="改动已暂存。正常收尾时在具备写权限和回滚版本的情况下自动写回；暂停时保留草稿。")
                 if result_sources:
                     result["resultSources"] = result_sources
             elif operation == "write":
@@ -2023,9 +2026,7 @@ def _invoke(root, operation, resource_id, **args):
                 )
                 if not allowed:
                     raise W.Problem("policy_denied", why, 403)
-                timeout = args.get("timeout", 30)
-                if type(timeout) is not int or not 1 <= timeout <= 120:
-                    raise W.Problem("invalid_timeout", "检查时限需为 1—120 秒")
+                timeout = args.get("timeout")
                 launch_start = time.monotonic()
                 cutoff = benchmark_deadline(W.P.data_root() / "runs" / thread["id"], source.get("role"))
                 effect_started = True
@@ -2098,7 +2099,7 @@ def _invoke(root, operation, resource_id, **args):
                     pass
                 if background:
                     background.launched(process)
-                deadline = time.monotonic() + timeout
+                deadline = time.monotonic() + timeout if timeout is not None else None
                 timed_out = False
                 cancelled = False
                 while W.process_record(process["id"])["state"] in {
@@ -2106,8 +2107,9 @@ def _invoke(root, operation, resource_id, **args):
                     "starting",
                     "stopping",
                 }:
-                    if stopped() or time.monotonic() >= deadline:
-                        timed_out = time.monotonic() >= deadline or cutoff is not None and time.monotonic() >= cutoff
+                    expired = deadline is not None and time.monotonic() >= deadline
+                    if stopped() or expired:
+                        timed_out = expired or cutoff is not None and time.monotonic() >= cutoff
                         cancelled = not timed_out
                         W.stop_process(process["id"])
                         terminal_deadline = time.monotonic() + 3
