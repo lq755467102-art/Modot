@@ -485,7 +485,8 @@ def run(task: str, provider, registry, verify, *,
             from .working_context import append_update
             append_update(msgs, 'project-writeback', receipt)
             held = [row for row in writeback_rows if row['state'] not in {'published', 'unchanged'}
-                    and row.get('code') not in {'background_command_running', 'background_command_stopped'}]
+                    and row.get('code') not in {'background_command_running', 'background_command_stopped'}
+                    and not (row.get('code') == 'shell_receipt_unconfirmed' and not row.get('hasDraftChanges'))]
             if any(row['state'] != 'download_failed' for row in held):
                 reason = '；'.join(dict.fromkeys(row['reason'] for row in held))
                 last_verify = dict(last_verify or {}, ok=False, writeback='incomplete', reason=reason)

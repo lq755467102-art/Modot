@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from loop import code_service as C, project_shell, project_task_view as views, workbench as W
 from loop.tools import current_call, set_call, reset_call
+from loop.windows_paths import io_path
 from tools import test_checkout_permissions as fixtures
 
 
@@ -44,6 +45,43 @@ class OverlayActions(unittest.TestCase):
             self.assertEqual(outcome[0]['paths'],['candidate.txt'])
             self.assertEqual((self.folder/'candidate.txt').read_text(),'candidate-123')
             self.assertFalse((self.folder/'.harness-check').exists())
+
+    def test_terminal_child_reads_a_mapped_path_in_a_long_chinese_project(self):
+        folder = self.case.root / ("项目目录" * 36) / ("代码检出" * 32)
+        self.assertGreater(len(str(folder)), 260)
+        io_path(folder).mkdir(parents=True)
+        source = folder / "待修改.txt"
+        io_path(source).write_text("original", encoding="utf8")
+        status, project = W.handle("POST", "/api/v2/projects", {},
+                                   dict(path=str(folder), confirm=True), self.case.sv)
+        self.assertEqual(status, 200, project)
+        self.case.pid, self.case.rid = project["id"], project["folderResourceId"]
+        thread = self.case.chat("ask")
+        self.case.start(thread)
+
+        with self.case.owner(thread) as root:
+            run = current_call()
+            self.addCleanup(views.settle, thread, run["runId"], "paused")
+            original = C.invoke(root, "inspect", self.case.rid, relative_path=source.name)
+            staged = C.invoke(root, "edit", self.case.rid, relative_path=source.name,
+                              expected_revision=original["revision"], old_text="original", new_text="staged")
+            self.assertTrue(staged.get("staged"), staged)
+            command = (
+                "import subprocess, sys\nfrom pathlib import Path\n"
+                "file = Path(sys.argv[1])\n"
+                "assert file.parent == Path.cwd() and file.read_text(encoding='utf8') == 'staged'\n"
+                "child = \"import sys; from pathlib import Path; print(Path(sys.argv[1]).read_text(encoding='utf8'))\"\n"
+                "assert subprocess.check_output([sys.executable, '-c', child, str(file)]).strip() == b'staged'\n"
+                "print('LONG_TERMINAL_CHILD_OK')"
+            )
+            result = project_shell.run(root, self.case.rid, ['python', '-c', command, str(source)], timeout=30)
+            self.assertEqual(result.get("exitCode"), 0, result)
+            self.assertEqual(result.get("isolation"), "appcontainer-project-overlay", result)
+            self.assertIn("LONG_TERMINAL_CHILD_OK", result["output"])
+            self.assertEqual(io_path(source).read_text(encoding="utf8"), "original")
+            outcome = views.settle(thread, run["runId"], "success")
+            self.assertEqual(outcome[0]["state"], "published", outcome)
+            self.assertEqual(io_path(source).read_text(encoding="utf8"), "staged")
 
     def test_tool_undo_stays_inside_the_staged_view(self):
         with self.case.owner(self.chat) as root:

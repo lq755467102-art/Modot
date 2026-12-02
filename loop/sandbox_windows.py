@@ -7,9 +7,9 @@ from ctypes import wintypes as wt
 import io
 import msvcrt
 import os
-import subprocess
 from . import contain as C
 from .process_family import Family
+from .windows_paths import io_path
 
 
 # `safe_executor.py` 提供已准备好的执行目录与隔离配置。
@@ -73,8 +73,12 @@ def launch(argv, cwd, env, profile, merge=False, memory=1024*1024*1024, processe
         block = C._env_block(env)
         from .safe_executor import command_line
         command = ctypes.create_unicode_buffer(command_line(argv))
-        if not k.CreateProcessW(None,command,None,None,True,0x08000000|0x00080000|0x00000400|0x00000004,block,str(cwd),ctypes.byref(si),ctypes.byref(pi)):
-            raise OSError(ctypes.get_last_error(),"isolated CreateProcess failed")
+        # Pass the application name separately for a long executable path.
+        # The first command-line token alone is still subject to MAX_PATH.
+        executable = io_path(argv[0])
+        application = str(executable) if str(executable).startswith("\\\\?\\") else None
+        if not k.CreateProcessW(application,command,None,None,True,0x08000000|0x00080000|0x00000400|0x00000004,block,str(cwd),ctypes.byref(si),ctypes.byref(pi)):
+            raise ctypes.WinError(ctypes.get_last_error())
         proc = C.Proc(pi.hProcess,pi.hThread,int(pi.dwProcessId),None,None,[],[],{},[])
         proc._argv = argv
         proc._handle = pi.hProcess

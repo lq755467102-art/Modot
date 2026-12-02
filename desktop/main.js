@@ -337,6 +337,17 @@ app.on('before-quit', event => {
     pyProc && pyExit === null ? bridge.request({path:'/api/v2/lifecycle',method:'POST',body:{confirm:true}}) : null,
   ]).then(results => {
     for (const result of results) if (result.status === 'rejected') log('清理后端会话：', String(result.reason))
+    const backendStop = results[1]
+    if (backendStop.status === 'fulfilled' && backendStop.value) {
+      const { status, body } = backendStop.value
+      if (status !== 200 || body?.ok !== true) {
+        log('退出前回执待核对：', body?.notice || body?.error || status, {
+          pendingChecks: body?.pendingCheckReceipts,
+          pendingProcesses: body?.pendingProcessReceipts,
+          checkReceiptReadError: body?.checkReceiptReadError,
+        })
+      }
+    }
   })
     .finally(async () => {
       if (pyProc && pyExit === null) {

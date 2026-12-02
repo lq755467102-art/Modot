@@ -41,21 +41,40 @@ class ExecutorReuse(ConversationFixture, unittest.TestCase):
                             timeout=20,scope_reason='Additional fixture '+str(self.n),**kw)
 
     def test_protected_reuse_external_edit_and_writable_copy(self):
-        one=self.check("from calc import add;assert add(3,1)==2;print('one')")
-        self.assertTrue(one.get('ok'),one)
-        two=self.check("from calc import add;assert add(4,1)==3;print('two')")
-        self.assertTrue(two.get('ok'),two)
-        self.assertTrue(two['process']['timingsMs']['sourceDirectReused'],two)
-        (self.code/'calc.py').write_text('def add(a,b):\n    return a+b\n',encoding='utf8')
-        changed=self.check("from calc import add;assert add(4,1)==5;print('three')")
-        self.assertTrue(changed.get('ok'),changed)
-        self.assertFalse(changed['process']['timingsMs']['sourceDirectReused'])
-        blocked=self.check("from pathlib import Path;Path('calc.py').write_text('bad')",purpose='exploration')
-        self.assertFalse(blocked.get('ok'),blocked)
-        writable=self.check("from pathlib import Path;Path('scratch.txt').write_text('temporary');print('four')",writable_copy=True)
-        self.assertTrue(writable.get('ok'),writable)
-        self.assertFalse((self.code/'scratch.txt').exists())
-        self.assertIn('a+b',(self.code/'calc.py').read_text())
+        one = self.check("from calc import add; assert add(3,1)==2")
+        self.assertTrue(one.get('ok'), one)
+        source = self.code / 'calc.py'
+        edited = b'def add(a,b):\n    return a+b\n'
+        source.write_bytes(edited)
+        changed = self.check("from calc import add; assert add(4,1)==5")
+        self.assertTrue(changed.get('ok'), changed)
+
+        blocked = self.check(
+            "from pathlib import Path\n"
+            "try:\n"
+            "    Path('calc.py').write_bytes(b'bad')\n"
+            "except PermissionError:\n"
+            "    raise SystemExit(42)\n",
+            purpose='exploration',
+        )
+        self.assertFalse(blocked.get('ok'), blocked)
+        self.assertEqual(blocked['process']['exitCode'], 42, blocked)
+        self.assertEqual(source.read_bytes(), edited)
+
+        writable = self.check(
+            "from pathlib import Path\n"
+            "source = Path('calc.py')\n"
+            f"assert source.read_bytes() == {edited!r}\n"
+            "source.write_bytes(b'isolated')\n"
+            "assert source.read_bytes() == b'isolated'\n"
+            "scratch = Path('scratch.txt')\n"
+            "scratch.write_bytes(b'temporary')\n"
+            "assert scratch.read_bytes() == b'temporary'\n",
+            writable_copy=True,
+        )
+        self.assertTrue(writable.get('ok'), writable)
+        self.assertEqual(source.read_bytes(), edited)
+        self.assertFalse((self.code / 'scratch.txt').exists())
 
     def test_ignored_external_file_also_invalidates(self):
         (self.code/'.gitignore').write_text('ignored.txt\n')

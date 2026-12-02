@@ -12,12 +12,13 @@ import time
 
 from . import exclusive_file, repository_staging as staging, workbench as W
 from .prepared_sources import DISK_RESERVE_BYTES
+from .windows_paths import io_path
 
 BLOCK = 1024 * 1024
 
 
 def available(directory):
-    return max(0, shutil.disk_usage(directory).free - DISK_RESERVE_BYTES)
+    return max(0, shutil.disk_usage(io_path(directory)).free - DISK_RESERVE_BYTES)
 
 
 def require_space(directory, additional, label):
@@ -133,7 +134,7 @@ def valid_journal(value):
 
 def apply(view, entry, target, data, live):
     temp, backup = _names(entry, target)
-    if os.path.lexists(temp) or os.path.lexists(backup):
+    if os.path.lexists(io_path(temp)) or os.path.lexists(io_path(backup)):
         raise _conflict(target)
     swap = entry['fileSwap'] = {}
     view.save()
@@ -175,10 +176,10 @@ def apply(view, entry, target, data, live):
                 _rename(original, backup)
             else:
                 candidate_handles.close()
-                if os.path.lexists(backup):
+                if os.path.lexists(io_path(backup)):
                     raise _conflict(backup)
                 _replace(target, temp, backup)
-                observed = backup.lstat()
+                observed = io_path(backup).lstat()
                 if [observed.st_dev, observed.st_ino] != original[1]:
                     # A concurrent rename won during the native name replacement.
                     # Restore those exact displaced bytes during rollback.
@@ -190,7 +191,7 @@ def apply(view, entry, target, data, live):
         elif candidate is not None:
             _rename(candidate, target)
     if entry['after'] is not None:
-        info = target.lstat()
+        info = io_path(target).lstat()
         if [info.st_dev, info.st_ino] != swap['newKey']:
             raise _conflict(target)
 
@@ -213,11 +214,11 @@ def settle(entry, target, *, rollback):
     if rollback:
         with ExitStack() as stack:
             original = None
-            if swap.get('oldKey') and os.path.lexists(backup):
+            if swap.get('oldKey') and os.path.lexists(io_path(backup)):
                 original = stack.enter_context(_owned(backup))
                 _checked(original, backup, swap.get('displacedKey', swap['oldKey']),
                          swap.get('displacedHash', entry['before']))
-            if swap.get('newKey') and os.path.lexists(target):
+            if swap.get('newKey') and os.path.lexists(io_path(target)):
                 with _owned(target) as installed:
                     if installed[1] == swap['newKey']:
                         _checked(installed, target, swap['newKey'], entry['after'])
@@ -233,7 +234,7 @@ def settle(entry, target, *, rollback):
                 if entry['after'] is not None:
                     # The new file is back under its own name on disk. If both names
                     # vanished, respect the later deletion and retain the backup.
-                    if not os.path.lexists(temp):
+                    if not os.path.lexists(io_path(temp)):
                         raise _conflict(target)
                     with _owned(temp) as pending:
                         _checked(pending, temp, swap.get('newKey'))

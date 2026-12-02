@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from .windows_paths import io_path, resolve_path
 
 _lock = threading.RLock()
 _watches = {}
@@ -31,7 +32,7 @@ def generation(path):
 
 def _generation(path):
     global _counter
-    path = Path(path).resolve(strict=True)
+    path = resolve_path(path, strict=True)
     if os.name != 'nt':
         return None
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -41,7 +42,8 @@ def _generation(path):
     kernel.FindNextChangeNotification.argtypes = [wintypes.HANDLE]
     kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
     key = str(path)
-    info = path.stat()
+    native = io_path(path)
+    info = native.stat()
     identity = (info.st_dev, info.st_ino)
     with _lock:
         old = _watches.get(key)
@@ -58,7 +60,7 @@ def _generation(path):
             old['generation'] = _counter
             return _counter
         # Subtree names, writes, sizes, attributes and security changes invalidate.
-        handle = kernel.FindFirstChangeNotificationW(key, True, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x100)
+        handle = kernel.FindFirstChangeNotificationW(str(native), True, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x100)
         if not handle or handle == ctypes.c_void_p(-1).value:
             return None
         while len(_watches) >= 32:

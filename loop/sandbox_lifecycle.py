@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import paths, runtime
 from .filelock import FileLock, atomic_json
+from .windows_paths import io_path, resolve_path
 
 _LOG = logging.getLogger(__name__)
 _PREFIX = {"runtime": "harness-task-runtime-", "lease": "harness-task-pool-", "sandbox": "harness-task-"}
@@ -51,18 +52,19 @@ def _reparse(info):
 
 def _directory(path):
     path = _absolute(path)
-    info = path.lstat()
-    if _reparse(info) or not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path or not info.st_ino:
+    info = io_path(path).lstat()
+    if _reparse(info) or not stat.S_ISDIR(info.st_mode) or resolve_path(path, strict=True) != path or not info.st_ino:
         raise Unproven("unsafe_path")
     return [info.st_dev, info.st_ino]
 
 
 def _mkdir(path):
     # Check the existing ancestor before creating any missing directories.
-    if path.exists():
+    native = io_path(path)
+    if native.exists():
         return _directory(path)
     _mkdir(path.parent)
-    path.mkdir(exist_ok=True)
+    native.mkdir(exist_ok=True)
     return _directory(path)
 
 
@@ -90,7 +92,7 @@ def _record(base, root=None):
 def _use_lock(path, timeout=0):
     _directory(path.parent)
     try:
-        info = path.lstat()
+        info = io_path(path).lstat()
     except FileNotFoundError:
         pass
     else:
@@ -112,6 +114,7 @@ def _lock(root, token, timeout=0):
 
 
 def _read(path):
+    path = io_path(path)
     info = path.lstat()
     if _reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_RECORD:
         raise Unproven("unsafe_record")
@@ -119,6 +122,13 @@ def _read(path):
     if not isinstance(row, dict):
         raise Unproven("invalid_record")
     return row
+
+
+def retire_journal(path):
+    """Atomically mark a journal as retired and preserve its logical path."""
+    retired = path.with_suffix(".retired")
+    io_path(path).rename(io_path(retired))
+    return retired
 
 
 def _current_owner():
@@ -364,7 +374,7 @@ def _destroy(root, path, row, base, journal_path):
         row["state"] = "retired"
         atomic_json(path, row)
     if journal_path is not None and journal_path.suffix == ".json":
-        journal_path = journal_path.rename(journal_path.with_suffix(".retired"))
+        journal_path = retire_journal(journal_path)
     if actual is not None:
         if row["baseId"] is not None:
             row["bytes"] = _tree_bytes(base)
@@ -383,8 +393,8 @@ def _destroy(root, path, row, base, journal_path):
         if windows.container_present(row["name"], sid):
             raise OSError(f"AppContainer removal was not confirmed (0x{result & 0xFFFFFFFF:08x})")
     if journal_path is not None:
-        journal_path.unlink(missing_ok=True)
-    path.unlink()
+        io_path(journal_path).unlink(missing_ok=True)
+    io_path(path).unlink()
     return "removed", row.get("bytes")
 
 
@@ -488,7 +498,7 @@ def reclaim_journal(path, parent=None, *, background=True):
                         return "legacy_acl_unverified", None
                     if row["baseId"] is None and not present:
                         # Both sides were already removed by an earlier collector.
-                        path.unlink()
+                        io_path(path).unlink()
                         return "journal_only", None
                     row["state"] = "retired" if retired else "active"
                     atomic_json(record, row)

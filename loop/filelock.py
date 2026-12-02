@@ -14,6 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .windows_paths import io_path
+
 
 # 跨进程锁实例保存固定 `path` 和当前占用的 `file` 句柄。
 # `timeout` 限制抢锁等待，`check` 让等待响应取消，`shared` 用于可并行的共享持有者。
@@ -27,12 +29,13 @@ class FileLock:
         self.create_parent = create_parent
 
     def acquire(self):
+        path = io_path(self.path)
         if self.create_parent:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout
         # Windows byte-range locks can extend past EOF, so an empty lock
         # file is valid even when its creator exited before acquiring it.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
         f = os.fdopen(fd, "r+b", buffering=0)
         while True:
             if self.check is not None:
@@ -125,10 +128,11 @@ def read_text(path):
     CPython's CRT file open reports EACCES (13) without a winerror field.
     Permanent denial is still raised after a one-second bounded retry.
     """
+    path = io_path(path)
     deadline = time.monotonic() + 1
     while True:
         try:
-            return Path(path).read_text(encoding="utf-8")
+            return path.read_text(encoding="utf-8")
         except PermissionError as error:
             transient = (
                 getattr(error, "winerror", None) in (5, 32, 33) or error.errno == 13
@@ -139,7 +143,7 @@ def read_text(path):
 
 
 def atomic_json(path, value):
-    path = Path(path)
+    path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Repeating a long metadata basename can make the temporary path exceed
     # Windows limits even when the final file itself is valid. Same-directory

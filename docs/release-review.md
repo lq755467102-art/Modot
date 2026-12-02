@@ -1,5 +1,11 @@
 # 公开预览版审查
 
+## Windows x64 预览 .21
+
+- Windows 项目支持长路径。会话创建、文件读取与回写、检查环境回收和停止运行使用一致的路径处理。[长路径用例](../tools/test_project_long_paths.py) · [停止用例](../tools/test_longpath_stop.py)
+- 隔离检查可使用随包 MinGit。退出时等待检查回执写完，失败时保留可恢复的记录。[Git 用例](../tools/test_check_git_runtime.py) · [退出回执用例](../tools/test_check_shutdown_receipts.py)
+- 区分启动预览和管理已有预览，目录未继续选用时仍可停止已启动的预览。[预览可见性用例](../tools/test_preview_tool_visibility.py)
+
 ## Windows x64 预览 .20
 
 - 下载与后台进程分别显示。需要结果的任务可以暂停等待，结果返回后自动续接。模型请求遇到可恢复的网络故障时，宿主可在网络恢复后继续。[后台任务用例](../tools/test_async_checks.py) · [断网续接用例](../tools/test_provider_recovery.py)

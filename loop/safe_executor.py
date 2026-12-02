@@ -21,7 +21,9 @@ import tempfile
 import threading
 import time
 from . import workbench as W, permissions, sandbox_lifecycle as lifecycle
-from .core_runtime import tool_python
+from .authority_paths import normalized
+from .core_runtime import git_for_windows_binaries, git_runtime_files, tool_python
+from .windows_paths import io_path, resolve_path
 
 EXCLUDED = {".git", ".harness", ".harness-check", ".workbuddy", ".codex", ".ssh", ".aws", ".azure", ".venv", "venv", "__pycache__", "plugin-connections"}
 SECRET_NAMES = {"api-token", "credentials.env", "models.json", "grants.jsonl", ".npmrc", ".pypirc", "id_rsa", "id_ed25519"}
@@ -31,6 +33,8 @@ _cleanup_slots = threading.BoundedSemaphore(2)
 _python_lock = threading.Lock()
 _python_cache = {}
 _python_failures = {}
+_git_lock = threading.Lock()
+_git_cache = {}
 _runtime_signature_lock = threading.Lock()
 _runtime_signatures = {}
 _runtime_fingerprint_workers = ThreadPoolExecutor(thread_name_prefix="runtime-fingerprint")
@@ -183,9 +187,7 @@ def _remove(base, *, parent=None):
     parent = Path(tempfile.gettempdir()).resolve() if parent is None else Path(parent)
     if base.is_symlink() or getattr(base,"is_junction",lambda:False)() or base.resolve().parent != parent or not base.name.startswith("harness-task-"):
         raise W.Problem("sandbox_cleanup", "执行目录身份变化，未递归清理", 503)
-    target = str(base.resolve())
-    if os.name=='nt' and not target.startswith('\\\\?\\'):
-        target='\\\\?\\UNC\\'+target[2:] if target.startswith('\\\\') else '\\\\?\\'+target
+    target = str(io_path(base.resolve(), tree=True))
     deadline=time.monotonic()+1
     while True:
         try:shutil.rmtree(target);return
@@ -211,10 +213,8 @@ def _public_runtime_data(path, source):
 def _copy(source, destination, *, runtime=False, trusted=False, public_data=False, incremental=False,
           previous=None, changed=None, excluded=frozenset()):
     count, total = 0, 0
-    source = Path(source).resolve()
-    if os.name == "nt" and not str(source).startswith("\\\\?\\"):
-        value = str(source)
-        source = Path("\\\\?\\UNC\\"+value[2:] if value.startswith("\\\\") else "\\\\?\\"+value)
+    source = io_path(resolve_path(source), tree=True)
+    destination = io_path(destination, tree=True)
     pending = [(source, destination)]
     retained = set()
     sizes = dict(previous or {})
@@ -351,6 +351,10 @@ def private_dir_mode(path, mode):
         except (OSError, ValueError):
             pass
         else:
+            # Compare the resolved filesystem identity regardless of the
+            # extended spelling used to let Python clean up long descendants.
+            if parent.drive.startswith("\\\\\\\\?\\\\") and len(parent.drive) == 6 and parent.drive[-1] == ":":
+                parent = Path(str(parent)[4:])
             if any(parent.is_relative_to(directory) for directory in private_directories):
                 return 0o777
     return mode
@@ -418,6 +422,46 @@ def _shared_python(runtime, minimal):
         return _python_cache[key][0]
 
 
+def bundled_git():
+    app = W.P.app_root()
+    launchers = (app.parent / "git/cmd/git.exe", app / "desktop/git/cmd/git.exe",
+                 os.environ.get("HARNESS_GIT"))
+    for launcher in launchers:
+        if binary := next(git_for_windows_binaries(launcher), None):
+            return binary
+    return None
+
+
+def _shared_check_git(binary):
+    fingerprint = _runtime_fingerprint(binary.parent)
+    key = (binary, fingerprint)
+    with _git_lock:
+        if (cached := _git_cache.get(key)) and cached.is_file():
+            return cached
+        base, _ = lifecycle.allocate("runtime")
+        target = base / "git"
+        try:
+            # Checks get the offline binaries only, without the host's Git config or helpers.
+            _acl(base, "S-1-15-2-1", "RX")
+            _acl(base, "S-1-15-2-2", "RX")
+            target.mkdir()
+            (target / "templates").mkdir()
+            sizes = {}
+            for file in git_runtime_files(binary):
+                staged = target / file.name
+                shutil.copyfile(file, staged)
+                sizes[file.name] = staged.stat().st_size
+            if _runtime_fingerprint(binary.parent) != fingerprint:
+                raise W.Problem("sandbox_runtime", "Git 工具链在准备期间变化，未执行检查", 409)
+            lifecycle.runtime_ready(base, sizes)
+        except BaseException:
+            lifecycle.retire_owned(base)
+            raise
+        atexit.register(lifecycle.retire_owned, base)
+        _git_cache[key] = target / binary.name
+        return _git_cache[key]
+
+
 def _clear_runtime(base, name='runtime'):
     if name not in {'runtime','node-runtime'}:
         raise W.Problem('cache_changed', '无效的运行时目录', 409)
@@ -439,7 +483,7 @@ def _runtime(base, argv, minimal=False, *, paths, shared=False, lease=None):
             _runtime(base,["python","-c","pass"], minimal, paths=paths, shared=shared,lease=lease)
         if any(re.search(r'(?i)(?<![\w.-])node(?:\.exe)?(?![\w.-])', arg) for arg in argv[1:]) and shutil.which('node'):
             _runtime(base,['node'], minimal, paths=paths, shared=shared, lease=lease)
-    if Path(argv[0]).is_absolute() and Path(argv[0]).is_relative_to(base/"workspace"):
+    if Path(argv[0]).is_absolute() and normalized(argv[0]).is_relative_to(base/"workspace"):
         return argv
     if exe in {"node", "node.exe"}:
         resolved = shutil.which(argv[0])
@@ -863,7 +907,7 @@ def _prepare_source(root, target, lease, *, source_revision, readonly_source, tr
     return direct
 
 
-def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None):
+def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False):
     """Start an actual Windows AppContainer or fail before any user code runs."""
     if os.name != "nt":
         raise W.Problem("sandbox_unavailable", "此平台尚无已验证隔离执行器，未降级执行", 503)
@@ -899,7 +943,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
     spawned = False
     launched = result = None
     try:
-        root = Path(cwd).resolve(strict=True)
+        root = resolve_path(cwd, strict=True)
         target = base/"workspace"
         profile = lease.get("profile") if lease else None
         profile = profile or CN.ensure_profile(name=name)
@@ -948,15 +992,26 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
         for arg in argv:
             try:
                 p = Path(arg)
-                mapped = str(target/p.resolve().relative_to(root)) if p.is_absolute() and p.resolve().is_relative_to(root) else arg
+                resolved = resolve_path(p) if p.is_absolute() else None
+                mapped = (str(io_path(target / resolved.relative_to(root)))
+                          if resolved is not None and resolved.is_relative_to(root) else arg)
             except (OSError, ValueError):
                 mapped = arg
             command.append(mapped)
         runtime_start = time.monotonic()
         runtime_paths = []
         with runtime_preparation:
-            command = _runtime(base, command, minimal_runtime, paths=runtime_paths, shared=defer_cleanup,
-                               lease=lease if lease and pool.task_scope(lease['scope']) else None)
+            git_source = bundled_git() if stage_git else None
+            check_git = _shared_check_git(git_source) if git_source is not None else None
+            if stage_git and command[0].casefold() in {"git", "git.exe"}:
+                if check_git is None:
+                    raise W.Problem("sandbox_git_unavailable", "检查环境没有随包 Git，未启动命令", 503)
+                command[0] = str(check_git)
+            else:
+                command = _runtime(base, command, minimal_runtime, paths=runtime_paths, shared=defer_cleanup,
+                                   lease=lease if lease and pool.task_scope(lease['scope']) else None)
+            if check_git is not None:
+                runtime_paths.append(check_git.parent)
         if python_utf8 and python_command:
             # This is an interpreter default for the selected check environment;
             # a caller's explicit later -X option keeps normal Python precedence.
@@ -981,7 +1036,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                 verify_copy(target)
                 source_reused = False
         copied = time.monotonic()
-        if not Path(command[0]).is_relative_to(target):
+        if not normalized(command[0]).is_relative_to(target):
             command = _powershell_workspace(command)
         # 子进程仅继承明确列出的基础环境；用户目录和临时目录重定向到任务副本，不透传宿主凭据。
         safe = {k:v for k,v in (os.environ if env is None else env).items() if k.upper() in {"SYSTEMROOT", "WINDIR", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}}
@@ -990,7 +1045,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
         safe["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
         if mount is None:
             execution_cwd = W.file_path_from_root(target.resolve(), working_directory)
-            valid_cwd = execution_cwd.is_dir()
+            valid_cwd = io_path(execution_cwd).is_dir()
         else:
             relative = '' if working_directory == '.' else project_view.normalize(working_directory)
             execution_cwd = target / relative
@@ -1016,6 +1071,13 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
         safe.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary), USERPROFILE=str(target), HOME=str(target),
                     LOCALAPPDATA=str(scratch), APPDATA=str(target),
                     PATH=os.pathsep.join(map(str, [*runtime_paths, Path(os.environ.get("SystemRoot","C:/Windows"))/"System32"])))
+        if check_git is not None:
+            # AppContainer cannot create the files backend's HEAD lock. This default
+            # only affects new repositories initialized inside the check process.
+            safe.update(HARNESS_GIT=str(check_git), GIT_EXEC_PATH=str(check_git.parent),
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+                        GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.longpaths", GIT_CONFIG_VALUE_0="true",
+                        GIT_TEMPLATE_DIR=str(check_git.parent / "templates"), GIT_DEFAULT_REF_FORMAT="reftable")
         if preparation is not None:
             safe["MODOT_TEST_ENV"] = str(preparation)
         if mount and mount.output_name:
@@ -1032,7 +1094,15 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             validate()
         lifecycle.link_runtime(base, runtime_paths)
         spawned = True  # No retry once process creation has been attempted.
-        launched = launch(command, execution_cwd, safe, profile, merge, memory, processes, duplex) if duplex else launch(command, execution_cwd, safe, profile, merge, memory, processes)
+        try:
+            launched = launch(command, execution_cwd, safe, profile, merge, memory, processes, *([duplex] if duplex else []))
+        except OSError as error:
+            if (getattr(error, "winerror", None) in {206, 267}
+                    and len(str(execution_cwd).encode("utf-16-le", "surrogatepass")) >= 2 * 259):
+                raise W.Problem("sandbox_command_directory_too_long",
+                                f"Windows 无法在该隔离工作目录启动 {Path(argv[0]).name}：{working_directory}。"
+                                "可从项目根目录启动，并把目标路径作为参数。", 409) from error
+            raise
         native, family, out, err = launched[:4]
         applied_memory = family.memory_limit()
         if applied_memory != memory:
@@ -1048,6 +1118,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             sourceMode=('readonly_overlay' if readonly_source else 'project_overlay') if mount else ('readonly' if readonly_source else 'writable_copy'),
             memoryLimitBytes=applied_memory,
             writableDirectories=[str(scratch), str(target/'.harness-check')] if readonly_source else [str(scratch), str(target)])
+        if stage_git:
+            result.execution_environment['gitAvailable'] = check_git is not None
         if safe.get('MODOT_TASK_OUTPUT'):
             result.execution_environment['taskOutputDirectory'] = safe['MODOT_TASK_OUTPUT']
             result.execution_environment['writableDirectories'].append(safe['MODOT_TASK_OUTPUT'])
@@ -1107,7 +1179,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                     trusted_source=trusted_source, retain_output=retain_output, populate_workspace=populate_workspace,
                     workspace_scope=workspace_scope, source_guard=source_guard, readonly_source=readonly_source,
                     source_revision=source_revision, python_utf8=python_utf8, record_view=record_view,
-                    include_record=include_record, working_directory=working_directory, project_view=project_view)
+                    include_record=include_record, working_directory=working_directory, project_view=project_view,
+                    stage_git=stage_git)
                 result.startup_timings["reuseFallback"] = getattr(error, "code", "reset_failed")
                 return result
             raise

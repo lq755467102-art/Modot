@@ -79,6 +79,7 @@ from loop import native_entry
 from loop import control as CTRL                        # noqa: E402
 from loop.policy import Policy                          # noqa: E402
 from loop.lease import Lease, describe                  # noqa: E402
+from loop.windows_paths import io_path                  # noqa: E402
 
 SYSTEM = (
     "你是执行者。按当前用户要求完成任务，依据实际源码、工具结果和用户答复作判断；"
@@ -895,13 +896,11 @@ def main(argv=None) -> int:
     #   每轮开始先清掉旧的 —— 上一轮点过的「停」不许带进这一轮，
     #   否则现象是"刚启动就退出"，看起来像崩了，实际是旧请求没清。
     _ctrl = CTRL.path(_sess.dir)
-    # ★ 传**目录**（clear 要的是会话目录）。把 path(文件) 直接传进去，
-    #   它会再拼一次文件名，变成 control.json/control.json —— 永远删不掉。
     _managed_child = bool(_execution_config and _execution_config.get("subtaskId"))
-    _old_stop = not _managed_child and _ctrl.exists()
+    _old_stop = not _managed_child and io_path(_ctrl).exists()
     if not _managed_child:
         CTRL.clear(_sess.dir)
-    if _old_stop:
+    if _old_stop and not io_path(_ctrl).exists():
         # 旧的停止请求清掉了，但"停过"这件事要留下：否则人会奇怪"为什么刚才停了"。
         print("⚠ 清掉了上一轮留下的停止请求（不清的话这一轮开跑第一秒就会被它停掉）")
     _watch = CTRL.StopWatch(_ctrl, deadline=CTRL.benchmark_deadline(_sess.dir, "executor"))

@@ -4,22 +4,153 @@ from contextvars import copy_context
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import threading
 import time
+import warnings
 
 from . import agent_gateway, baseline, check_sessions, code_service as C, control, permissions
 from . import project_shell, project_task_view, project_transaction, workbench as W
 from .tools import current_call, reset_call, set_call, set_stop
+from .windows_paths import io_path
 
 
 _jobs = {}
 _lock = threading.Lock()
+_RECEIPT_ERRORS = (W.Problem, OSError, sqlite3.Error, ValueError, RuntimeError)
+_INTERRUPTED = {'approval_revoked', 'resource_denied', 'conversation_closed', 'security_stopped'}
+
+
+def _receipt_path(operation_id):
+    return W.home() / 'pending-shell-receipts' / (operation_id + '.json')
+
+
+def _checkpoint(session, operation_id):
+    if not re.fullmatch(r'[0-9a-f]{32}', operation_id):
+        return {}
+    record = W.read(_receipt_path(operation_id))
+    if (isinstance(record, dict) and record.get('session') == session
+            and isinstance(record.get('terminal'), dict)
+            and record['terminal'].get('operationId') == operation_id
+            and isinstance(record['terminal'].get('execution'), dict)):
+        return record
+    return {}
+
+
+def unconfirmed_receipt(session, operation_id):
+    record = _checkpoint(session, operation_id)
+    if record.get('error'):
+        return _unconfirmed(record['terminal'], record['error'])
+    return None
+
+
+def awaited_receipt(session, operation):
+    """Return a deliverable result after durable settlement, or a visible failure."""
+    if not operation.get('backgroundPublished'):
+        record = _checkpoint(session, operation['id'])
+        if record.get('error'):
+            return _unconfirmed(record['terminal'], record['error'])
+        if record:
+            return None
+    return dict(operation['result']) if operation['state'] != 'running' else None
+
+
+def _unconfirmed(terminal, error):
+    exit_code = terminal['execution'].get('exitCode')
+    status = '命令已退出' if type(exit_code) is int else '命令的退出状态待核对'
+    return dict(ok=False, code='shell_receipt_unconfirmed', operationId=terminal['operationId'],
+                processId=terminal.get('processId'), receiptError=error,
+                execution=dict(state='unknown', exitCode=exit_code),
+                error=status + '，终态回执未完整保存。项目改动及输出按原记录核对，请勿重复执行。')
+
+
+def _release_draft(view, operation, terminal):
+    background = view.record.get('backgroundShells', {})
+    operation_id = operation['id']
+    if background.get(operation_id) != operation['owner']:
+        return
+    interrupted = (terminal['execution']['state'] == 'cancelled'
+                   or terminal.get('code') in _INTERRUPTED)
+    old_run = view.record.get('interruptedShellRun')
+    view.record['backgroundShells'] = {key: owner for key, owner in background.items() if key != operation_id}
+    run = operation['source']['runId']
+    if interrupted and view.record.get('active') and view.record['task'][1] == run:
+        view.record['interruptedShellRun'] = run
+    try:
+        view.save()
+    except OSError:
+        view.record['backgroundShells'] = background
+        if old_run is None:
+            view.record.pop('interruptedShellRun', None)
+        else:
+            view.record['interruptedShellRun'] = old_run
+        raise
+
+
+def _save_terminal(session, terminal, view):
+    operation_id = terminal['operationId']
+    operation = C.operation(session, operation_id)
+    if operation['operation'] != 'shell':
+        raise W.Problem('wrong_source', '原操作不属于后台命令', 409)
+    if view is None and operation.get('draftId'):
+        try:
+            view = project_transaction.View.load(project_task_view.store(), operation['draftId'])
+        except FileNotFoundError:
+            pass  # The original draft was already released.
+    if view is None:
+        if operation['state'] == 'running':
+            C.finish(session, operation_id, terminal['execution']['state'], terminal, only_running=True)
+        return
+    with view.lock:
+        operation = C.operation(session, operation_id)
+        if operation['state'] == 'running':
+            C.finish(session, operation_id, terminal['execution']['state'], terminal, only_running=True)
+            operation = C.operation(session, operation_id)
+        _release_draft(view, operation, operation['result'])
+
+
+def _retry_receipt(write):
+    for delay in (.05, .15):
+        try:
+            return write()
+        except _RECEIPT_ERRORS as error:
+            if (isinstance(error, W.Problem) and error.code != 'code_busy'
+                    or isinstance(error, (ValueError, RuntimeError))):
+                raise
+        time.sleep(delay)
+    return write()
+
+
+def _warn_receipt(operation_id, error):
+    warnings.warn('后台命令回执恢复未完成：' + operation_id + ' ' + str(getattr(error, 'code', type(error).__name__)),
+                  RuntimeWarning)
+
+
+def _record_receipt_error(session, terminal, error):
+    operation_id = terminal['operationId']
+    reason = getattr(error, 'code', type(error).__name__)
+    try:
+        W.atomic_json(_receipt_path(operation_id), dict(session=session, terminal=terminal, error=reason))
+    except OSError as checkpoint_error:
+        _warn_receipt(operation_id, checkpoint_error)
+    return _unconfirmed(terminal, reason)
+
+
+def _delete_checkpoint(operation_id):
+    try:
+        io_path(_receipt_path(operation_id)).unlink(missing_ok=True)
+    except OSError as error:
+        _warn_receipt(operation_id, error)
 
 
 def launch(root, resource_id, argv, timeout=None, outside_reason=None, yield_time_ms=None, await_result=False):
     context = current_call() or {}
     if not (context.get('nativeExecutor') and os.environ.get('HARNESS_AGENT_URL')
             and os.environ.get('HARNESS_AGENT_TOKEN')):
+        if yield_time_ms is not None or await_result:
+            return dict(ok=False, code='host_required',
+                        error='后台终端需要应用后端的运行服务，命令未启动。请从 Electron 会话启动。')
         return project_shell.run(root, resource_id, argv, timeout, outside_reason)
     thread, resource, workspace, source = C.context_resource(root, resource_id, 'execute')
     view = project_task_view.for_action(root, thread, resource, workspace, source, 'execute')
@@ -101,18 +232,24 @@ class Command:
             state = 'timed_out'
         terminal = dict(result, operationId=self.id, processId=self.process_id,
                         execution=dict(state=state, exitCode=result.get('exitCode')))
+        checkpoint = dict(session=self.session, terminal=terminal)
         try:
-            with self.view.lock:
-                C.finish(self.session, self.id, state, terminal)
-                self.view.record['backgroundShells'].pop(self.id, None)
-                if self.view.record.get('active') and (state == 'cancelled'
-                        or result.get('code') in {'approval_revoked', 'resource_denied', 'conversation_closed', 'security_stopped'}):
-                    self.view.record['interruptedShellRun'] = self.view.record['task'][1]
-                self.view.save()
+            try:
+                W.atomic_json(_receipt_path(self.id), checkpoint)
+            except OSError as error:
+                _warn_receipt(self.id, error)
+            _retry_receipt(lambda: _save_terminal(self.session, terminal, self.view))
             with self.lock:
                 self.result = terminal
-                if self.yielded:
-                    check_sessions.publish_result(self.session, self.id, self.directory)
+                yielded = self.yielded
+            if yielded:
+                _retry_receipt(lambda: check_sessions.publish_result(self.session, self.id, self.directory))
+            _delete_checkpoint(self.id)
+        except _RECEIPT_ERRORS as error:
+            unconfirmed = _record_receipt_error(self.session, terminal, error)
+            with self.lock:
+                self.result = unconfirmed
+            _warn_receipt(self.id, error)
         finally:
             self.done.set()
             with _lock:
@@ -152,7 +289,7 @@ def start(root, source, args, directory, validate_live):
                     or prior.get('resourceId') != resource_id or prior.get('draftId') != draft
                     or prior.get('awaitResult', False) != await_result):
                 raise W.Problem('process_identity_conflict', '原动作已用于其他命令', 409)
-            return value(prior)
+            return value(thread['id'], prior)
         try:
             view.record.setdefault('backgroundShells', {})[operation] = owner
             view.save()
@@ -183,9 +320,10 @@ def start(root, source, args, directory, validate_live):
         return command.snapshot()
 
 
-def value(operation):
-    if operation['state'] != 'running':
-        return operation['result']
+def value(session, operation):
+    receipt = awaited_receipt(session, operation)
+    if receipt is not None:
+        return receipt
     key = (str(W.home()), operation['id'])
     with _lock:
         command = _jobs.get(key)
@@ -239,7 +377,7 @@ def query(root, source, args, directory, validate_live):
         validate_live()
     validate_live()
     C.context_resource(root, resource_id, register_workspace=False)
-    receipt = value(C.operation(session, operation_id))
+    receipt = value(session, C.operation(session, operation_id))
     if defer and (receipt.get('execution') or {}).get('state') in check_sessions.ACTIVE:
         receipt = dict(receipt, waitReason='required_background')
     if process_id := receipt.get('processId'):
@@ -261,21 +399,66 @@ def recover():
             AND (json_extract(data,'$.state')='running'
                  OR (json_extract(data,'$.backgroundYielded')=1
                      AND coalesce(json_extract(data,'$.backgroundPublished'),0)=0))""").fetchall()
+    operations = {}
     for session, raw in rows:
         op = json.loads(raw)
-        if op['state'] == 'running':
-            owner = op['owner']
-            if W.RT.identity(owner['pid']) in (owner['identity'], 'unknown'):
-                continue
-        directory = W.P.data_root() / 'runs' / session
+        operations[op['id']] = (session, op)
+    # A terminal DB row may still have a draft marker to clear, even if the
+    # command never yielded a background reply.
+    for path in io_path(W.home() / 'pending-shell-receipts', tree=True).glob('*.json'):
+        operation_id = path.stem
+        if operation_id in operations:
+            continue
+        record = W.read(path)
+        session = record.get('session') if isinstance(record, dict) else None
+        if not isinstance(session, str) or not _checkpoint(session, operation_id):
+            continue
         try:
-            if op['state'] == 'running':
-                C.finish(session, op['id'], 'unknown', dict(ok=False, code='unknown', operationId=op['id'],
-                    processId=op.get('processId'), execution=dict(state='unknown', exitCode=None),
-                    error='命令持有者已退出，最终结果待核对，草稿及已收到的日志已保留。'))
-            if directory.is_dir():
-                check_sessions.publish_result(session, op['id'], directory)
-        except (W.Problem, OSError, ValueError) as error:
-            import warnings
+            op = C.operation(session, operation_id)
+        except _RECEIPT_ERRORS as error:
+            _warn_receipt(operation_id, error)
+            continue
+        if op['operation'] == 'shell':
+            operations[operation_id] = (session, op)
+    for operation_id, (session, op) in operations.items():
+        try:
+            _recover_terminal(session, op)
+        except _RECEIPT_ERRORS as error:
+            _warn_receipt(operation_id, error)
 
-            warnings.warn('后台命令回执恢复未完成：' + op['id'] + ' ' + type(error).__name__, RuntimeWarning)
+
+def _recover_terminal(session, op):
+    operation_id = op['id']
+    with _lock:
+        if (str(W.home()), operation_id) in _jobs:
+            return
+    checkpoint = _checkpoint(session, operation_id)
+    terminal = checkpoint.get('terminal')
+    if op['state'] == 'running':
+        owner = op['owner']
+        if (W.RT.identity(owner['pid']) in (owner['identity'], 'unknown')
+                and (not terminal or owner['pid'] != os.getpid())):
+            return
+        if not terminal:
+            source = op['source']
+            process = W.shell_process_for_action(session, source['runId'], source['actionId'],
+                                                 process_id=op.get('processId'), historical=True) or {}
+            terminal = dict(ok=False, code='unknown', operationId=operation_id,
+                            processId=process.get('id') or op.get('processId'),
+                            execution=dict(state='unknown', exitCode=process.get('exitCode')),
+                            error='命令持有者已退出，最终结果待核对，草稿及已收到的日志已保留。')
+    try:
+        if checkpoint:
+            _retry_receipt(lambda: _save_terminal(session, terminal, None))
+        elif terminal:
+            # An abandoned owner alone cannot confirm that its draft is reusable.
+            _retry_receipt(lambda: C.finish(session, operation_id, 'unknown', terminal, only_running=True))
+        directory = W.P.data_root() / 'runs' / session
+        if (op.get('backgroundYielded') or not checkpoint) and io_path(directory).is_dir():
+            _retry_receipt(lambda: check_sessions.publish_result(session, operation_id, directory))
+    except _RECEIPT_ERRORS as error:
+        if checkpoint:
+            _record_receipt_error(session, terminal, error)
+        raise
+    if checkpoint:
+        _delete_checkpoint(operation_id)

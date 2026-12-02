@@ -12,6 +12,7 @@ import time
 from . import change_history, code_service as C, exclusive_file, permissions, repository_staging, safe_executor, workbench as W
 from .filelock import FileLock
 from .tools import current_stop
+from .windows_paths import io_path, resolve_path
 
 
 def inspect_git(root, resource_id, operation="status", directory=".", file=None, commit=None):
@@ -23,11 +24,13 @@ def inspect_git(root, resource_id, operation="status", directory=".", file=None,
     _, resource, ws, _ = C.context_resource(root, resource_id, register_workspace=False)
     path = W.file_path(ws, directory)
     marker = path / ".git"
-    if not path.is_dir() or path != Path(ws["path"]) and path != Path(ws["path"]) / directory:
+    native_marker = io_path(marker)
+    if not io_path(path).is_dir() or path != Path(ws["path"]) and path != Path(ws["path"]) / directory:
         raise W.Problem("invalid_path", "请提供项目内的仓库目录")
-    if baseline.hit("read", path) or marker.is_symlink() or marker.is_junction():
+    if baseline.hit("read", path) or native_marker.is_symlink() or native_marker.is_junction():
         raise W.Problem("resource_denied", "当前授权不能读取该仓库", 403)
-    if not marker.is_dir() and not (marker.is_file() and resource.get("worktreeOf") and path == Path(ws["path"])):
+    if not native_marker.is_dir() and not (
+            native_marker.is_file() and resource.get("worktreeOf") and path == Path(ws["path"])):
         raise W.Problem("not_git_repository", "这个目录没有 Git 仓库；仓库在子目录时请选择该子目录")
     commands = {
         "status": ["status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=all"],
@@ -52,7 +55,7 @@ def inspect_git(root, resource_id, operation="status", directory=".", file=None,
             args += ["--stat"]
         else:
             target = W.file_path({"path": str(path)}, file)
-            if target == path or target.is_dir() or baseline.hit("read", target):
+            if target == path or io_path(target).is_dir() or baseline.hit("read", target):
                 raise W.Problem("resource_denied", "请选择当前仓库内可读的具体文件", 403)
             args += ["--", target.relative_to(path).as_posix()]
     flags = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
@@ -66,11 +69,12 @@ def inspect_git(root, resource_id, operation="status", directory=".", file=None,
 
 
 def _hash(path):
-    with path.open("rb") as stream:
+    with io_path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _scan(root, hidden):
+    root = io_path(root, tree=True)
     files, dirs = {}, set()
     total = 0
     pending = [root]
@@ -108,7 +112,7 @@ class WorkspaceChanges:
         self.ws, self.staging, self.hidden = ws, staging, hidden
         self.changes, self.folders, self.removed_folders = {}, set(), set()
         self.root = Path(ws["path"])
-        self.root_key = repository_staging._identity(self.root.lstat())
+        self.root_key = repository_staging._identity(io_path(self.root).lstat())
         self.checkout = W.file_workspace_state(ws)
         self.ready = False
         self.failure = None
@@ -132,7 +136,7 @@ class WorkspaceChanges:
             target = None
             if rel in final:
                 target = self.staging / str(len(self.changes))
-                shutil.copyfile(root / rel, target)
+                shutil.copyfile(io_path(root / rel), io_path(target))
             self.changes[rel] = target
         self.ready = True
         return {"changedFiles": len(self.changes)}
@@ -169,16 +173,16 @@ class WorkspaceChanges:
         change_id = None
         receipts = []
         with FileLock(W.writer_lock_path(root), check=live), repository_staging._pin(kernel, root) as (_, info):
-            if repository_staging._identity(info) != self.root_key or root.resolve(strict=True) != root:
+            if repository_staging._identity(info) != self.root_key or resolve_path(root, strict=True) != root:
                 raise W.Problem("revision_conflict", "终端运行期间项目目录被替换", 409)
             check()
             W.guard_workspace_writer(root, C.RuntimeView(), exclude_thread=thread["id"])
             for rel in self.folders | self.removed_folders:
-                p = dest(rel)
+                p = io_path(dest(rel))
                 if (rel in self.folders and p.exists()) or (rel in self.removed_folders and not p.is_dir()):
                     raise W.Problem("revision_conflict", "目录已被其他编辑者更改：" + rel, 409)
             for rel in self.changes:
-                p = dest(rel)
+                p = io_path(dest(rel))
                 if (p.exists() and (not p.is_file() or p.stat().st_nlink != 1)
                         or (_hash(p) if p.is_file() else None) != self.base.get(rel)):
                     raise W.Problem("revision_conflict", "项目文件已被其他编辑者更改：" + rel, 409)
@@ -191,7 +195,7 @@ class WorkspaceChanges:
                 for rel in sorted(self.folders, key=lambda v: (v.count("/"), v)):
                     check()
                     with pinned_parent(rel) as target:
-                        target.mkdir()
+                        io_path(target).mkdir()
                     applied.append(rel + "/")
                 for rel, source in sorted(self.changes.items()):
                     check()
@@ -203,7 +207,7 @@ class WorkspaceChanges:
                 for rel in sorted(self.removed_folders, key=lambda v: (-v.count("/"), v)):
                     check()
                     with pinned_parent(rel) as target:
-                        target.rmdir()  # Never remove newly added user files.
+                        io_path(target).rmdir()  # Never remove newly added user files.
                     applied.append(rel + "/")
             except (exclusive_file.Conflict, W.Problem, OSError) as error:
                 if change_id:

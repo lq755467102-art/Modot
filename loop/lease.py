@@ -42,8 +42,7 @@ from pathlib import Path
 
 from .filelock import FileLock, atomic_json
 from . import paths as P            # 程序根 / 数据根，只此一处
-ROOT = P.data_root()               # 数据根（打包后是用户目录；开发时就是仓库根）
-LOCKS = ROOT / "runs" / "locks"
+from .windows_paths import io_path
 
 DEFAULT_TTL = 900          # 15 分钟。比一次最长模型调用（300 秒）宽，比"人离开"短。
 
@@ -55,7 +54,7 @@ def _key(cwd: str | Path) -> str:
 
 
 def path_for(cwd: str | Path) -> Path:
-    return LOCKS / ("%s.json" % _key(cwd))
+    return P.data_root().absolute() / "runs" / "locks" / ("%s.json" % _key(cwd))
 
 
 def _age_sec(stamp: str) -> float:
@@ -71,7 +70,8 @@ class Lease:
 
     def __init__(self, cwd: str | Path, session_id: str, ttl: int = DEFAULT_TTL):
         self.cwd = str(Path(cwd).resolve())
-        self.path = path_for(cwd)
+        # Bind the metadata and kernel lock to the current data root once.
+        self.path = io_path(path_for(cwd))
         self.session_id = session_id
         self.ttl = ttl
         self.held = False

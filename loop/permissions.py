@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from functools import cache
 from . import workbench as W
 from .filelock import FileLock, atomic_json, read_text
+from .windows_paths import io_path
 
 MODES = {"ask": "请求批准", "auto": "帮我批准", "full": "完全访问权限"}
 RANK = {"ask": 0, "auto": 1, "full": 2}
@@ -48,11 +49,12 @@ def expire(row, installed=installed_plugins):
 
 def directory():
     p = W.home() / "security"
-    p.mkdir(parents=True, exist_ok=True)
+    io_path(p).mkdir(parents=True, exist_ok=True)
     return p
 
 
 def _read_profile(p):
+    p = io_path(p)
     if not p.exists():
         return dict(mode="ask", sandboxMode=DEFAULT_SANDBOX, revision=1)
     try:
@@ -79,7 +81,7 @@ def _read_profile(p):
 
 def default_profile():
     folder = directory()
-    path = folder / "default.json"
+    path = io_path(folder / "default.json")
     return _read_profile(path if path.exists() else folder / "profile.json")
 
 
@@ -96,7 +98,7 @@ def profile(session=None):
     session = session or call_session()
     if not session:
         return default_profile()
-    path = _session_path(session)
+    path = io_path(_session_path(session))
     if path.exists():
         return _read_profile(path)
     thread = W.registry()["threads"].get(session, {})
@@ -157,7 +159,7 @@ def change_preset(body, session=None):
 @contextmanager
 def database():
     with FileLock(directory() / "database.lock"):
-        db = sqlite3.connect(directory() / "approvals.sqlite3", timeout=5)
+        db = sqlite3.connect(io_path(directory() / "approvals.sqlite3"), timeout=5)
         try:
             db.execute("CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT, data TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, run TEXT, data TEXT)")

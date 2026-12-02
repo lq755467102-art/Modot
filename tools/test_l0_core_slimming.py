@@ -11,7 +11,8 @@ from tools import test_l0_contract_notes as notes
 
 CORE = {'ask_human','read_project_resource','read_image','inspect_code','search_project_code',
         'read_check_output','edit_project_file','write_project_file','run_project_check',
-        'run_project_shell','download_project_file','inspect_git_repository','open_workroom_file',
+        'run_project_shell','project_process','download_project_file','inspect_project_work',
+        'inspect_git_repository','open_workroom_file',
         'record_working_summary','read_task_requirements','use_tool_group'}
 
 
@@ -32,18 +33,24 @@ class NativeToolsFixture(unittest.TestCase):
 
 
 class NativeCoreTools(NativeToolsFixture):
-    def test_archived_thread_exposes_only_the_history_lookup_before_group_selection(self):
+    def test_history_split_adds_only_history_lookup_before_group_selection(self):
         self.session.task_history_start = 4
         _, registry = self.registry()
         self.assertEqual(exposed(registry), CORE | {'search_conversation_history'})
         registry.get('use_tool_group')({'group': 'history'})
         self.assertIn('read_action_evidence', exposed(registry))
 
+    def test_default_tool_definitions_match_shared_core(self):
+        _, registry = self.registry()
+        self.assertEqual(exposed(registry), CORE)
+
     def test_unclassified_registration_does_not_enter_model_tools(self):
-        _,reg=self.registry(Tool('unclassified_fixture','not a default capability',
-            {'type':'object','properties':{}},lambda:dict(ok=True),zone='offflow',kind='read',readonly=True))
-        self.assertEqual(exposed(reg),CORE)
-        self.assertNotIn('unclassified_fixture',exposed(reg))
+        tool = Tool('unclassified_fixture', 'not a default capability',
+                    {'type': 'object', 'properties': {}}, lambda: dict(ok=True),
+                    zone='offflow', kind='read', readonly=True)
+        _, registry = self.registry(tool)
+        self.assertIs(registry.get(tool.name), tool)
+        self.assertNotIn(tool.name, exposed(registry))
 
     def test_optional_group_selection_survives_reinstall(self):
         core,reg=self.registry()

@@ -1,21 +1,26 @@
 """Projectless conversation behavior through the authenticated API route seam."""
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from loop import workbench as W
+from loop.windows_paths import io_path, resolve_path
 
 
 class ConversationFixture:
-    def setUp(self):
-        test_root = (
-            Path(__file__).resolve().parents[2] / "acceptance" / "_conversation-tests"
-        )
-        test_root.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=test_root)
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+    def setUp(self, *, defer_temp_cleanup=False):
+        # AppContainer supplies a writable TEMP even when the checkout is a volume root.
+        # An extended root lets cleanup reach long descendants and retain
+        # TemporaryDirectory's handling of read-only Git objects.
+        temporary = io_path(tempfile.gettempdir(), tree=True)
+        temp_options = {"delete": False} if defer_temp_cleanup else {}
+        self.temp = tempfile.TemporaryDirectory(prefix="modot-test-", dir=temporary, **temp_options)
+        if not defer_temp_cleanup:
+            self.addCleanup(self.temp.cleanup)
+        self.root = resolve_path(self.temp.name, strict=True)
         p = patch.object(W.P, "data_root", return_value=self.root)
         p.start()
         self.addCleanup(p.stop)
@@ -62,6 +67,28 @@ class ConversationFixture:
 
 
 class ConversationTests(ConversationFixture, unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths")
+    def test_long_path_preserves_new_conversation_permission_profile(self):
+        from loop import permissions
+
+        data = self.root
+        if len(str(data)) < 170:
+            data /= "会" * (170 - len(str(data)) - 1)
+            io_path(data).mkdir()
+        with patch.object(W.P, "data_root", return_value=data):
+            status, created = self.call("POST", body={"permissionMode": "ask"})
+            self.assertEqual(status, 200, created)
+            ident = created["id"]
+            target = permissions._session_path(ident)
+            self.assertGreater(len(str(target)), 260)
+            expected = {"mode": "ask", "sandboxMode": "workspace-write", "revision": 1}
+            self.assertEqual(json.loads(io_path(target).read_text(encoding="utf-8")), expected)
+            # Use a different default to detect any fallback to the default profile.
+            permissions.atomic_json(permissions.directory() / "default.json", dict(expected, mode="auto"))
+            status, reopened = self.call("GET", f"/{ident}/permissions")
+            self.assertEqual(status, 200, reopened)
+            self.assertEqual({key: reopened[key] for key in expected}, expected)
+
     def test_workroom_bootstrap_lists_workspaces_without_scanning_git(self):
         workspace = W.register(str(self.root))
         with patch.object(W, "git_status", side_effect=AssertionError("startup listed Git changes")):

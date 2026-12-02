@@ -18,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from . import workbench as W, projects, conversation_record
 from .evidence_redaction import redact
 from .filelock import FileLock, atomic_json
+from .windows_paths import io_path, resolve_path
 from .policy import Policy
 
 
@@ -128,13 +129,13 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
             )
         resource = dict(resource, **capabilities)
     path = Path(resource["path"])
-    if not path.is_dir() or str(path.resolve()) != resource["path"]:
+    if not io_path(path).is_dir() or str(resolve_path(path)) != resource["path"]:
         raise W.Problem("resource_moved", "代码目录已移动或链接目标变化", 409)
     ws = W.register(str(path)) if register_workspace else dict(path=str(path))
     ws = conversation_record.check_workspace(ws, thread, resource_id)
     if child_task:
         ws = dict(ws, isolatedTask=child_task["id"])
-    if capability and W.local_writer_root(path) != path.resolve():
+    if capability and W.local_writer_root(path) != resolve_path(path):
         raise W.Problem(
             "repository_root_required",
             "代码写入和运行请授权 Git 工作树根目录，子目录可作为只读资料",
@@ -343,7 +344,7 @@ def check_command_key(argv):
 def _check_environment(runtime_identity):
     from .core_runtime import tool_python
     from .permissions import effective_sandbox
-    from .safe_executor import check_options
+    from .safe_executor import bundled_git, check_options
 
     app = W.P.app_root()
     runtimes = (app / "desktop" / "python", app.parent / "python",
@@ -360,6 +361,11 @@ def _check_environment(runtime_identity):
         signatures.append((str(runtime.resolve()), binary.st_size, binary.st_mtime_ns, identity))
         break  # Match the execution seam's first available runtime; do not bind unused alternatives.
     values = [str(app), tool_python(), effective_sandbox(), signatures]
+    if git := bundled_git():
+        identity = runtime_identity(git.parent)
+        if identity is None:
+            return None
+        values.append(('git', str(git), identity))
     node = shutil.which('node')
     if node:
         try:
@@ -390,7 +396,7 @@ def check_environment_observation():
 def native_check_scope(thread, source, ws, state):
     if (source.get('nativeExecutor') and source.get('logicalTaskId')
             and source.get('role') == 'executor' and not ws.get('isolatedTask')):
-        return (thread['id'],'task:'+source['logicalTaskId'],str(Path(ws['path']).resolve()),
+        return (thread['id'],'task:'+source['logicalTaskId'],str(resolve_path(ws['path'])),
                 state.get('branch'),state.get('gitContext') or W.file_workspace_state(ws).get('gitContext'))
 
 
@@ -486,9 +492,9 @@ def check_directory(thread, resource_id, workspace, args):
         raise W.Problem('invalid_directory', '请使用授权资源内的相对目录')
     if value == '.':
         return value
-    root = Path(workspace['path']).resolve(strict=True)
+    root = resolve_path(workspace['path'], strict=True)
     directory = W.file_path_from_root(root, value)
-    if not directory.is_dir() or staged and directory != root:
+    if not io_path(directory).is_dir() or staged and directory != root:
         raise W.Problem('invalid_directory', '目录不存在，或此检查使用资源根的暂存材料')
     return directory.relative_to(root).as_posix()
 
@@ -1333,22 +1339,25 @@ def _search_code(ws, args, stopped):
     staged = ws.get('projectView')
     scope_rel = scope.relative_to(root).as_posix()
     scope_entry = staged.entries.get(scope_rel.casefold()) if staged else None
-    if (not scope.exists() and not scope_entry or scope_entry and scope_entry['kind']=='deleted'
+    native_scope = io_path(scope)
+    if (not native_scope.exists() and not scope_entry or scope_entry and scope_entry['kind']=='deleted'
             or baseline.hit("read", scope)):
         raise W.Problem("resource_denied", "搜索路径不存在或受保护", 403)
-    if scope.is_file() or scope_entry and scope_entry['kind']=='file':
+    if native_scope.is_file() or scope_entry and scope_entry['kind']=='file':
         paths = [scope_rel]
-    elif W.git_exe() and W.safe_git(ws, ["rev-parse", "--is-inside-work-tree"], check=False).returncode == 0:
+    elif (W.git_exe() and W.checkout_marker(root) is not None
+          and W.safe_git(ws, ["rev-parse", "--is-inside-work-tree"], check=False).returncode == 0):
         listed = W.safe_git(ws, ["--literal-pathspecs", "ls-files", "--cached", "--others",
                                  "--exclude-standard", "-z", "--", scope.relative_to(root).as_posix()])
         paths = dict.fromkeys(filter(None, listed.stdout.decode("utf-8").split("\0")))
     else:
         def walk():
-            for folder, dirs, files in os.walk(scope):
+            native_root = io_path(root, tree=True)
+            for folder, dirs, files in os.walk(io_path(scope, tree=True)):
                 dirs[:] = sorted(d for d in dirs if d not in W.IGNORE and not (Path(folder) / d).is_symlink()
                                  and not getattr(Path(folder) / d, "is_junction", lambda: False)())
                 for name in sorted(files):
-                    yield (Path(folder) / name).relative_to(root).as_posix()
+                    yield (Path(folder) / name).relative_to(native_root).as_posix()
         paths = walk()
     if staged:
         names = {p.casefold():p for p in paths}
@@ -1446,7 +1455,7 @@ def _search_code(ws, args, stopped):
                     raise W.Problem('resource_denied', '续查文件已不在可读取范围内', 403)
                 skip('unavailable')
                 continue
-            info = staged.info(relative) if staged else candidate.lstat()
+            info = staged.info(relative) if staged else io_path(candidate).lstat()
             if (not stat.S_ISREG(info.st_mode)
                     or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 if continuing:
@@ -1474,7 +1483,7 @@ def _search_code(ws, args, stopped):
             if staged:
                 raw = staged.read(relative, 0, W.LIMIT + 1)
             else:
-                with candidate.open('rb') as stream:
+                with io_path(candidate).open('rb') as stream:
                     raw = stream.read(W.LIMIT + 1)
             if len(raw) > W.LIMIT:
                 raise W.Problem('search_cursor_stale', '搜索期间文件大小改变，请重新搜索', 409)
@@ -1661,10 +1670,10 @@ def _invoke(root, operation, resource_id, **args):
             page = result if result.get('readMode') == 'stream' else _read_code_page(result, args)
             if "text" in page:
                 return dict(page, ok=True)
-            selected = Path(ws['path']).resolve()
+            selected = resolve_path(ws['path'])
             if W.local_writer_root(selected) != selected:
                 git = dict(available=False, files=[], revision=None, reason='所选资源是 Git 工作树的子目录')
-            elif not os.path.lexists(selected / ".git"):
+            elif not os.path.lexists(io_path(selected / ".git")):
                 extra = {}
                 if args.get('include_check_revision'):
                     check_state = project_task_view.check_state(ws, project_view)
@@ -1904,7 +1913,7 @@ def _invoke(root, operation, resource_id, **args):
                     except FileNotFoundError:
                         exists = False
                 else:
-                    exists = target.exists()
+                    exists = io_path(target).exists()
                 if create and exists:
                     raise W.Problem("revision_conflict", "文件已存在，未覆盖", 409)
                 if project_view is not None and not create:
@@ -2085,7 +2094,8 @@ def _invoke(root, operation, resource_id, **args):
                         op['target']['environment_id'] = process['environmentId']
                 except W.Problem as error:
                     # The runtime check happens while preparing the sandbox, before spawning.
-                    if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime"}:
+                    if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime",
+                                      "verification_retire_failed"}:
                         effect_started = False
                     raise
                 launched = time.monotonic()
@@ -2297,9 +2307,9 @@ def _invoke(root, operation, resource_id, **args):
                         state = 'cancelled'
                     result['operationId'] = op['id']
                     result['execution'] = dict(executed=False, state=state, exitCode=None)
-                elif result['code'] in {"command_not_found", "unsupported_runtime"}:
+                elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed"}:
                     result['execution'] = dict(executed=False, state=state, exitCode=None)
-            if operation == "check" and result["code"] in {"sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime", "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full"}:
+            if operation == "check" and result["code"] in {"sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime", "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full", "verification_retire_failed"}:
                 result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
             if history_id:
                 result["changeId"] = history_id
@@ -2338,11 +2348,12 @@ def _invoke(root, operation, resource_id, **args):
             disposable.discard()
 
 
-def finish(ident, oid, state, result):
+def finish(ident, oid, state, result, *, only_running=False):
     with database() as db:
         updated = db.execute(
             "UPDATE operations SET data=json_set(data,'$.state',?,'$.finished',?,'$.result',json(?)) "
-            "WHERE thread=? AND id=?", (state, time.time(), json.dumps(result), ident, oid)
+            "WHERE thread=? AND id=? AND (?=0 OR json_extract(data,'$.state')='running')",
+            (state, time.time(), json.dumps(result), ident, oid, only_running),
         )
-        if not updated.rowcount:
+        if not updated.rowcount and (not only_running or _read_operation(db, ident, oid) is None):
             raise W.Problem("not_found", "代码处理证据不存在", 404)

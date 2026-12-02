@@ -158,14 +158,20 @@ class ExecutorCore:
             registry.omit({'read_image'})
         self.vision_available = not batch and vision_transcription.install(self.session, self.root, registry, self.stop)
         check_environments = C.adapter(self.root, 'check_environments')
-        from . import agent_gateway, project_download, project_processes, project_shell
+        from . import agent_gateway, permissions, project_download, project_processes, project_shell
         thread = W.registry()["threads"].get(self.session.dir.name, {})
-        if project_download.accepts_thread(thread):
-            from . import account_balance, local_file_access, permissions
-            if permissions.run_sandbox(self.session.run_id, self.session.dir.name) == 'danger-full-access':
+        ordinary_conversation = project_download.accepts_thread(thread)
+        preview_start = registry.get('start_application')
+        if ordinary_conversation or preview_start:
+            sandbox = permissions.run_sandbox(self.session.run_id, self.session.dir.name)
+            if preview_start and W.host_transport_block('preview', sandbox):
+                registry.omit({'start_application'})
+        if ordinary_conversation:
+            from . import account_balance, local_file_access
+            if sandbox == 'danger-full-access':
                 local_file_access.install(registry, self.session)
             account_balance.install(registry, self.session, provider)
-        has_checkout = project_download.accepts_thread(thread) and any(
+        has_checkout = ordinary_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
@@ -304,12 +310,12 @@ class ExecutorCore:
         self.registry = registry  # Local tool contracts; never serialized into model text.
 
     def _stage_tools(self, registry, *, local_skills=False):
+        advertised = set(registry.names())
         groups = {
             'verification': {'inspect_delivery','record_delivery_evidence','read_check_queue','replace_failed_check_entry','record_troubleshooting','stop_project_check'},
             'workroom': {'review_test_environment','test_workroom'},
             'recovery': {'undo_own_project_write','prepare_file_restoration','restore_project_file','read_code_history'},
             'debug': {n for n in registry.names() if 'python_debug' in n},
-            'applications': {'start_application','inspect_application','stop_application'},
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
             'artifacts': {'transform_image','publish_artifact','read_artifact'},
@@ -318,7 +324,13 @@ class ExecutorCore:
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
         }
-        advertised = set(registry.names())
+        applications = advertised & {'start_application', 'inspect_application', 'stop_application'}
+        application_hint = ''
+        if applications:
+            groups['applications'] = applications
+            application_hint = ('applications=完全访问下启动本地预览，查看或停止已有实例；'
+                                if 'start_application' in applications else
+                                'applications=查看或停止已有本地预览，受限档无法启动；')
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
             'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','project_process','download_project_file','inspect_project_work',
@@ -383,7 +395,7 @@ class ExecutorCore:
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
-            'debug=Python调试；applications=运行应用；subtasks=子任务；memory=记忆采集/升格；'
+            f'debug=Python调试；{application_hint}subtasks=子任务；memory=记忆采集/升格；'
             f'{skill_hint}artifacts=成果/图片；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
@@ -728,7 +740,7 @@ class ExecutorCore:
 
     def awaited_background(self, messages):
         """Deliver terminal results once and report which dependencies still run."""
-        from . import check_sessions, projects
+        from . import check_sessions, project_processes, projects
         from .tool_results import check_receipt, terminal_check_version
         from .working_context import fold_state_updates
 
@@ -770,16 +782,21 @@ class ExecutorCore:
                     facts[oid] = dict(operationId=oid, state='unavailable',
                                       error='项目范围或所选目录已变化，无法读取原后台结果。')
                 continue
-            if op['state'] == 'running':
-                pending.append(oid)
-                continue
             prior = observed.get(oid, {})
             if op['operation'] == 'shell':
-                value = dict(op['result'])
-                if oid not in retained and (prior.get('execution') or {}).get('state') == op['state']:
+                value = project_processes.awaited_receipt(ident, op)
+                if value is None:
+                    pending.append(oid)
+                    continue
+                state = (value.get('execution') or {}).get('state', op['state'])
+                if (oid not in retained and (prior.get('execution') or {}).get('state') == state
+                        and prior.get('code') == value.get('code')):
                     continue
                 value['readOutput'] = dict(tool='project_process', resource_id=rid, operation_id=oid)
             else:
+                if op['state'] == 'running':
+                    pending.append(oid)
+                    continue
                 value = check_receipt(check_sessions.result(op), dict(resource_id=rid))
                 version = terminal_check_version(value)
                 if oid not in retained and version and terminal_check_version(prior) == version:

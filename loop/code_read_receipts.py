@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import projects, workbench as W
 from .context_manager import fingerprint
+from .windows_paths import io_path, resolve_path
 
 
 _SOURCE = "_harnessCodePage"
@@ -101,7 +102,7 @@ def for_request(session, body, *, reuse=True):
                 selected = not snapshot or any(row["id"] == resource_id for row in snapshot["resources"])
                 if selected and resource and resource["kind"] == "code" and resource["permission"] == "read":
                     root = Path(resource["path"])
-                    if root.is_dir() and str(root.resolve()) == resource["path"]:
+                    if io_path(root).is_dir() and str(resolve_path(root)) == resource["path"]:
                         binding = _binding(scope["projectId"], resource)
             except (W.Problem, OSError):
                 pass
