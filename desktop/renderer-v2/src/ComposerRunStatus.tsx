@@ -45,6 +45,18 @@ function providerStatus(events: EventRow[] | undefined, runId: string, end?: Eve
   return { kind: "reconnecting", label: "模型请求异常 · 正在重试" };
 }
 
+function waitingForBackground(events: EventRow[] | undefined, runId: string): Status | undefined {
+  if (!events) return;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.run_id !== runId || !parentEvent(event)) continue;
+    if (event.act === "background_wait") {
+      return event.state === "waiting" ? {kind:"waiting", label:"等待后台结果"} : undefined;
+    }
+    if (providerProgress.has(event.act)) return;
+  }
+}
+
 type RunFacts = {
   runtime?: Runtime;
   end?: EventRow;
@@ -78,7 +90,7 @@ function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApp
   if (phase === "preparing") return { kind: "running", label: "准备中" };
   if (phase !== "running" || !runId) return unconfirmed;
 
-  return providerStatus(events, runId) ?? { kind: "running", label: "运行中" };
+  return providerStatus(events, runId) ?? waitingForBackground(events, runId) ?? { kind: "running", label: "运行中" };
 }
 
 export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, notice, onLatest, children }: RunFacts & {

@@ -33,7 +33,7 @@ def safe_stop(path, body):
         )
         or bool(
             re.fullmatch(
-                r"/api/v2/conversations/threads/[A-Za-z0-9._-]{1,100}/previews/[0-9a-f]{32}/stop",
+                r"/api/v2/conversations/threads/[A-Za-z0-9._-]{1,100}/(?:previews|project-processes)/[0-9a-f]{32}/stop",
                 path,
             )
         )

@@ -297,6 +297,7 @@ obj(
     workspaceId=S,
     kind=S,
     argv=array(S),
+    pid=N,
     state=S,
     exitCode={"type": ["number", "null"]},
     revision=NULL_S,
@@ -710,7 +711,7 @@ obj(
     catchingUp=B,
 )
 obj("ShellTranscript", "command state exitCode", command=NULL_S, state=NULL_S, exitCode={"type": ["number","null"]},
-    error=NULL_S, timedOut=B, processState=NULL_S)
+    error=NULL_S, timedOut=B, processState=NULL_S, pid=N)
 obj(
     "EvidenceOutput",
     "text next hasMore complete",

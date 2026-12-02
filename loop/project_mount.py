@@ -242,8 +242,11 @@ class Mount:
         try:
             self.attachment = dict(path=str(self.target), parentKey=_key(self.target.parent),
                                    key=_key(self.target), volume=os.readlink(self.target))
-            self.view.record.setdefault('mounts', []).append(self.attachment)
-            self.view.save()
+            if command := getattr(view, 'shell_operation', None):
+                self.attachment['operationId'] = command
+            with self.view.lock:
+                self.view.record.setdefault('mounts', []).append(self.attachment)
+                self.view.save()
         except BaseException:
             self.lib.DokanCloseHandle(self.handle)
             raise
@@ -256,8 +259,9 @@ class Mount:
             detach(self.attachment)
             if self.material:
                 self.material.discard()
-            self.view.record['mounts'].remove(self.attachment)
-            self.view.save()
+            with self.view.lock:
+                self.view.record['mounts'].remove(self.attachment)
+                self.view.save()
 
     def _callbacks(self):
         w, f = T.LPCWSTR, PTR(FileInfo)

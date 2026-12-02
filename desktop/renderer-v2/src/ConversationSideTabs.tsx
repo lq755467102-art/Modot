@@ -1,6 +1,7 @@
 // 管理会话侧栏的页签状态，并组织工作区、资料、关联会话和子任务视图。
 // 主要引用方包括 `AgentHome.tsx` 和 `BrowserPane.tsx`。
 import { useUiLanguage } from "./UiLanguage";
+import type { UiMessage } from "./uiMessages";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, loadJSON, queryString, saveJSON, wsPath } from "./client";
@@ -11,7 +12,7 @@ import { UiIcon } from "./UiIcon";
 import {browserAddress} from "./browserAddress";
 import {useConversationScroll} from "./useConversationScroll";
 import {useThreadReader} from "./useThreadReader";
-import type { Conversation, GitState, ProcessRun, ProjectResource, RunChangeSummary, SubtaskOverview, Workspace } from "./generated";
+import type { Conversation, GitState, ProcessRun, ProjectResource, RunChangeSummary, SubtaskOverview, SubtaskOverviewItem, Workspace } from "./generated";
 
 export type SideTab = "start" | "changes" | "browser" | "agents" | "sources" | "git" | "terminal" | "environment" | "handoff" | `chat:${string}` | `link:${string}`;
 // `AgentHome.tsx` 按会话持有该状态。
@@ -62,10 +63,26 @@ function taskStatus(task: SubtaskOverview["tasks"][number]){
   const delivery=task.resultDelivery;
   return (states[task.state] || "待核对")+(delivery?" · "+deliveryLabels[delivery]:"");
 }
-const states: Record<string, string> = {
+const states: Record<string, UiMessage> = {
   queued: "排队中", preparing: "准备中", running: "进行中", stopping: "正在停止", unknown: "待核对",
   completed: "已完成", failed: "失败", blocked: "受阻", cancelled: "已取消", paused: "已暂停",
 };
+
+export function ConversationSubtasks({tasks, onOpen}: {
+  tasks: readonly SubtaskOverviewItem[];
+  onOpen: (task: SubtaskOverviewItem) => void;
+}) {
+  const {t} = useUiLanguage();
+  return <>{tasks.map(task => <div key={task.id} className="conversation-subtask" data-state={task.state}>
+    <button type="button" onClick={() => onOpen(task)}>
+      <UiIcon name="agents"/>
+      <span>{t("子 Agent")}</span>
+      <span className="conversation-subtask-title" title={task.title}>{task.nickname} · {task.title}</span>
+      <small aria-live="polite">{t(states[task.state] ?? "待核对")}</small>
+      <span aria-hidden="true">›</span>
+    </button>
+  </div>)}</>;
+}
 
 // 以父会话标识轮询子任务全局概述，供工具栏和详情共用。
 export function useSubtaskOverview(id: string) {
@@ -194,7 +211,8 @@ export function SideTabs({ state, labels, onOpen, onClose, children }: {
 // 以 `AgentHome.tsx` 传入的运行和焦点为默认筛选。
 // 定位原子任务时固定所属轮次，当前运行推进后仍可审阅原项。
 export function AgentOverviewPane({ conversationId, query, currentRun, focus,visible,onRead }: {
-  conversationId: string; query: ReturnType<typeof useSubtaskOverview>; currentRun?: string; focus?:{id?:string;serial:number};
+  conversationId: string; query: ReturnType<typeof useSubtaskOverview>; currentRun?: string;
+  focus?:{id?:string;run?:string;serial:number};
   visible:boolean;onRead:(owner:string,keys:string[])=>void;
 }) {
   const storageKey = "subtask-overview-all-" + conversationId;
@@ -205,7 +223,7 @@ export function AgentOverviewPane({ conversationId, query, currentRun, focus,vis
   const opener = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const position = useRef(0);
-  useEffect(()=>{if(focus){setAll(false);setPinnedRun(currentRun);setOpened(focus.id);}},[focus]);
+  useEffect(()=>{if(focus){setAll(false);setPinnedRun(focus.run || currentRun);setOpened(focus.id);}},[focus]);
   const detail = query.error ? undefined : query.data?.tasks.find(task => task.id === opened);
   const runId = pinnedRun || currentRun;
   const groups = new Map<string, SubtaskOverview["tasks"]>();

@@ -2,7 +2,7 @@
 
 **面向本地项目的轻量级 AI 编程助手，会话直连代码工作间，记忆可查看、编辑和替换。**
 
-[下载 Windows x64 预览版 .19](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.19/Modot-Preview-0.2.0-preview.19-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.19/SHA256SUMS.txt) · [发行说明](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.19) · [English](README.en.md) · [源码可用许可](LICENSE.zh-CN.md)
+[下载 Windows x64 预览版 .20](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.20/Modot-Preview-0.2.0-preview.20-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.20/SHA256SUMS.txt) · [发行说明](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.20) · [English](README.en.md) · [源码可用许可](LICENSE.zh-CN.md)
 
 在同一条会话里定位源码、审查改动、运行测试。工作间和会话共用项目、权限与操作记录。连接自己的模型，用 Skills 和 MCP 工具扩展能力，也可以为专项任务选择其他模型。
 

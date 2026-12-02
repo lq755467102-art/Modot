@@ -30,6 +30,7 @@
 .workroom-workspace .file-tab-close{min-width:26px;padding-inline:5px!important}
 .workroom-workspace .file-feedback{font-size:11px;color:var(--app-muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workroom-workspace .file-feedback[role=alert]{color:var(--app-accent)}
+.workroom-workspace > .modal-backdrop {z-index:80}
 .workroom-file-dialog{max-width:min(520px,90vw);max-height:85vh;overflow:auto;padding:22px;background:var(--app-panel);color:var(--app-ink);border:1px solid var(--app-line);border-radius:var(--app-popover-radius)}
 .workroom-file-dialog p{overflow-wrap:anywhere;font-size:13px}
 .workroom-file-dialog form>label{display:grid;gap:8px;margin-block:14px}

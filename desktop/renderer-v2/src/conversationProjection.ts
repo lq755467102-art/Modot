@@ -14,6 +14,7 @@ export type ConversationItem = {
   thoughtOnly?: boolean;
   pendingExplanation?: boolean;
   thoughtBoundaries?: { offset: number; thoughtId: string }[];
+  progressThought?: ConversationItem;
   streaming?: boolean;
   roleSummary?: boolean;
 };
@@ -82,8 +83,10 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   const streams = new Map<string, { turn: unknown; parts: number[] }>();
   const closedReplies = new Map<string, Map<number, number[]>>();
   const contextPreparation = new Map<string, number>();
+  const recoveries = new Map<string, number>();
+  const backgroundWaits = new Map<string, number>();
   const removed = new Set<number>();
-  // 思考标题沿用动作或收尾状态，公开进度由原正文承载。
+  // 公开进度承载具体目的，原始思考的标题无需复述工具名称。
   function finishThoughtText(scope: string, label = "梳理当前步骤") {
     const index = explanations.get(scope);
     if (index !== undefined)
@@ -162,7 +165,44 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (e.act === 'provider_recovery') {
       const labels:Record<string,string>={waiting:'正在重连上游，任务进度保留',recovered:'连接已恢复，继续任务',exhausted:'上游暂不可用，进度已保存',cancelled:'已取消重连',failed:'模型请求失败'};
-      items.push({id,kind:'activity',role,text:labels[String(e.state)]||'正在连接上游',event:e});
+      const key = `${scope}:recovery:${e.requestId || id}`;
+      const prior = recoveries.get(key);
+      const item: ConversationItem = {id:key,kind:'activity',role,text:labels[String(e.state)]||'正在连接上游',event:e};
+      if (prior === undefined) {
+        recoveries.set(key, items.length);
+        items.push(item);
+      } else {
+        items[prior] = item;
+      }
+      continue;
+    }
+    if (e.act === 'background_wait') {
+      const key = `${scope}:background:${e.turn}`;
+      const prior = backgroundWaits.get(key);
+      const text = e.state === 'waiting' ? '等待后台结果' :
+        e.state === 'ready' ? '后台结果已返回，继续任务' : '已停止等待后台结果';
+      const item: ConversationItem = {id:key,kind:'activity',role,text,event:e};
+      if (prior === undefined) {
+        backgroundWaits.set(key, items.length);
+        items.push(item);
+      } else {
+        items[prior] = item;
+      }
+      continue;
+    }
+    if (e.act === 'network_activity' && e.action_id && typeof e.networkHost === 'string') {
+      const key = `${scope}:action:${e.action_id}`;
+      const prior = actions.get(key);
+      const old = prior === undefined ? undefined : items[prior];
+      const observedNetwork = {kind:e.networkKind, host:e.networkHost, state:e.networkState,
+        operation:e.networkOperation, httpStatus:e.httpStatus, bytes:e.bytesReceived};
+      const event = {...(old?.event || e), observedNetwork, eventCard:old?.event.eventCard || 'network'};
+      if (prior === undefined) {
+        actions.set(key, items.length);
+        items.push({id:key, kind:'activity', role, text:'网络操作', event});
+      } else {
+        items[prior] = {...old!, event};
+      }
       continue;
     }
     // 上下文准备卡只表示暂态；新准备/完成/阻断会替换或移除旧卡，不留下仍在整理的假象。
@@ -322,10 +362,10 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       if(e.backgroundPending&&previous&&terminal.has(previous)&&previous!=='unknown')continue;
       // A late start must not replace an observed terminal result.
       if (previous && terminal.has(previous) && !terminal.has(state)) continue;
-      const published = e.backgroundCheck === true && !e.backgroundPending;
+      const published = (e.backgroundCheck === true || e.backgroundProcess === true) && !e.backgroundPending;
       const reconciled = previous === "unknown" && published;
       event.state = previous && terminal.has(previous) && terminal.has(state) && previous !== state && !reconciled ? "unknown" : state;
-      if (published && e.act === "action" && e.tool === "run_project_check" &&
+      if (published && e.act === "action" &&
         (state === "completed" || state === "failed" || state === "unknown")) {
         // The published receipt replaces the temporary launch acknowledgement.
         event.ok = e.ok;
@@ -340,7 +380,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
         const adjacent = thought !== undefined && thought === items.length - 1;
         const item: ConversationItem = {id:adjacent ? items[thought].id : key,
           kind:"activity",role,text:summary,event,explanation:adjacent ? items[thought].explanation : undefined};
-        closeThought(scope, summary);
+        closeThought(scope);
         actions.set(key, adjacent ? thought : items.length);
         if (adjacent) items[thought] = item;
         else items.push(item);

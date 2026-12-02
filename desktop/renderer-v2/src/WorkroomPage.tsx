@@ -1249,6 +1249,10 @@ function WorkbenchApp({ onHandoff, visible, initialWorkspaceId,binding,context,c
               <select aria-label="运行面板" value={bottom} onChange={event=>setBottom(event.target.value)}>{[['checks','输出'],['problems','问题位置'],['evidence','历史证据'],['terminal','交互终端'],['debug','Python 调试'],['jobs','旧任务记录']].map(([id,label])=><option key={id} value={id}>{label}</option>)}</select>
               <WorkroomPresetSelect presets={presets.data?.presets} current={presetName} dirty={configDirty} onChoose={choosePreset}/>
               <select className="run-record" aria-label="选择运行" value={currentRun?.id||''} onChange={event=>setSelectedRun(selectedChecks.find(run=>run.id===event.target.value)||null)}><option value="">选择运行记录</option>{selectedChecks.map(run=><option key={run.id} value={run.id}>{run.argv.join(' ')} · {run.state}{run.revision&&git?.revision&&run.revision!==git.revision?' · 历史版本':''}</option>)}</select>
+              {currentRun?.pid&&<small>PID {currentRun.pid}</small>}
+              {currentRun?.state==="running"&&<button type="button" onClick={()=>
+                api("/api/v2/processes/"+encodeURIComponent(currentRun.id)+"/stop",{}).then(()=>checks.refetch()).catch(fail)
+              }>{t("停止此命令")}</button>}
             </div>
             {commandStatus&&<p className="command-feedback" role="status">{commandStatus}</p>}
             {presets.error&&<p className="command-feedback" role="alert">运行预设读取失败。<button type="button" onClick={()=>void presets.refetch()}>重试预设</button></p>}

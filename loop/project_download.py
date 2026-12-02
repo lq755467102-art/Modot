@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from urllib.parse import quote, urljoin, urlsplit
 
-from . import code_service, permissions, project_task_view, repository_import, workbench as W
+from . import code_service, network_activity, permissions, project_task_view, repository_import, workbench as W
 from .tools import current_stop
 
 
@@ -92,36 +92,39 @@ def download_chunks(url, check, check_length=None):
             seen.add(url)
             check()
             parts = urlsplit(url)
-            connection, response = _response(parts, check)
-            with closing(connection), response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.getheader('Location')
-                    if not location:
-                        raise W.Problem('download_redirect', '下载重定向缺少地址', 502)
-                    url = public_url(urljoin(url, location))
-                    if parts.scheme == 'https' and urlsplit(url).scheme != 'https':
-                        raise W.Problem('download_redirect', 'HTTPS 文件下载不能降级到 HTTP', 403)
-                    continue
-                if response.status != 200:
-                    raise W.Problem('download_http', f'文件服务器返回 HTTP {response.status}，未暂存', 502)
-                length = response.getheader('Content-Length')
-                if length is not None:
-                    if not re.fullmatch(r'[0-9]{1,20}', length) or response.chunked:
-                        raise W.Problem('download_length', '文件长度声明无效', 502)
-                    length = int(length)
-                    if check_length is not None:
-                        check_length(length)
-                size = 0
-                while True:
-                    check()
-                    block = response.read1(256 * 1024)
-                    if not block:
-                        break
-                    size += len(block)
-                    yield block
-                if length is not None and size != length:
-                    raise W.Problem('download_incomplete', '下载提前结束，未暂存不完整的文件', 502)
-                return
+            with network_activity.observe('download', parts.hostname, 'GET') as observed:
+                connection, response = _response(parts, check)
+                with closing(connection), response:
+                    observed('response', httpStatus=response.status)
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.getheader('Location')
+                        if not location:
+                            raise W.Problem('download_redirect', '下载重定向缺少地址', 502)
+                        url = public_url(urljoin(url, location))
+                        if parts.scheme == 'https' and urlsplit(url).scheme != 'https':
+                            raise W.Problem('download_redirect', 'HTTPS 文件下载不能降级到 HTTP', 403)
+                        continue
+                    if response.status != 200:
+                        raise W.Problem('download_http', f'文件服务器返回 HTTP {response.status}，未暂存', 502)
+                    length = response.getheader('Content-Length')
+                    if length is not None:
+                        if not re.fullmatch(r'[0-9]{1,20}', length) or response.chunked:
+                            raise W.Problem('download_length', '文件长度声明无效', 502)
+                        length = int(length)
+                        if check_length is not None:
+                            check_length(length)
+                    size = 0
+                    while True:
+                        check()
+                        block = response.read1(256 * 1024)
+                        if not block:
+                            break
+                        size += len(block)
+                        yield block
+                    if length is not None and size != length:
+                        raise W.Problem('download_incomplete', '下载提前结束，未暂存不完整的文件', 502)
+                    observed('received', bytesReceived=size)
+                    return
         raise W.Problem('download_redirect', '下载重定向过多或形成循环', 502)
     except (OSError, http.client.HTTPException) as error:
         raise W.Problem('download_network', '宿主下载连接失败或传输中断，未暂存文件', 502) from error

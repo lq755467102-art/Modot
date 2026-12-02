@@ -42,6 +42,7 @@ def impact(result):
             "written",
             "edited",
             "operationId",
+            "processId",
             "changeId",
             "backupId",
             "restorationPlanId",
@@ -229,7 +230,7 @@ def _merge(db, row, position, source_ref):
     )
     if row.get('backgroundPending') and value.get('observedTerminal') and value['state']!='unknown':
         return  # A late start acknowledgement cannot replace the final output.
-    if row.get('backgroundCheck') and row.get('state') in TERMINAL:
+    if (row.get('backgroundCheck') or row.get('backgroundProcess')) and row.get('state') in TERMINAL:
         # A confirmed observation supersedes a transient start-reply error;
         # its original event remains available in the audit trail.
         value['error'] = row.get('error')
@@ -708,7 +709,7 @@ def output(ident, aid, after, sv, *, readable=False, live=False):
         clipped = page.get("hasMore") or page.get("truncated")
         if pending or clipped:
             text = text.rpartition("\n")[0]
-        shell.update(processState=row["state"], exitCode=row.get("exitCode"))
+        shell.update(processState=row["state"], exitCode=row.get("exitCode"), pid=row.get("pid"))
         check_output_access(ident, value)
         return _output_page(redact(text).encode("utf-8"), after, value, terminal=shell,
                             complete=not pending and not clipped,
@@ -768,11 +769,10 @@ def output(ident, aid, after, sv, *, readable=False, live=False):
             if shell is not None:
                 shell.update(exitCode=result.get("exitCode"), error=result.get("error"),
                              timedOut=result.get("code") == "shell_timeout", processState=result.get("processState"))
-                if shell["timedOut"]:
-                    process = W.shell_process_for_action(ident, value.get("runId"), aid, process_id=result.get("processId"),
-                                                         historical=not result.get("processId"))
-                    if process:
-                        return process_transcript(process)
+                process = W.shell_process_for_action(ident, value.get("runId"), aid, process_id=result.get("processId"),
+                                                     historical=shell["timedOut"] and not result.get("processId"))
+                if process:
+                    return process_transcript(process)
                 data = b""
             if logs:
                 if result.get("hasMore") is True:

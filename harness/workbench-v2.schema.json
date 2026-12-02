@@ -4120,6 +4120,9 @@
             "type": "string"
           }
         },
+        "pid": {
+          "type": "number"
+        },
         "state": {
           "type": "string"
         },
@@ -6294,6 +6297,9 @@
             "string",
             "null"
           ]
+        },
+        "pid": {
+          "type": "number"
         }
       }
     },

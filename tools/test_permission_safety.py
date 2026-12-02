@@ -336,6 +336,7 @@ class NativeIsolation(unittest.TestCase):
         from loop.safe_executor import start
 
         script = """
+import ctypes
 import locale
 import os
 from pathlib import Path
@@ -343,11 +344,16 @@ import subprocess
 import tempfile
 
 with tempfile.TemporaryDirectory() as first:
-    assert Path(first).parent == Path(os.environ["TMPDIR"])
+    assert Path(first).parent == Path(os.environ["TMPDIR"]) == Path(os.environ["TEMP"]) == Path(os.environ["TMP"])
     with tempfile.TemporaryDirectory(dir=first) as second:
         (Path(second) / "proof").write_text("ok", encoding="utf8")
     assert not Path(second).exists()
 assert not Path(first).exists()
+with tempfile.TemporaryDirectory(dir=os.environ["TEMP"]) as explicit:
+    (Path(explicit) / "proof").write_text("ok", encoding="utf8")
+buffer = ctypes.create_unicode_buffer(32768)
+assert 0 < ctypes.windll.kernel32.GetTempPathW(len(buffer), buffer) < len(buffer)
+assert Path(buffer.value) == Path(os.environ["TEMP"])
 
 child = subprocess.run(
     ["harness_command_that_does_not_exist"], shell=True, capture_output=True, text=True
@@ -362,6 +368,31 @@ print("TEMP_AND_OUTPUT_OK \u6d4b\u8bd5")
         self.assertEqual(p.returncode, 0, (out.decode("utf8", "replace"), err.decode("utf8", "replace")))
         self.assertIn("TEMP_AND_OUTPUT_OK 测试", out.decode("utf8"))
         self.assertNotIn(b"UnicodeDecodeError", err)
+
+    def test_native_command_and_child_use_the_same_private_temp(self):
+        from loop.safe_executor import start
+
+        command = (
+            'echo TEMP=%TEMP% & echo TMP=%TMP% & echo TMPDIR=%TMPDIR% & '
+            'md "%TEMP%\\native-proof" && echo temp-ok>"%TEMP%\\native-proof\\value.txt" && '
+            'cmd.exe /d /c type "%TMP%\\native-proof\\value.txt" && cmd.exe /d /c set TMP'
+        )
+        with tempfile.TemporaryDirectory(prefix="owned-native-temp-") as directory:
+            p = start(["cmd.exe", "/d", "/c", command], cwd=directory, readonly_source=True, processes=2)
+            out, err = p.communicate(timeout=18)
+            p.wait_cleanup()
+            self.assertEqual(p.returncode, 0, (out.decode("mbcs", "replace"), err.decode("mbcs", "replace")))
+            lines = out.decode("mbcs").splitlines()
+            advertised = Path(p.execution_environment["temporaryDirectory"])
+            for line, name in zip(lines[:3], ("TEMP", "TMP", "TMPDIR"), strict=True):
+                key, value = line.split("=", 1)
+                self.assertEqual(key, name)
+                self.assertEqual(Path(value.strip()), advertised)
+            self.assertTrue(advertised.is_relative_to(p.base / "scratch"))
+            self.assertEqual(lines[3].strip(), "temp-ok")
+            self.assertEqual([Path(line.split("=", 1)[1]) for line in lines[4:]], [advertised, advertised])
+            self.assertFalse(advertised.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_legacy_contract_remains_isolated_even_in_full_mode(self):
         import importlib.util

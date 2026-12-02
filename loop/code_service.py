@@ -507,7 +507,7 @@ def review_check_receipt(root, resource_id, args, *, prior_operations=()):
 
     opts = {'argv', 'script', 'scenario', 'parameters', 'material', 'retain_output', 'environment_id',
             'expected_revision', 'scope_reason', 'writable_copy', 'capture_changes', 'purpose',
-            'timeout', 'yield_time_ms', 'include_conversation_record', 'directory'}
+            'timeout', 'yield_time_ms', 'await_result', 'include_conversation_record', 'directory'}
     # Named preparation directories can be changed by other checks with the same ID.
     if (args.keys() - opts or args.get('capture_changes', False) is not False
             or args.get('environment_id') is not None or args.get('purpose', 'acceptance') != 'acceptance'):
@@ -1167,6 +1167,8 @@ def adapter(root, operation):
                 return hosted('check-environments', resource_id=resource_id, **args)
         if operation == 'check_environments':
             return review_check_environments(root, resource_id, **args)
+        if operation == 'check' and type(args.pop('await_result', False)) is not bool:
+            raise W.Problem('invalid_arguments', 'await_result 必须是布尔值', 400)
         if operation == 'check' and args.get('capture_changes') and 'yield_time_ms' in args:
             from .check_sessions import _milliseconds
             _milliseconds(args.pop('yield_time_ms'), 'yield_time_ms')
@@ -2129,15 +2131,22 @@ def _invoke(root, operation, resource_id, **args):
                         "尚未确认检查进程退出，请核对运行记录；不会宣称检查通过"
                     )
                 revision_start = time.monotonic()
-                with W.git_observation.phase('after_exit'):
-                    result["projectRevisionAfter"] = W.selected_check_revision(
-                        project_task_view.check_state(ws, project_view), W.record_revision(state["revision"]))
                 process = result["process"]
                 cancelled = cancelled or bool(process.get('stopRequested')) or bool(background and background.cancel.is_set())
                 timed_out = timed_out or cutoff is not None and process.get("exitCode") == 124 and stopped()
+                result["projectRevisionAfter"] = None
+                if not cancelled:
+                    try:
+                        with W.git_observation.phase('after_exit'):
+                            result["projectRevisionAfter"] = W.selected_check_revision(
+                                project_task_view.check_state(ws, project_view), W.record_revision(state["revision"]))
+                    except W.Problem as error:
+                        if error.code != 'cancelled' or not stopped():
+                            raise
+                        cancelled = True
                 # 版本变化及未确认终态优先于超时/取消和退出码；passed 是命令层事实，测试与验收另记。
                 verification = (
-                    "stale" if state["revision"] != result["projectRevisionAfter"] and not (project_view and capture_changes) else
+                    "stale" if not cancelled and state["revision"] != result["projectRevisionAfter"] and not (project_view and capture_changes) else
                     "unknown" if process["state"] == "unknown" else
                     "timed_out" if timed_out else
                     "cancelled" if cancelled else

@@ -2801,8 +2801,9 @@ def main(argv=None) -> int:
     # 恢复上次服务退出时仍在等待的暂停/插话；claimed 不自动重放，防止重复起任务。
     OPS.recover(ROOT)
     _recover_pending()
-    from loop import check_sessions
+    from loop import check_sessions, project_processes
     check_sessions.recover()
+    project_processes.recover()
     # 旁路观察：跨委托的文件争用（只记、只投通知，不拦任何写）。
     _watchtower_start()
     srv = WorkbenchHTTPServer(("127.0.0.1", a.port), H)

@@ -5,7 +5,7 @@ import json
 import re
 from urllib import error, request
 
-from . import permissions, workbench as W
+from . import network_activity, permissions, workbench as W
 from .conversation_access import live_guard
 from .model_catalog import model_source, request_headers
 from .tools import Tool
@@ -23,7 +23,9 @@ class _NoRedirect(request.HTTPRedirectHandler):
 def fetch(key):
     query = request.Request(ENDPOINT, headers=request_headers(ENDPOINT, key), method='GET')
     try:
-        with request.build_opener(_NoRedirect()).open(query, timeout=12) as response:
+        with network_activity.observe('account', 'api.deepseek.com', 'GET') as observed, \
+                request.build_opener(_NoRedirect()).open(query, timeout=12) as response:
+            observed('response', httpStatus=getattr(response, 'status', None))
             raw = response.read(RESPONSE_LIMIT + 1)
     except error.HTTPError as exc:
         exc.close()
