@@ -173,30 +173,23 @@ class Destination:
 
 
 def _git_runtime(target):
-    source = W.git_exe()
-    if source:
-        installed = Path(source).resolve(strict=True)
-        for candidate in (installed.parent.parent, installed.parent.parent.parent):
-            for arch in ("ucrt64", "mingw64"):
-                runtime = candidate / arch
-                binary = runtime / "bin/git.exe"
-                helper = runtime / "libexec/git-core/git-remote-https.exe"
-                if not helper.is_file():
-                    helper = runtime / "bin/git-remote-https.exe"
-                ca_bundle = runtime / "etc/ssl/certs/ca-bundle.crt"
-                if not all(path.is_file() for path in (binary, helper, ca_bundle)):
-                    continue
-                if installed not in {binary, candidate / "cmd/git.exe", candidate / "bin/git.exe"}:
-                    continue
-                (target / "bin").mkdir(parents=True)
-                (target / "git-core").mkdir()
-                for pattern in ("lib*.dll", "zlib*.dll"):
-                    for dll in (runtime / "bin").glob(pattern):
-                        shutil.copyfile(dll, target / "bin" / dll.name)
-                shutil.copyfile(binary, target / "bin/git.exe")
-                shutil.copyfile(helper, target / "git-core/git-remote-https.exe")
-                shutil.copyfile(ca_bundle, target / "ca-bundle.crt")
-                return
+    from .core_runtime import git_for_windows_binaries, git_runtime_files
+
+    for binary in git_for_windows_binaries(W.git_exe()):
+        runtime = binary.parent.parent
+        helper = runtime / "libexec/git-core/git-remote-https.exe"
+        if not helper.is_file():
+            helper = runtime / "bin/git-remote-https.exe"
+        ca_bundle = runtime / "etc/ssl/certs/ca-bundle.crt"
+        if not helper.is_file() or not ca_bundle.is_file():
+            continue
+        (target / "bin").mkdir(parents=True)
+        (target / "git-core").mkdir()
+        for file in git_runtime_files(binary):
+            shutil.copyfile(file, target / "bin" / file.name)
+        shutil.copyfile(helper, target / "git-core/git-remote-https.exe")
+        shutil.copyfile(ca_bundle, target / "ca-bundle.crt")
+        return
     raise W.Problem("import_git_unavailable", "未找到可隔离运行的 Git for Windows 和 HTTPS 组件", 503)
 
 

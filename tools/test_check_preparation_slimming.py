@@ -9,6 +9,7 @@ from loop import workbench as W
 from loop import directory_generation as DG
 from loop import safe_executor as S,verification_workspace as pool
 from loop.tools import current_call,set_call,reset_call
+from loop.windows_paths import io_path
 
 
 class CheckPreparation(ExecutorReuse):
@@ -20,16 +21,17 @@ class CheckPreparation(ExecutorReuse):
             finally:reset_call(token)
 
     def test_cross_controller_reuses_runtime_and_source_without_replaying(self):
-        one=self.check('from calc import add; assert add(3,1)==2; print("FIRST")')
-        self.assertTrue(one.get('ok'),one)
+        one = self.check('from calc import add; assert add(3,1)==2; print("FIRST")')
+        self.assertTrue(one.get('ok'), one)
+        self.assertEqual(one['process']['exitCode'], 0, one)
         pool.cleanup()
-        with patch.object(S,'_copy',side_effect=AssertionError('cross-turn repeated copy')), \
-             patch.object(S,'_health_python',side_effect=AssertionError('cross-turn repeated health launch')):
-            two=self.check('from calc import add; assert add(4,1)==3; print("SECOND")')
-        self.assertTrue(two.get('ok'),two)
-        self.assertTrue(two['process']['timingsMs']['sourceDirectReused'],two)
-        self.assertTrue(two['process']['timingsMs']['workspaceReused'],two)
-        print('CROSS_TURN_REUSE',json.dumps([one['process']['timingsMs'],two['process']['timingsMs']]),flush=True)
+        with (patch.object(S, '_copy', wraps=S._copy) as copy,
+              patch.object(S, '_health_python', wraps=S._health_python) as health):
+            two = self.check('from calc import add; assert add(4,1)==3; print("SECOND")')
+        self.assertTrue(two.get('ok'), two)
+        self.assertEqual(two['process']['exitCode'], 0, two)
+        copy.assert_not_called()
+        health.assert_not_called()
 
     def test_changed_source_after_handoff_is_read_and_never_copied_back(self):
         one=self.check('from calc import add; assert add(3,1)==2')
@@ -158,11 +160,11 @@ class CheckPreparation(ExecutorReuse):
                 lease["busy"] = False
 
         self.addCleanup(mark_idle)
-        preparing, finish, removed = Event(), Event(), Event()
+        ready_or_done, finish, removed = Event(), Event(), Event()
         remove = S._remove
 
         def fixture_runtime(*args, **kwargs):
-            preparing.set()
+            ready_or_done.set()
             finish.wait(10)
             raise W.Problem("fixture_stop", "stop inside runtime preparation")
 
@@ -171,7 +173,8 @@ class CheckPreparation(ExecutorReuse):
             if base == victim["base"]:
                 removed.set()
 
-        with (patch.object(contain, "ensure_profile", return_value={"ok": True, "sid": "fixture"}),
+        with (patch.object(contain, "ensure_profile",
+                           side_effect=lambda name: {"ok": True, "sid": "fixture", "name": name}),
               patch.object(contain, "sid_str", return_value="fixture"),
               patch.object(S, "_acl"),
               patch.object(S, "_delete_profile", return_value=0),
@@ -180,10 +183,14 @@ class CheckPreparation(ExecutorReuse):
               ThreadPoolExecutor(max_workers=1) as calls):
             start = calls.submit(S.start, ["python", "-c", "pass"], cwd=self.code,
                                  defer_cleanup=True, workspace_scope=scope(pool.MAX_LEASES))
+            start.add_done_callback(lambda _: ready_or_done.set())
             try:
-                self.assertTrue(preparing.wait(5))
+                self.assertTrue(ready_or_done.wait(5))
+                if start.done():
+                    start.result()
+                    self.fail("检查在进入运行时准备之前已退出")
                 self.assertFalse(removed.wait(.4), "old directory removed during runtime preparation")
-                self.assertTrue(victim["journal"].with_suffix(".retired").is_file())
+                self.assertTrue(io_path(victim["journal"].with_suffix(".retired")).is_file())
             finally:
                 finish.set()
             with self.assertRaises(W.Problem) as stopped:
@@ -193,7 +200,50 @@ class CheckPreparation(ExecutorReuse):
             worker = pool._cleanup_worker
             if worker:
                 worker.join(5)
-        self.assertFalse(victim["journal"].with_suffix(".retired").exists())
+        self.assertFalse(io_path(victim["journal"].with_suffix(".retired")).exists())
+
+    def test_failed_retirement_keeps_journal_and_releases_only_idle_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def scope(index):
+            return (self.t["id"], f"task:retire-failure-{index}", str(self.code))
+
+        leases = [pool.checkout(scope(index), "new") for index in range(pool.MAX_LEASES)]
+        for lease in leases:
+            self.addCleanup(pool.discard, lease)
+        victim, active = leases[:2]
+        pool.release(victim)
+        journal = victim["journal"]
+
+        with (patch.object(pool.lifecycle, "retire_journal", side_effect=PermissionError(13, "fixture rename denied")),
+              ThreadPoolExecutor(max_workers=1) as calls):
+            future = calls.submit(pool.checkout, scope(len(leases)), "new")
+            with self.assertRaises(W.Problem) as failed:
+                future.result(timeout=3)
+        self.assertEqual(failed.exception.code, "verification_retire_failed")
+        self.assertIn("fixture rename denied", failed.exception.message)
+        self.assertTrue(io_path(journal).is_file())
+        self.assertTrue(victim["base"].is_dir())
+        self.assertFalse(io_path(journal.with_suffix(".retired")).exists())
+        with pool.lifecycle.lease_lock(journal):
+            row = pool.lifecycle._read(journal)
+            self.assertFalse(row["busy"])
+            self.assertFalse(row["clean"])
+        self.assertTrue(active["busy"])
+        self.assertFalse(pool.lifecycle.lease_lock(active["journal"]).acquire())
+        with self.assertRaises(W.Problem) as unavailable:
+            pool.checkout(victim["scope"], victim["environmentId"])
+        self.assertEqual(unavailable.exception.code, "environment_retire_pending")
+
+        replacement = pool.checkout(scope(len(leases)), "new")
+        self.addCleanup(pool.discard, replacement)
+        worker = pool._cleanup_worker
+        if worker:
+            worker.join(5)
+        self.assertFalse(victim["base"].exists())
+        self.assertFalse(io_path(journal).exists())
+        self.assertFalse(io_path(journal.with_suffix(".retired")).exists())
+        self.assertTrue(active["base"].is_dir())
 
     def test_interrupted_retirement_is_retried_after_child_exit_is_confirmed(self):
         scope = (self.t["id"], "task:retired", str(self.code))

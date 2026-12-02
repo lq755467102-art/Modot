@@ -16,6 +16,7 @@ import uuid
 from . import workbench as W, runtime as RT
 from .filelock import FileLock
 from .evidence_redaction import redact
+from .windows_paths import io_path
 
 PROFESSIONAL = re.compile(
     r"^/api/v2/workspaces/([^/]+)/(file|git|worktree|remove-worktree|pull-request|checks|terminals|debuggers)(?:/|$)"
@@ -50,7 +51,7 @@ def professional(path):
 
 @contextmanager
 def database():
-    db = sqlite3.connect(W.home() / "human-actions.sqlite3", timeout=5)
+    db = sqlite3.connect(io_path(W.home() / "human-actions.sqlite3"), timeout=5)
     try:
         db.execute(
             "CREATE TABLE IF NOT EXISTS actions(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)"

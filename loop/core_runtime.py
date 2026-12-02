@@ -21,3 +21,23 @@ def tool_python():
     if os.environ.get("HARNESS_COMPILED_CORE"):
         return os.environ.get("HARNESS_PYTHON") or str(paths.app_root().parent / "python" / "python.exe")
     return sys.executable
+
+
+def git_for_windows_binaries(source):
+    """Find native executables behind the Git for Windows launcher."""
+    if not source:
+        return
+    try:
+        installed = Path(source).resolve(strict=True)
+    except OSError:
+        return
+    for root in (installed.parent.parent, installed.parent.parent.parent):
+        for architecture in ("ucrt64", "mingw64"):
+            binary = root / architecture / "bin/git.exe"
+            if installed in {binary, root / "cmd/git.exe", root / "bin/git.exe"} and binary.is_file():
+                yield binary
+
+
+def git_runtime_files(binary):
+    """Return the executable and DLLs needed for Git's built-in commands."""
+    return [binary, *sorted(binary.parent.glob("lib*.dll")), *sorted(binary.parent.glob("zlib*.dll"))]

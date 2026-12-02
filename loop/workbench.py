@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -27,6 +28,7 @@ from . import core_runtime
 from . import git_observation
 from . import workroom_preview
 from .filelock import FileLock, atomic_json, read_text
+from .windows_paths import io_path, resolve_path
 
 LIMIT = 2 * 1024 * 1024
 TEXT_PAGE_BYTES = 64 * 1024
@@ -59,7 +61,7 @@ class Problem(Exception):
 
 def home():
     d = P.data_root() / "runs" / "workbench"
-    d.mkdir(parents=True, exist_ok=True)
+    io_path(d).mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -102,8 +104,15 @@ def git(ws, args, input=None, check=True):
             row = cost.setdefault('gitByPhase', {}).setdefault(label, dict(count=0, seconds=0))
             row['count'] += 1
             row['seconds'] += time.monotonic() - started
-    if check and r.returncode:
-        raise Problem("git_error", r.stderr.decode("utf-8", "replace")[-2000:], 409)
+    if r.returncode:
+        message = r.stderr.decode("utf-8", "replace")
+        detail = message.casefold()
+        if os.name == "nt" and (
+                "filename too long" in detail and "cannot change to" in detail
+                or "$GIT_DIR' too big" in message):
+            raise Problem("git_path_too_long", f"Git -C 无法进入项目目录 {ws['path']}。路径超出此 Git 的工作目录长度限制。", 409)
+        if check:
+            raise Problem("git_error", message[-2000:], 409)
     return r
 
 
@@ -207,15 +216,15 @@ def change_registry(fn):
 
 def workspace(ident):
     w = registry()["workspaces"].get(ident)
-    if not w or not Path(w["path"]).is_dir():
+    if not w or not io_path(w["path"]).is_dir():
         raise Problem("not_found", "工作区不存在或已移动", 404)
     return w
 
 
 # 将真实检出目录解析为工作区身份，同一目录可沿用已有记录。
 def register(path, kind="local", parent=None):
-    p = Path(path).resolve(strict=True)
-    if not p.is_dir():
+    p = resolve_path(path, strict=True)
+    if not io_path(p).is_dir():
         raise Problem("invalid_path", "请选择工程目录")
     ident = digest(os.path.normcase(str(p)).encode())[:20]
 
@@ -258,7 +267,7 @@ def pending_approval(directory):
 
 
 def file_path(w, relative):
-    return file_path_from_root(Path(w["path"]).resolve(), relative)
+    return file_path_from_root(resolve_path(w["path"]), relative)
 
 
 def file_path_from_root(root, relative):
@@ -268,7 +277,7 @@ def file_path_from_root(root, relative):
         raise Problem("invalid_path", "请使用工作区内的相对路径，不含上级目录", 403)
     if any(x.lower() == ".git" for x in rel.parts):
         raise Problem("invalid_path", "工作区文件接口不提供 Git 元数据", 403)
-    p = (root / rel).resolve()
+    p = resolve_path(root / rel)
     if not p.is_relative_to(root) or ".git" in {
         x.lower() for x in p.relative_to(root).parts
     }:
@@ -285,7 +294,7 @@ def file_read(w, path, *, editor=False):
 
 
 def editable_bytes(w, path):
-    p = file_path(w, path)
+    p = io_path(file_path(w, path))
     if not p.is_file():
         raise Problem("not_found", "不是可读取文件", 404)
     with p.open("rb") as stream:
@@ -397,7 +406,7 @@ def text_file_snapshot(w, path, *, expected_path=None):
         raise Problem("resource_denied", "文件路径在读取前已改变，请重新选择", 403)
     staged = w.get('projectView')
     if staged is not None:
-        with staged.lock, staged.existing(staged.normalize(str(path))) as (backing, info), backing.open('rb') as stream:
+        with staged.lock, staged.existing(staged.normalize(str(path))) as (backing, info), io_path(backing).open('rb') as stream:
             stamp = file_text_stamp(stream)
             revision = digest(repr((str(p), stamp)).encode('utf8'))
             yield stream, revision, info.st_size
@@ -405,8 +414,9 @@ def text_file_snapshot(w, path, *, expected_path=None):
                 raise Problem("revision_conflict", "文件已更新，请从头重新读取", 409)
             staged.guard()
         return
+    native = io_path(p)
     try:
-        info = p.stat()
+        info = native.stat()
     except FileNotFoundError as error:
         raise Problem("not_found", "不是可读取文件", 404) from error
     if not stat.S_ISREG(info.st_mode):
@@ -415,14 +425,14 @@ def text_file_snapshot(w, path, *, expected_path=None):
     size = info.st_size
     changed = Problem("revision_conflict", "文件已更新，请从头重新读取", 409)
     try:
-        with p.open("rb") as stream:
+        with native.open("rb") as stream:
             stamp = file_text_stamp(stream)
             if stamp[:4] != identity:
                 raise changed
             current = digest(repr((str(p), stamp)).encode("utf-8"))
             yield stream, current, size
             if (file_text_stamp(stream) != stamp or file_path(w, path) != p
-                    or _page_file_identity(p.stat()) != identity):
+                    or _page_file_identity(native.stat()) != identity):
                 raise changed
     except FileNotFoundError as error:
         raise changed from error
@@ -448,19 +458,22 @@ def _file_text(path, b):
 # 按工作区实际路径列目录，只在该登记目录范围内导航。
 def files(w, path=""):
     p = file_path(w, path)
-    if not p.is_dir():
+    native = io_path(p, tree=True)
+    if not native.is_dir():
         raise Problem("not_found", "目录不存在", 404)
+    parent = p.relative_to(resolve_path(w["path"]))
     result = []
-    for child in sorted(p.iterdir(), key=lambda f: (not f.is_dir(), f.name.lower())):
+    for child in sorted(native.iterdir(), key=lambda f: (not f.is_dir(), f.name.lower())):
         if child.name in IGNORE:
             continue
         try:
-            safe = file_path(w, str(child.relative_to(w["path"])))
+            relative = (parent / child.name).as_posix()
+            safe = file_path(w, relative)
             result.append(
                 {
-                    "path": child.relative_to(w["path"]).as_posix(),
+                    "path": relative,
                     "name": child.name,
-                    "directory": safe.is_dir(),
+                    "directory": io_path(safe).is_dir(),
                 }
             )
         except (Problem, OSError):
@@ -555,7 +568,7 @@ def file_text_bytes(text, old=None):
 
 def create_file_bytes(w, relative, raw):
     with FileLock(file_write_lock_path(w, relative)):
-        p = file_path(w, relative)
+        p = io_path(file_path(w, relative))
         info = _file_text(relative, raw)
         if len(raw) > LIMIT:
             raise Problem("large_file", "内容超过 2 MiB", 413)
@@ -589,7 +602,8 @@ def search(w, query, content=False):
         return []
     needle = (query if content else query.replace("\\", "/")).casefold()
     result = []
-    for base, dirs, names in os.walk(w["path"], followlinks=False):
+    root = io_path(w["path"], tree=True)
+    for base, dirs, names in os.walk(root, followlinks=False):
         allowed = []
         for directory in dirs:
             if directory.casefold() in IGNORE:
@@ -602,7 +616,7 @@ def search(w, query, content=False):
                 allowed.append(directory)
         dirs[:] = allowed
         for name in names:
-            rel = (Path(base) / name).relative_to(w["path"]).as_posix()
+            rel = (Path(base) / name).relative_to(root).as_posix()
             if not content:
                 if needle in rel.casefold():
                     result.append({"path": rel, "line": 1, "text": rel})
@@ -660,6 +674,9 @@ def _git_listing(w):
             "files": [],
             "revision": None,
         }, b""
+    root = resolve_path(w["path"])
+    if not io_path(root).is_dir() or checkout_marker(root) is None:
+        return {"available": False, "reason": "当前目录不是 Git 仓库", "files": [], "revision": None}, b""
     observed = safe_git(w, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], check=False)
     if observed.returncode:
         return {
@@ -719,7 +736,7 @@ def _git_listing_path(root, name):
 def _git_revision(w, listing, raw, *, deadline=None):
     if not listing["available"]:
         return listing
-    root = Path(w["path"]).resolve()
+    root = resolve_path(w["path"])
     files, fingerprints = [], []
     for row in listing["files"]:
         if deadline is not None and time.monotonic() >= deadline:
@@ -730,6 +747,7 @@ def _git_revision(w, listing, raw, *, deadline=None):
             # Keep junction descendants in the revision without reading the targets.
             fingerprints.append((name, "outside-workspace"))
             continue
+        p = io_path(p)
         if p.is_file() and p.stat().st_size <= LIMIT:
             fp = digest(p.read_bytes())
         else:
@@ -762,7 +780,7 @@ def git_changes_page(w, after, snapshot):
         status = _git_revision(w, listing, raw, deadline=deadline)
     if status["revision"] and len(rows) <= GIT_CHANGE_PAGE_SIZE and len(raw) <= GIT_CHANGE_PAGE_BYTES:
         return dict(git=status, changeCount=len(status["files"]), nextOffset=None, snapshot=identity)
-    root = Path(w["path"]).resolve()
+    root = resolve_path(w["path"])
     files = []
     size = 0
     offset = after
@@ -798,10 +816,10 @@ def selected_check_revision(state, include_record):
 
 def check_source_state(w, *, reuse=False, fingerprint_folder=True):
     """Identify the source seen by an isolated check, including ordinary local folders."""
-    root = Path(w["path"]).resolve(strict=True)
+    root = resolve_path(w["path"], strict=True)
     if local_writer_root(root) != root:
         raise Problem("repository_root_required", "请核对所选工作目录", 403)
-    if os.path.lexists(root / ".git"):
+    if os.path.lexists(io_path(root / ".git")):
         return git_status(w, reuse=reuse)
     # Notifications only authorize reuse within this process. The fingerprint itself
     # must compare equal in the conversation runner and in the command-owning backend.
@@ -880,7 +898,12 @@ def capability(w, *, include_git=True):
         },
     )
     if include_git:
-        result["git"] = git_status(w)
+        try:
+            result["git"] = git_status(w)
+        except Problem as error:
+            if error.code != "git_path_too_long":
+                raise
+            result["git"] = dict(available=False, files=[], revision=None, reason=error.message)
     return result
 
 
@@ -1015,7 +1038,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
     # A live terminal has a process receipt, but no frozen project version.
     revision = pinned_revision or expected_revision
     if project_view is not None:
-        if not managed or project_view.project != Path(w['path']).resolve():
+        if not managed or project_view.project != resolve_path(w['path']):
             raise Problem('invalid_scope', '项目暂存必须用对应的隔离执行环境', 403)
         revision = expected_revision or project_view.revision()
     if not revision and (managed or capture_host_revision):
@@ -1076,13 +1099,13 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
             from .conversation_record import check_view
             material_hooks.update(record_view=lambda: check_view(w), include_record=include_project_record if project_view is not None else record_revision(revision))
         if workspace_scope is None and kind == "check" and source and source.get("sessionId") and source.get("runId"):
-            workspace_scope = (source["sessionId"], source["runId"], str(Path(w["path"]).resolve()))
+            workspace_scope = (source["sessionId"], source["runId"], str(resolve_path(w["path"])))
         # Named environments retain one explicit task identity across source
         # modes. Their lease is exclusive and the sandbox resets source ACLs.
         if readonly_source and workspace_scope is not None and environment_id is None:
             workspace_scope = (*workspace_scope, "readonly-source")
         p = safe_executor.start(argv, cwd=w["path"], env=env, merge=not separate_output, validate=validate,
-                                defer_cleanup=kind == "check", trusted_source=pinned_revision is not None,
+                                defer_cleanup=kind == "check", stage_git=kind == "check", trusted_source=pinned_revision is not None,
                                 retain_output=retain_output, populate_workspace=populate_workspace,
                                 workspace_scope=workspace_scope, environment_id=environment_id, readonly_source=readonly_source,
                                 source_revision=pinned_revision or (revision if readonly_source else None),
@@ -1571,32 +1594,38 @@ def recorded_directory(directory, sv):
     value = read(Path(directory) / "session.json").get("cwd")
     if not value and (Path(directory) / "cwd.txt").exists():
         value = (Path(directory) / "cwd.txt").read_text(encoding="utf-8").strip()
-    return Path(value or sv.APP).resolve()
+    return resolve_path(value or sv.APP)
 
 
 # 将检出目录归一到实际 Git 根，用于同一代码树共享写保护。
 def writer_root(path):
-    resolved = Path(path).resolve()
-    if git_exe() and resolved.is_dir():
+    resolved = resolve_path(path)
+    if git_exe() and io_path(resolved).is_dir() and checkout_marker(resolved) is not None:
         result = safe_git(
             {"path": str(resolved)}, ["rev-parse", "--show-toplevel"], check=False
         )
         if result.returncode == 0:
-            return Path(result.stdout.decode("utf-8").strip()).resolve()
+            return resolve_path(result.stdout.decode("utf-8").strip())
     return resolved
+
+
+def checkout_marker(root):
+    """Locate the nearest checkout marker without invoking Git."""
+    return next((parent / ".git" for parent in (root, *root.parents)
+                 if io_path(parent / ".git").exists()), None)
 
 
 def local_writer_root(path):
     """Coordinate file access by the nearest worktree marker, without running Git."""
-    resolved = Path(path).resolve()
-    return next((parent for parent in (resolved, *resolved.parents)
-                 if (parent / ".git").exists()), resolved)
+    resolved = resolve_path(path)
+    marker = checkout_marker(resolved)
+    return marker.parent if marker is not None else resolved
 
 
 def file_workspace_state(ws):
     """Read only checkout identity/branch for file policy; never scan status/index."""
-    root = Path(ws["path"]).resolve()
-    marker = root / ".git"
+    root = resolve_path(ws["path"])
+    marker = io_path(root / ".git")
     if not marker.exists():
         return dict(available=False, branch=None, head=None, revision=None, protected=False, gitContext=None)
     identity = git_observation.identity(ws)
@@ -1605,8 +1634,8 @@ def file_workspace_state(ws):
         line = marker.read_text(encoding="utf8").strip()
         if not line.startswith("gitdir: "):
             raise Problem("git_metadata", "工作树标记无法读取，请核对目录", 409)
-        directory = (root / line[8:]).resolve()
-    raw = (directory / "HEAD").read_text(encoding="ascii").strip()
+        directory = resolve_path(root / line[8:])
+    raw = io_path(directory / "HEAD").read_text(encoding="ascii").strip()
     branch = raw[len("ref: refs/heads/"):] if raw.startswith("ref: refs/heads/") else "(detached)"
     return dict(available=True, branch=branch, head=None, revision=None,
                 protected=protected_code_branch(branch), gitContext=digest(repr(identity).encode()))
@@ -1618,7 +1647,7 @@ def file_write_lock_path(ws, relative):
 
 
 def writer_lock_path(path, canonical=False):
-    root = Path(path).resolve() if canonical else local_writer_root(path)
+    root = resolve_path(path) if canonical else local_writer_root(path)
     return home() / ("writer-" + digest(os.path.normcase(str(root)).encode()) + ".lock")
 
 
@@ -1629,13 +1658,13 @@ def guard_workspace_writer(
     roots = {}
 
     def root_of(value):
-        key = os.path.normcase(str(Path(value).resolve()))
+        key = os.path.normcase(str(resolve_path(value)))
         if key not in roots:
             roots[key] = local_writer_root(value)
         return roots[key]
 
-    target = Path(target_root).resolve() if target_root is not None else root_of(path)
-    roots[os.path.normcase(str(Path(path).resolve()))] = target
+    target = resolve_path(target_root) if target_root is not None else root_of(path)
+    roots[os.path.normcase(str(resolve_path(path)))] = target
     roots[os.path.normcase(str(target))] = target
     # A stopped conversation does not release an owned command that may still
     # be running. Recovered/unknown identities fail closed until reconciled.
@@ -1883,15 +1912,24 @@ def _dispatch_route(method, path, query, body, sv):
             return status, result
         # Collectors acquire _lock to publish their terminal receipts.
         deadline = time.monotonic() + 8
-        while (_processes or check_sessions.owned_jobs() or project_processes.owned_jobs()) and time.monotonic() < deadline:
+        while (_processes or check_sessions.owned_jobs(include_finalizing=True)
+               or project_processes.owned_jobs()) and time.monotonic() < deadline:
             time.sleep(.05)
         pending_processes = list(_processes) + [job.id for job in project_processes.owned_jobs()]
-        pending_checks = [job.operation_id for job in check_sessions.owned_jobs()]
+        pending_checks = [job.operation_id for job in check_sessions.owned_jobs(include_finalizing=True)]
+        receipt_read_error = None
+        try:
+            pending_checks = list(dict.fromkeys(pending_checks + check_sessions.unpublished_receipt_ids()))
+        except (Problem, OSError, sqlite3.Error) as error:
+            receipt_read_error = str(getattr(error, 'message', error))
         verification_workspace.cleanup()
-        complete = not (pending_processes or pending_checks)
-        return 200, dict(ok=complete, pendingProcessReceipts=pending_processes,
+        complete = not (pending_processes or pending_checks) and receipt_read_error is None
+        reply = dict(ok=complete, pendingProcessReceipts=pending_processes,
             pendingCheckReceipts=pending_checks,
             notice='自有进程与检查回执已收齐' if complete else '仍有终态回执未确认；保留未知状态，不重放原操作')
+        if receipt_read_error is not None:
+            reply.update(checkReceiptReadError=receipt_read_error, notice='无法核对全部后台检查回执')
+        return 200, reply
     # Network Git/PR operations use their workspace Git lock. PTY/DAP input
     # and reads must remain responsive while a repository action is slow.
     if (
@@ -2250,10 +2288,10 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             from .work_folders import conversation_resource
             own = conversation_resource()
         parent = home() / "conversations"
-        parent.mkdir(exist_ok=True)
+        io_path(parent).mkdir(exist_ok=True)
         directory = parent / uuid.uuid4().hex
-        directory.mkdir()
-        if not directory.resolve().is_relative_to(home().resolve()):
+        io_path(directory).mkdir()
+        if not resolve_path(directory).is_relative_to(resolve_path(home())):
             raise Problem("invalid_path", "内部对话目录超出应用数据范围", 403)
         w = register(str(directory), kind="conversation")
         code, item = route(
@@ -2436,7 +2474,7 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
             "workspaces": [
                 capability(w, include_git=include_git)
                 for w in registry()["workspaces"].values()
-                if w.get("kind") != "conversation" and Path(w["path"]).is_dir()
+                if w.get("kind") != "conversation" and io_path(w["path"]).is_dir()
             ],
             "policy": sv.POLICY,
             "permissions": profile,
@@ -2703,7 +2741,14 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
                 from .repository_import import cancel_private_import
 
                 cancel_private_import(d, RT.read(d).get("run_id"))
-            control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
+            try:
+                control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
+            except OSError as error:
+                return 503, {
+                    "ok": False,
+                    "code": "stop_write_failed",
+                    "error": f"停止指令未送达，无法写入会话控制文件（{error}）",
+                }
             if thread.get("projectless"):
                 from . import debugging
 

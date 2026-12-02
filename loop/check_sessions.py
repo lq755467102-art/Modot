@@ -26,6 +26,10 @@ _waiters_lock = threading.Lock()
 _waiters = {}
 ACTIVE = {'starting', 'running', 'stopping', 'finalizing'}
 TASK_CHECKS = {'check-start', 'check-output', 'check-stop', 'check-join'}
+_UNPUBLISHED = (
+    "json_extract(data,'$.backgroundYielded')=1 "
+    "AND coalesce(json_extract(data,'$.backgroundPublished'),0)=0"
+)
 
 
 def task_owns_check(operation, context, args):
@@ -272,7 +276,7 @@ def join_preparing(root, context, args, directory, validate_live):
 
 # 宿主管理的一次后台检查。
 # `context` 是工具身份，`op` 是 `code_service.py` 的回执，`process` 是 `workbench.py` 确认的进程记录。
-# `ready` 表示启动已知，`done` 表示回执已收尾，`yielded` 决定是否另发原动作终态。
+# `ready` 表示启动已知，`done` 表示查询可读到结果。作业保留到原动作回执发布结束。
 class Job:
     def __init__(self, root, context, args, directory, oid, preparation_key=None):
         from . import project_task_view
@@ -955,19 +959,28 @@ def completion_view(ident, run, completion):
     return view
 
 
-def owned_jobs():
+def owned_jobs(*, include_finalizing=False):
+    """Include publishers when the caller needs all host-owned work to drain."""
     home = str(W.home().resolve())
     with _lock:
-        return [job for (root, _), job in _jobs.items() if root == home and not job.done.is_set()]
+        return [job for (root, _), job in _jobs.items()
+                if root == home and (include_finalizing or not job.done.is_set())]
+
+
+def unpublished_receipt_ids():
+    """Find acknowledged background checks whose original action still needs publication."""
+    with C.database() as db:
+        rows = db.execute(f"""SELECT id FROM operations
+            WHERE json_extract(data,'$.backgroundCheck')=1 AND ({_UNPUBLISHED}) ORDER BY seq""").fetchall()
+    return [operation_id for operation_id, in rows]
 
 
 def recover():
     """A restarted host observes abandoned operations; it never respawns them."""
     with C.database() as db:
-        rows = db.execute("""SELECT thread,data FROM operations
+        rows = db.execute(f"""SELECT thread,data FROM operations
             WHERE json_extract(data,'$.backgroundCheck')=1
-            AND (json_extract(data,'$.state')='running' OR
-                (json_extract(data,'$.backgroundYielded')=1 AND coalesce(json_extract(data,'$.backgroundPublished'),0)=0))""").fetchall()
+            AND (json_extract(data,'$.state')='running' OR ({_UNPUBLISHED}))""").fetchall()
     for ident, raw in rows:
         op = json.loads(raw)
         key = _key(op['id'])

@@ -30,12 +30,17 @@ from __future__ import annotations
 
 import json
 import datetime as _dt
+import logging
 import math
 import os
 import time
 from pathlib import Path
 
+from .filelock import atomic_json
+from .windows_paths import io_path
+
 NAME = "control.json"
+_log = logging.getLogger(__name__)
 
 
 def benchmark_deadline(sess_dir, role, *, entering=False):
@@ -66,16 +71,15 @@ def request_stop(sess_dir, why: str = "", after_turn: bool = False) -> Path:
     必须完整做完，到下一执行步开始前才停；立即停只保留给底层特殊调用方。
     """
     p = path(sess_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
     obj = {"stop": True, "at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
            "by": "outside", "why": why}
     if after_turn:
         obj["after_turn"] = True
-    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_json(p, obj)
     return p
 
 
-def clear(sess_dir) -> None:
+def clear(sess_dir) -> Path:
     """清掉旧的停止请求。
 
     ★ 每轮开始必须清：否则上一轮点过的"停"会在这一轮开跑的第一秒就把自己停掉，
@@ -89,67 +93,68 @@ def clear(sess_dir) -> None:
     #   这种"看起来在清、其实没清"比不写更坏 —— 它让人以为问题不在这一层。
     pp = Path(sess_dir)
     target = pp if pp.name == NAME else path(pp)
-    if target.exists():
-        try:
-            target.unlink()
-        except OSError:
-            pass
+    try:
+        io_path(target).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        _log.warning("无法清除上一轮停止指令 %s：%s", target, error)
     return target
 
 
 class StopWatch:
-    """可调用的停止检查器，**按 mtime 缓存**。
+    """每次轮询检查文件版本，同一快照提供停止模式和原因。
 
-    为什么不在每次调用时都读文件：它每 0.1 秒被问一次，一次模型调用最长 300 秒
-    ⇒ 单次调用最多问 3000 次。文件虽小，但这是纯浪费，也会让磁盘一直抖。
-    mtime 变了才重新读，其余时候直接返回上次的结论。
+    文件被清除时重置。暂时读不到时保留上一份已确认的指令，下次轮询再读。
     """
 
     def __init__(self, p, *, deadline=None):
         self.path = Path(p)
         self.deadline = deadline
-        self._mtime = None
-        self._val = False
+        self._version = None
+        self._record = {}
+        self._read_failure = None
+
+    def _snapshot(self):
+        target = io_path(self.path)
+        try:
+            stat = target.stat()
+            version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if version != self._version:
+                record = json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("停止控制文件须为 JSON 对象")
+                self._record = record
+                self._version = version
+        except FileNotFoundError:
+            self._version = None
+            self._record = {}
+        except (OSError, ValueError) as error:
+            detail = str(error)
+            if detail != self._read_failure:
+                _log.warning("无法读取停止指令 %s：%s", self.path, detail)
+                self._read_failure = detail
+            return self._record
+        self._read_failure = None
+        return self._record
 
     def __call__(self) -> bool:
-        if self.expired():
-            return True
-        try:
-            m = self.path.stat().st_mtime
-        except OSError:
-            # 没有这个文件 = 没人要求停。**不是错误**，别抛。
-            # ★ 而且必须把 _val 复位：文件被 clear 掉之后，同一个 watch 要恢复成"不停"。
-            #   不复位的话，界面上"取消暂停"永远取消不掉 —— 而现象是
-            #   "点了继续，它还是停"，没人会想到是缓存里留着上一份 True。
-            self._mtime = None
-            self._val = False
-            return False
-        if m != self._mtime:
-            self._mtime = m
-            try:
-                d = json.loads(self.path.read_text(encoding="utf-8"))
-                self._val = bool(d.get("stop"))
-            except Exception:
-                self._val = False       # 读坏了当作没要求，但不会覆盖掉已知的 True
-        return self._val
+        return self.expired() or bool(self._snapshot().get("stop"))
 
     def after_turn(self) -> bool:
         """这是否是「当前执行步做完再停」的插话请求。"""
-        try:
-            d = json.loads(self.path.read_text(encoding="utf-8"))
-            return bool(d.get("stop") and d.get("after_turn"))
-        except Exception:
-            return False
+        record = self._snapshot()
+        return bool(record.get("stop") and record.get("after_turn"))
 
     def immediate(self) -> bool:
         """供模型调用和工具执行使用：步边界插话不许在这里截断工作。"""
-        return self.expired() or bool(self() and not self.after_turn())
+        if self.expired():
+            return True
+        record = self._snapshot()
+        return bool(record.get("stop") and not record.get("after_turn"))
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
 
     def why(self) -> str:
-        try:
-            return str(json.loads(self.path.read_text(encoding="utf-8")).get("why") or "")
-        except Exception:
-            return ""
+        return str(self._snapshot().get("why") or "")

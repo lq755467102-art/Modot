@@ -8,6 +8,7 @@ from unittest.mock import patch
 from loop import code_service as C, delivery_review as D, projects, workbench as W
 from loop import executor_core as EC
 from loop import loop as L
+from loop.native_entry import NativeEntry
 from loop.provider import MockProvider, OpenAICompatProvider
 from loop.tools import default_registry, set_call, reset_call
 from tools.test_conversations import ConversationFixture
@@ -262,18 +263,69 @@ class ToolSlimmingTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(caught.exception.code,'requirement_required')
 
     def test_native_prompt_uses_receipts_and_keeps_existing_user_requirements(self):
-        self.session.task_input=dict(id='task',revision=1,kind='new')
+        task = 'Run the existing check and report its result.'
+        required_text = '保留用户备注且运行原断言'
+        failure = 'RESULT: FAILED: expected project assertion'
+        target = dict(kind='code', id=self.r['id'])
+        self.session.task_input = dict(id='task', revision=1, kind='new')
         self.session.save(taskInput=self.session.task_input)
-        core=EC.ExecutorCore(self.session,self.execution_root)
-        self.assertIn('不必创建要求',core.instruction())
-        D.mutate(self.t['id'],dict(id='d'*32,operation='requirement',expectedRevision=0,
-            required=True,text='保留用户备注且运行原断言',target=dict(kind='code',id=self.r['id'])),self.sv)
-        self.assertIn('已有明确必验项',core.instruction())
-        self.assertFalse(D.executor_gate(self.session.dir,self.session.task_input)['ok'])
-        before=D.load(D.storage(self.t['id'])[0])
-        self.assertTrue(before['requirements'][0]['required'])
-        registry=default_registry(self.execution_root);core.install(registry)
-        self.assertEqual(D.load(D.storage(self.t['id'])[0]),before)
+        review_path, _ = D.storage(self.t['id'])
+        self.assertEqual(D.load(review_path)['requirements'], [])
+        requirement = D.mutate(self.t['id'], dict(id='d' * 32, operation='requirement',
+            expectedRevision=0, required=True, text=required_text, target=target), self.sv)['record']
+        (self.code / 'check.py').write_text(f'print({failure!r})\n', encoding='utf8')
+
+        provider = OpenAICompatProvider(base_url='http://127.0.0.1:1/v1', api_key='local-only',
+                                        model='replay')
+        calls = iter([
+            ('requirement', 'inspect_delivery', dict(kind='code', target_id=self.r['id'])),
+            ('check', 'run_project_check', dict(resource_id=self.r['id'], argv=['python', 'check.py'],
+                                              purpose='acceptance')),
+        ])
+        requests = []
+
+        def respond(request, should_stop=None):
+            requests.append(json.loads(request.data))
+            call = next(calls, None)
+            message = dict(role='assistant', content='The existing requirement still needs proof.')
+            if call is not None:
+                call_id, name, args = call
+                message = dict(role='assistant', tool_calls=[dict(id=call_id, type='function',
+                    function=dict(name=name, arguments=json.dumps(args)))])
+            return dict(choices=[dict(message=message, finish_reason='tool_calls' if call else 'stop')])
+
+        entry = NativeEntry(self.session, self.execution_root, lambda: False)
+        self.addCleanup(entry.close)
+        registry = default_registry(self.execution_root, sub_dir=self.session.dir / 'sub')
+        system, fragments, _, _ = entry.prepare(
+            registry, '', '', self.session.task_input, None, task, [], None, provider=provider)
+        with patch.object(provider, '_once', side_effect=respond):
+            entry.run(task, provider, registry, lambda: dict(ok=True), session=self.session,
+                      max_turns=3, system=system, system_fragments=fragments)
+
+        self.assertEqual(len(requests), 3)
+        first = requests[0]
+        self.assertTrue(any(m['role'] == 'user' and m['content'] == task for m in first['messages']))
+        tools = {tool['function']['name'] for tool in first['tools']}
+        self.assertTrue({'inspect_delivery', 'run_project_check'} <= tools, tools)
+        instructions = '\n'.join(m['content'] for m in first['messages'] if m['role'] == 'system')
+        self.assertIn('inspect_delivery', instructions)
+        self.assertIn('requiredPending', instructions)
+        receipts = {m['tool_call_id']: json.loads(m['content'])
+                    for m in requests[-1]['messages'] if m['role'] == 'tool'}
+        self.assertTrue(receipts['requirement'].get('ok'), receipts['requirement'])
+        self.assertEqual([(r['id'], r['text']) for r in receipts['requirement']['requiredPending']],
+                         [(requirement['id'], required_text)])
+        check = receipts['check']
+        self.assertTrue(check.get('execution', {}).get('executed'), check)
+        self.assertEqual(check['execution']['exitCode'], 0)
+        self.assertEqual(check['execution']['recordedState'], 'failed')
+        self.assertEqual(check['diagnostics']['outputFailure']['text'], failure)
+        self.assertEqual(D.load(review_path)['requirements'], [requirement])
+        gate = D.executor_gate(self.session.dir, self.session.task_input)
+        self.assertFalse(gate['ok'], gate)
+        self.assertEqual([(r['id'], r['text']) for r in gate['requirements']],
+                         [(requirement['id'], required_text)])
 
     def test_native_tool_surface_is_fixed_and_keeps_engineering_capabilities(self):
         from loop import plugins

@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import time
 
+from .windows_paths import resolve_path
+
 
 class Conflict(ValueError):
     # 把稳定的错误码和细节交给上层转换成可核对的写入冲突。
@@ -82,7 +84,7 @@ def write(path, root, raw, expected, limit):
     kernel.GetFinalPathNameByHandleW.argtypes = [T.HANDLE, T.LPWSTR, T.DWORD, T.DWORD]
     kernel.GetFinalPathNameByHandleW.restype = T.DWORD
     path = Path(path).absolute()
-    root = Path(root).resolve()
+    root = resolve_path(root)
     name = str(path)
     native = (
         ("\\\\?\\UNC\\" + name[2:]) if name.startswith("\\\\") else "\\\\?\\" + name

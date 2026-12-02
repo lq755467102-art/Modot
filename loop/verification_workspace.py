@@ -14,6 +14,7 @@ import time
 import uuid
 from . import workbench as W, sandbox_lifecycle as lifecycle
 from .filelock import atomic_json
+from .windows_paths import io_path
 
 _lock = threading.RLock()
 _cleanup_ready = threading.Condition(_lock)
@@ -33,8 +34,9 @@ def fingerprint(root, *, source=False, projection=None, _retry=0):
     """Bounded handoff integrity, never per-tool polling or a semantic verdict."""
     from . import safe_executor as S, directory_generation as D
     import stat
-    root = Path(root)
-    before = D.generation(root)
+    logical_root = Path(root)
+    before = D.generation(logical_root)
+    root = io_path(logical_root, tree=True)
     rows=[];total=0;pending=[root]
     while pending:
         path=pending.pop();info=path.lstat()
@@ -66,9 +68,9 @@ def fingerprint(root, *, source=False, projection=None, _retry=0):
         else:raise W.Problem('cache_changed','准备材料不是普通文件',409)
         if len(rows) > S.MAX_FILES * 2:
             raise W.Problem("cache_capacity", f"目录完整性核对超过 {S.MAX_FILES * 2:,} 条指纹记录", 413)
-    if before is not None and before != D.generation(root) and _retry < 2:
-        return fingerprint(root,source=source,projection=projection,_retry=_retry+1)
-    if before is None or before != D.generation(root):
+    if before is not None and before != D.generation(logical_root) and _retry < 2:
+        return fingerprint(logical_root,source=source,projection=projection,_retry=_retry+1)
+    if before is None or before != D.generation(logical_root):
         raise W.Problem('cache_changed','准备目录在交接核对期间变化，未复用',409)
     return W.digest(repr(rows).encode())
 
@@ -92,8 +94,9 @@ def restore(scope, environment_id=None, *, busy=True):
         except (OSError, lifecycle.Unproven):
             continue
         try:
-            if path.stat().st_size > 8*1024*1024:continue
-            row=json.loads(path.read_text(encoding='utf8'))
+            native = io_path(path)
+            if native.stat().st_size > 8*1024*1024:continue
+            row=json.loads(native.read_text(encoding='utf8'))
             if (row.get('cacheVersion') != 1 or tuple(row.get('scope',[])) != tuple(scope) or not row.get('clean') or row.get('busy')
                     or row.get('environmentId') != environment_id or not valid_base(row)):continue
             # 跨重启只领取干净且明确空闲的交接；存在宿主/子进程身份的记录不能直接接管成可复用环境。
@@ -134,7 +137,7 @@ def restore(scope, environment_id=None, *, busy=True):
 def record(lease):
     if not lease.get("journal"):
         root = W.home() / "verification-leases"
-        root.mkdir(exist_ok=True)
+        io_path(root).mkdir(exist_ok=True)
         lease["journal"] = root / (lease["base"].name + ".json")
     fields=('base','name','scope','busy','bytes','pid','identity','childPid','childIdentity','environmentId')
     if task_scope(lease['scope']):
@@ -152,7 +155,7 @@ def retained_roots(data):
         if path.suffix not in {".json", ".retired"}:
             continue
         try:
-            row = json.loads(path.read_text(encoding="utf8"))
+            row = json.loads(io_path(path).read_text(encoding="utf8"))
             base = Path(row["base"])
             if base.resolve().parent == Path(tempfile.gettempdir()).resolve() and base.name.startswith("harness-task-pool-"):
                 roots.append(base)
@@ -226,7 +229,32 @@ def _schedule_cleanup(paths):
 def _retire(journal):
     # The rename removes the lease from restore's scan and survives a host exit
     # before the worker has removed the directory.
-    return journal.rename(journal.with_suffix(".retired"))
+    return lifecycle.retire_journal(journal)
+
+
+def _retire_lease(lease):
+    journal = lease["journal"]
+    lock = lease.get("useLock")
+    if lock is None:
+        lock = lifecycle.lease_lock(journal)
+        if not lock.acquire():
+            raise W.Problem("environment_busy", "检查环境的记录正在处理，未回收", 409)
+    try:
+        # A failed rename leaves an owned, unclean journal for recovery.
+        # Keep this idle entry out of reuse, so a retry only retires it.
+        lease.update(drop=True, busy=False, clean=False)
+        record(lease)
+        retired = _retire(journal)
+    except OSError as error:
+        detail = error.strerror or str(error)
+        if (winerror := getattr(error, "winerror", None)) is not None:
+            detail = f"WinError {winerror} {detail}"
+        raise W.Problem("verification_retire_failed", f"检查环境回收失败，待重试（{detail}）", 409) from error
+    finally:
+        lease.pop("useLock", None)
+        lock.release()
+    _leases.remove(lease)
+    return retired
 
 
 def scavenge():
@@ -237,7 +265,7 @@ def scavenge():
     current_journals = {lease.get("journal") for lease in _leases}
     for path in root.glob("*.json"):
         try:
-            row = json.loads(path.read_text(encoding="utf8"))
+            row = json.loads(io_path(path).read_text(encoding="utf8"))
             if (row.get("clean") and row.get("busy") is False and not row.get("pid")
                     and not row.get("childPid") and valid_base(row)):
                 retained.append((row.get("retainedAt", 0), path, row))
@@ -254,7 +282,7 @@ def scavenge():
         try:
             with lifecycle.lease_lock(path):
                 # A different controller may have claimed the handoff since the scan.
-                if json.loads(path.read_text(encoding="utf8")) != row:
+                if json.loads(io_path(path).read_text(encoding="utf8")) != row:
                     continue
                 retiring.append(_retire(path))
                 count -= 1
@@ -269,12 +297,7 @@ def discard(lease, *, synchronous=True):
     with _lock:
         if lease not in _leases:
             return
-        lease["busy"] = False
-        record(lease)
-        path = _retire(lease["journal"])
-        _leases.remove(lease)
-        if lock := lease.pop("useLock", None):
-            lock.release()
+        path = _retire_lease(lease)
         if not synchronous:
             _schedule_cleanup([path])
     if synchronous:
@@ -295,11 +318,14 @@ def checkout(scope, environment_id=None):
                 raise W.Problem("environment_unavailable", "指定准备环境已释放、重启后不可用或不属于本任务；请自行选择重新创建", 409)
             if lease["busy"]:
                 raise W.Problem("environment_busy", "指定环境仍有进程使用，未替换为其他环境", 409)
+            if lease.get("drop"):
+                raise W.Problem("environment_retire_pending", "指定环境等待回收，不能复用", 409)
             lease.update(busy=True, reused=True)
             record(lease)
             return lease
         for lease in _leases:
-            if environment_id is None and not lease.get("environmentId") and lease["scope"] == scope and not lease["busy"]:
+            if (environment_id is None and not lease.get("environmentId") and lease["scope"] == scope
+                    and not lease["busy"] and not lease.get("drop")):
                 lease.update(busy=True, reused=True)
                 record(lease)
                 return lease
@@ -311,11 +337,8 @@ def checkout(scope, environment_id=None):
             # Bound outstanding deletions independently of the eight usable leases.
             if len(retiring) >= MAX_LEASES:
                 raise W.Problem("cache_capacity", "已有空闲验证区待清理，请稍后继续", 409)
-            path = _retire(idle["journal"])
-            _leases.remove(idle)
+            path = _retire_lease(idle)
             retiring.append(path)
-            if lock := idle.pop("useLock", None):
-                lock.release()
             _schedule_cleanup([path])
         if shutil.disk_usage(tempfile.gettempdir()).free < 64 * 1024 * 1024:
             raise W.Problem("cache_disk_full", "磁盘空间不足，未创建验证区", 409)
@@ -347,7 +370,7 @@ def environments(scope, environment_id=None, *, remove=False):
     if task_scope(scope):
         for path in (W.home()/'verification-leases').glob('*.json'):
             try:
-                row=json.loads(path.read_text(encoding='utf8'))
+                row=json.loads(io_path(path).read_text(encoding='utf8'))
                 ident=row.get('environmentId')
                 if (ident and environment_id in (None, ident) and row.get('clean')
                         and tuple(row.get('scope',[]))==tuple(scope)):

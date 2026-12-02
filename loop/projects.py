@@ -3,6 +3,7 @@
 # 主要引用方包括 `workbench.py` 和 `tools.py`。
 
 from pathlib import Path
+from .windows_paths import io_path, resolve_path
 import time
 import uuid
 import json
@@ -517,7 +518,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
     ):
         raise W.Problem("resource_denied", "此资料不在本轮可读取范围内", 403)
     root = Path(r["path"])
-    if not root.is_dir() or str(root.resolve()) != r["path"]:
+    if not io_path(root).is_dir() or str(resolve_path(root)) != r["path"]:
         raise W.Problem("resource_moved", "资料目录已移动或链接目标变化", 409)
     w = {"path": r["path"]}
     from . import documents, image_evidence, project_image_view, video_frames
@@ -542,11 +543,12 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
             with staged.existing(rel) as (backing, _):
                 candidate = backing
         w['projectView'] = staged
+    native = io_path(candidate)
     is_image = r.get("mime", "").startswith("image/") or logical.suffix.lower() in image_evidence.FORMATS
     supports_view = is_image or logical.suffix.lower() in project_image_view.GCODE_SUFFIXES
-    if view is not None and (not supports_view or candidate.is_dir()):
+    if view is not None and (not supports_view or native.is_dir()):
         raise W.Problem("view_invalid", "图片视图支持静态图片或 3D 打印 G-code 文件", 415)
-    if image_only and view is None and (not is_image or candidate.is_dir()):
+    if image_only and view is None and (not is_image or native.is_dir()):
         raise W.Problem("image_invalid", "请选择 PNG、JPEG、WebP 或静态 GIF 图片", 415)
     if r.get("mime") in documents.FORMAT_BY_MIME:
         result = documents.read(r, path, offset)
@@ -575,7 +577,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
         if offset:
             raise W.Problem("invalid_cursor", "视频按时间定位，不使用文字偏移")
         return video_frames.read(conversation_id, r, candidate, video)
-    if candidate.is_dir():
+    if native.is_dir():
         if text_page and "cursor" in text_page:
             raise W.Problem("revision_conflict", "续读目标已变为目录，请重新选择文件", 409)
         if attachment:
@@ -596,9 +598,9 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
             raise W.Problem("resource_denied", "图片不在本轮读取范围内", 403)
         try:
             if view is None:
-                image = image_evidence.read(candidate, limit=2 * 1024 * 1024, expected_hash=r.get("hash"), logical_path=logical)
+                image = image_evidence.read(native, limit=2 * 1024 * 1024, expected_hash=r.get("hash"), logical_path=logical)
             else:
-                image = project_image_view.read(candidate, view, expected_hash=r.get("hash"), logical_path=logical)
+                image = project_image_view.read(native, view, expected_hash=r.get("hash"), logical_path=logical)
         except OSError as error:
             raise W.Problem("image_missing", "无法读取图片文件", 404) from error
         image["source"] = dict(resourceId=resource_id, root=r["path"])
@@ -613,7 +615,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
         relative = W.agent_file_path(w, path).relative_to(root).as_posix()
         observed = watch(t, r, relative)
         if r["kind"] == "code" and text_page is not None and (
-                "cursor" in text_page or candidate.is_file() and candidate.stat().st_size > W.LIMIT):
+                "cursor" in text_page or native.is_file() and native.stat().st_size > W.LIMIT):
             from . import project_text
             if snap and not any(item["id"] == resource_id and item["path"] == r["path"]
                                 and item.get("permission") == "read" for item in snap["resources"]):
@@ -754,10 +756,10 @@ def open_folder(raw, confirm=False, *, owned=False, publish=None, importing_sess
     if not isinstance(raw, str) or not raw.strip():
         raise W.Problem('invalid_path', '请选择项目文件夹')
     try:
-        root = Path(raw).resolve(strict=publish is None)
+        root = resolve_path(raw, strict=publish is None)
     except (OSError, ValueError, RuntimeError) as error:
         raise W.Problem('invalid_path', '项目文件夹不存在或无法访问') from error
-    if publish is None and not root.is_dir():
+    if publish is None and not io_path(root).is_dir():
         raise W.Problem('invalid_path', '请选择文件夹')
 
     def save(data):
@@ -810,7 +812,7 @@ def attach_repository(ident, body, sv):
         raise W.Problem("workroom_scope", "请从可编辑的项目会话关联仓库", 403)
     from .subtasks import ensure_send
     ensure_send(ident)
-    path = Path(body["path"]).resolve(strict=True)
+    path = resolve_path(body["path"], strict=True)
     def validate():
         directory = sv._resolve_sid(ident)
         if directory and W.RT.status(directory)["active"]:
@@ -821,8 +823,8 @@ def attach_repository(ident, body, sv):
         enclosing = [item for item in selected["resources"] if item["kind"] == "code"
                      and item["permission"] == "read" and path.is_relative_to(Path(item["path"]))]
         checkout = max(enclosing, key=lambda item: len(Path(item["path"]).parts), default=None)
-        active_worktree = checkout and checkout.get("worktreeOf") and path == Path(checkout["path"]) and (path / ".git").is_file()
-        if not path.is_dir() or not ((path / ".git").is_dir() or active_worktree) or baseline.hit("read", path):
+        active_worktree = checkout and checkout.get("worktreeOf") and path == Path(checkout["path"]) and io_path(path / ".git").is_file()
+        if not io_path(path).is_dir() or not (io_path(path / ".git").is_dir() or active_worktree) or baseline.hit("read", path):
             raise W.Problem("not_git_repository", "请选择已有本地 Git 仓库的根目录")
         return checkout
     validate()
@@ -932,8 +934,8 @@ def route(method, parts, body, sv=None):
         raw = body.get("path")
         if not isinstance(raw, str) or not raw.strip():
             raise W.Problem("invalid_path", "请选择资料目录")
-        root = Path(raw).resolve(strict=True)
-        if not root.is_dir():
+        root = resolve_path(raw, strict=True)
+        if not io_path(root).is_dir():
             raise W.Problem("invalid_path", "请选择目录")
         kind = body.get("kind", "documents")
         if kind not in {"documents", "code"}:

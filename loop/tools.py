@@ -2462,8 +2462,12 @@ def default_registry(repo_root: Path, python: str = "",
             ('control_python_debug','debug-control','继续、单步或暂停应用拥有的 Python 调试会话。',{'debugger_id':{'type':'string'},'command':{'type':'string','enum':['continue','next','stepIn','stepOut','pause']}},['debugger_id','command'],'exec'),
             ('evaluate_python_debug','debug-evaluate','在目标程序栈帧执行 Python 表达式，可能修改文件、状态和网络；必须获得当前和本轮执行授权。',{'debugger_id':{'type':'string'},'expression':{'type':'string'},'frame_id':{'type':'integer'}},['debugger_id','expression','frame_id'],'exec'),
             ('stop_python_debug','debug-stop','停止当前会话自有调试器和目标程序。撤销资源授权后仍允许清理，不接管恢复 PID。',{'debugger_id':{'type':'string'}},['debugger_id'],'lifecycle'),
-            ('start_application','preview-start','在完全访问下启动本轮授权项目的本地应用，受限模式不支持本地预览。需显式监听 127.0.0.1（首批核验 IPv4，若默认 :: 监听请调整启动参数）。使用 argv 数组，端口用 {port} 占位；后端选择可用端口并检查进程/端口归属与 HTTP 就绪。需当前 projectRevision。ready_path 用于 HTTP 健康检查；entry_path 为打开的页面路径，默认 /，两者互相独立。实例由应用后端持有，可在对话预览和停止，不是功能验收通过证明。',{'argv':{'type':'array','items':{'type':'string'}},'expected_revision':{'type':'string'},'requested_port':{'type':'integer'},'ready_path':{'type':'string'},'entry_path':{'type':'string'}},['argv','expected_revision'],'exec'),
-            ('inspect_application','preview-status','核对当前会话应用实例的真实进程、日志、HTTP 就绪和版本。unknown 不代表已经退出，不能自动重启。',{'preview_id':{'type':'string'}},['preview_id'],'read'),
+            ('start_application','preview-start',
+             '在本轮完全访问且目标代码资源有执行授权时启动本地预览。目标需处于有 Git 版本的非保护功能分支，传入当前 projectRevision。'
+             '需显式监听 127.0.0.1（当前核验 IPv4）。使用 argv 数组，端口用 {port} 占位。后端选择可用端口并检查进程、端口归属和 HTTP 就绪。'
+             'ready_path 用于 HTTP 健康检查，entry_path 为打开的页面路径，默认 /。实例由应用后端持有，就绪回执只记录实际启动情况。',
+             {'argv':{'type':'array','items':{'type':'string'}},'expected_revision':{'type':'string'},'requested_port':{'type':'integer'},'ready_path':{'type':'string'},'entry_path':{'type':'string'}},['argv','expected_revision'],'exec'),
+            ('inspect_application','preview-status','对本轮仍获读取授权的代码资源，核对此会话已有预览的实际进程、日志、HTTP 就绪和版本。unknown 状态需要核对原实例。',{'preview_id':{'type':'string'}},['preview_id'],'read'),
             ('stop_application','preview-stop','停止当前会话由应用拥有的预览实例。撤销代码访问权限后仍可清理自有实例；不会向无法接管的恢复 PID 发信号。',{'preview_id':{'type':'string'}},['preview_id'],'lifecycle')
         ]:
             reg.add(Tool(_n,_description,{'type':'object','properties':dict(_props,resource_id={'type':'string'}),'required':['resource_id']+_required},

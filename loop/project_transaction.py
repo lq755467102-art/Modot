@@ -15,10 +15,11 @@ import uuid
 
 from . import exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
 from .filelock import FileLock
+from .windows_paths import io_path, resolve_path
 
 
 def _digest(path):
-    with path.open('rb') as stream:
+    with io_path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
@@ -42,7 +43,7 @@ def _check_path(name):
 
 
 def _key(path):
-    return list(staging._identity(path.lstat()))
+    return list(staging._identity(io_path(path).lstat()))
 
 
 def _ordinary(info):
@@ -107,7 +108,7 @@ class View:
     def create(cls, store, project, task, *, delivery=None):
         store, project = Path(store).absolute(), Path(project).absolute()
         store.mkdir(parents=True, exist_ok=True)
-        if (project != project.resolve(strict=True) or store.resolve(strict=True) != store
+        if (project != resolve_path(project, strict=True) or resolve_path(store, strict=True) != store
                 or store.is_relative_to(project) or project.is_relative_to(store)):
             raise PermissionError('项目和任务暂存必须是独立的本机目录')
         owner = W.RT.identity(os.getpid())
@@ -227,7 +228,7 @@ class View:
         with ExitStack() as stack:
             kernel = staging._kernel()
             _, info = stack.enter_context(staging._pin(kernel, self.project))
-            if list(staging._identity(info)) != self.record['rootKey'] or self.project.resolve() != self.project:
+            if list(staging._identity(info)) != self.record['rootKey'] or resolve_path(self.project) != self.project:
                 raise _conflict(str(self.project))
             parent = self.project
             for part in Path(name).parts[:-1]:
@@ -272,7 +273,7 @@ class View:
             self._usable()
             if not name:
                 with self.pinned('') as root:
-                    return root.stat()
+                    return io_path(root).stat()
             with self.existing(self.normalize(name)) as (_, info):
                 return info
 
@@ -290,10 +291,11 @@ class View:
                     pass
             with self.pinned(name + '/_' if name else '_') as sentinel:
                 folder = sentinel.parent
-                if self.parent is None and folder.is_dir():
-                    for p in folder.iterdir():
+                native_folder = io_path(folder, tree=True)
+                if self.parent is None and native_folder.is_dir():
+                    for p in native_folder.iterdir():
                         try:
-                            self.normalize(p.relative_to(self.project).as_posix())
+                            self.normalize(name + '/' + p.name if name else p.name)
                             _ordinary(p.lstat())
                         except (OSError, ValueError):
                             continue
@@ -312,7 +314,7 @@ class View:
             raise ValueError('invalid byte range')
         with self.lock:
             self._usable()
-            with self.existing(self.normalize(name)) as (p, _), p.open('rb') as f:
+            with self.existing(self.normalize(name)) as (p, _), io_path(p).open('rb') as f:
                 f.seek(offset)
                 return f.read(count)
 
@@ -353,7 +355,7 @@ class View:
         try:
             with file_publish.storage_write('暂存'), self.pinned(name) as lower:
                 try:
-                    info = self.parent.info(name) if self.parent else lower.lstat()
+                    info = self.parent.info(name) if self.parent else io_path(lower).lstat()
                 except FileNotFoundError:
                     info = None
                 if info:
@@ -367,7 +369,7 @@ class View:
                         # A completed incoming file is already the new copy. Preserve the old file once.
                         self._capacity(self.entries, info.st_size if incoming else 2 * info.st_size)
                         digest = hashlib.sha256()
-                        with self.existing(name) as (p, _), p.open('rb') as src, self._data(e, 'before').open('xb') as dest:
+                        with self.existing(name) as (p, _), io_path(p).open('rb') as src, self._data(e, 'before').open('xb') as dest:
                             remaining = info.st_size
                             while remaining:
                                 block = src.read(min(file_publish.BLOCK, remaining))
@@ -602,9 +604,9 @@ class View:
     def _apply(self, e, before, after, data):
         with self.pinned(e['name']) as dst:
             if after == 'directory':
-                dst.mkdir()
+                io_path(dst).mkdir()
             elif before == 'directory':
-                dst.rmdir()
+                io_path(dst).rmdir()
             else:
                 exclusive_file.write(dst, self.project, data.read_bytes() if after else None,
                                      before, safe_executor.MAX_BYTES)

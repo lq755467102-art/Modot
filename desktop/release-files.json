@@ -282,6 +282,7 @@
     "loop/verification_workspace.py",
     "loop/verify.py",
     "loop/vsix_upload.py",
+    "loop/windows_paths.py",
     "loop/windows_sandbox_evidence.py",
     "loop/work_folders.py",
     "loop/work_queue.py",

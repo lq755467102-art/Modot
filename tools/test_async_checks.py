@@ -21,7 +21,9 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
     grant=fixtures.AgentCodeTests.grant
 
     def setUp(self):
-        super().setUp()
+        super().setUp(defer_temp_cleanup=True)
+        self._check_home = str(W.home().resolve())
+        self.addCleanup(self._cleanup_check_fixture)
         self.code=self.setup_code()
         W.safe_git(self.ws,['switch','-c','agent/async-check'])
         self.session.task_input=dict(id='contracts-task',revision=1)
@@ -31,6 +33,24 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
             tool='run_project_check',role='executor',nativeExecutor=True,
             logicalTaskId='contracts-task',demandRevision=1)
         token=set_call(self.context);self.addCleanup(reset_call,token)
+
+    def _wait_for_background_checks(self):
+        deadline = time.monotonic() + 10
+        while True:
+            # A check can answer queries before its publisher closes SQLite.
+            with S._lock:
+                pending = [operation for home, operation in S._jobs if home == self._check_home]
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"后台检查尚未退出，保留测试目录 {self.root}（{', '.join(pending)}）")
+            time.sleep(.01)
+
+    def _cleanup_check_fixture(self):
+        # unittest unwinds cleanups in reverse order. Keep data_root bound
+        # until our publishers have finished and the temporary files are gone.
+        self._wait_for_background_checks()
+        self.temp.cleanup()
 
     def test_long_native_check_delegates_to_host_before_next_model_call(self):
         token = set_call(dict(sessionId=self.t['id'],runId='a'*32,actionId='b'*32,
@@ -124,9 +144,7 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
         def cleanup():
             release.set()
             for worker in workers:worker.join(5)
-            deadline=time.monotonic()+5
-            while any(j.context['sessionId']==self.t['id'] for j in list(S._jobs.values())) and time.monotonic()<deadline:
-                time.sleep(.01)
+            self._wait_for_background_checks()
         self.addCleanup(cleanup)
         return release,launches
 
@@ -256,6 +274,34 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
         self.assertEqual(final['code'], 'cancelled', final)
         self.assertEqual(final['execution'], dict(executed=False, state='cancelled', exitCode=None))
         self.assertEqual(C.operation(self.t['id'], op_id)['state'], 'cancelled')
+
+    def test_background_retirement_failure_reports_original_error_before_spawn(self):
+        entered, proceed = threading.Event(), threading.Event()
+        message = "检查环境回收失败，待重试（WinError 32）"
+
+        def fail_retirement(*args, **kwargs):
+            entered.set()
+            self.assertTrue(proceed.wait(5))
+            raise W.Problem("verification_retire_failed", message, 409)
+
+        with patch.object(W, "launch", side_effect=fail_retirement):
+            try:
+                started = self.start(yield_time_ms=0)
+                self.assertTrue(entered.wait(5))
+                op_id = started["operationId"]
+                self.assertNotIn("processId", started)
+            finally:
+                proceed.set()
+            final = S.query(self.execution_root, self.context, dict(
+                resource_id=self.r["id"], operation_id=op_id, wait_ms=5000))
+
+        self.assertEqual(final["operationId"], op_id)
+        self.assertEqual(final["code"], "verification_retire_failed")
+        self.assertEqual(final["error"], message)
+        self.assertEqual(final["execution"], dict(executed=False, state="failed", exitCode=None))
+        recorded = C.operation(self.t["id"], op_id)
+        self.assertEqual(recorded["state"], "failed")
+        self.assertEqual(recorded["result"]["verification"]["status"], "blocked")
 
     def test_check_cancellation_poll_reads_grants_while_registry_is_locked(self):
         from loop.filelock import FileLock

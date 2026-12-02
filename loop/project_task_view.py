@@ -289,7 +289,7 @@ def _publish(v):
 
 
 def settle(session, run, status, *, downloads=None):
-    from . import check_sessions
+    from . import check_sessions, project_processes
     for job in check_sessions.owned_jobs():
         if (job.context['sessionId'], job.context['runId']) == (session, run):
             if status != 'success':
@@ -309,9 +309,17 @@ def settle(session, run, status, *, downloads=None):
         with gates[key], v.lock:
             outcome = dict(resourceId=key[2], revision=v.revision())
             try:
-                if v.record.get('backgroundShells'):
-                    outcome.update(state='retained', draftId=v.marker.stem, code='background_command_running',
-                                   reason='后台命令仍在运行，草稿留在「草稿与产物」。命令结束后可继续本任务或手动写回。')
+                background = v.record.get('backgroundShells', {})
+                if background:
+                    if all(project_processes.unconfirmed_receipt(session, operation) for operation in background):
+                        has_changes = bool(v.changes())
+                        outcome.update(state='retained', draftId=v.marker.stem, code='shell_receipt_unconfirmed',
+                                       hasDraftChanges=has_changes,
+                                       reason=('后台命令终态回执待核对。改动已保留在「草稿与产物」。'
+                                               if has_changes else '后台命令终态回执待核对，可查看原日志。'))
+                    else:
+                        outcome.update(state='retained', draftId=v.marker.stem, code='background_command_running',
+                                       reason='后台命令仍在运行，草稿留在「草稿与产物」。命令结束后可继续本任务或手动写回。')
                     outcomes.append(outcome)
                     continue
                 paths = list(v.changes())

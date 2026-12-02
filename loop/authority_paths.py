@@ -11,10 +11,11 @@ from pathlib import Path
 import site
 import sys
 from . import paths as P
+from .windows_paths import resolve_path
 
 
 def canonical(path):
-    return normalized(Path(path).resolve())
+    return resolve_path(path)
 
 
 def normalized(path):
