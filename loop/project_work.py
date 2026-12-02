@@ -94,7 +94,8 @@ def listing(session, *, root=None):
         values = [view.entries[key]['name'] for key in list(saved)[:40]]
         row = dict(id=view.marker.stem, taskId=scope['taskId'], projectPath=str(view.project),
                    branch=scope['checkout'].get('branch'), runId=record['task'][1], paths=values,
-                   pathCount=len(saved), active=bool(drafts.owned(view)), uncertain=record['phase'] == 'publishing',
+                   pathCount=len(saved), active=bool(drafts.owned(view) or record.get('backgroundShells')),
+                   uncertain=record['phase'] == 'publishing',
                    updated=record.get('published') or record.get('updated') or record['created'])
         if published:
             rows['rollbacks'].append(dict(row, reverted=view.marker.stem in reverted))
@@ -183,7 +184,8 @@ def route(session, parts, method, body, sv):
             transactions.recover(view.store, ident=ident)
             view = transactions.View.load(view.store, ident)
         expected = 'published' if kind == 'rollbacks' else 'open'
-        if view.record['phase'] != expected or drafts.owned(view) or view.record.get('mounts'):
+        if (view.record['phase'] != expected or drafts.owned(view) or view.record.get('mounts')
+                or view.record.get('backgroundShells')):
             raise W.Problem('draft_busy', '这批改动仍在运行或写回状态待确认', 409)
         if action == 'discard':
             view.discard()

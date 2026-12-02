@@ -58,12 +58,49 @@ const stepScope = (item: ConversationItem) => JSON.stringify([
   item.event.run_id, item.role, item.event.childId || item.event.agent_id,
 ]);
 
+function receiptKeys(item: ConversationItem) {
+  const e = item.event;
+  const args = (e.args || {}) as Record<string, unknown>;
+  const impact = (e.impact || {}) as Record<string, unknown>;
+  const owner = JSON.stringify([item.role,e.childId||e.agent_id||null]);
+  return [e.operationId, e.processId, impact.operationId, impact.processId, args.operation_id, args.process_id]
+    .filter((id): id is string => typeof id === "string" && !!id)
+    .map(id => owner + ":" + id);
+}
+
+export function readableProcess(items: ConversationItem[]) {
+  const known = new Set(items.filter(item => item.kind === "activity" &&
+    (item.event.tool === "run_project_check" || item.event.tool === "run_project_shell")).flatMap(receiptKeys));
+  const seen = new Set<string>();
+  const rows: ConversationItem[] = [];
+  for (const item of items) {
+    const e = item.event;
+    const args = (e.args || {}) as Record<string, unknown>;
+    const poll = e.tool === "read_check_output" ||
+      (e.tool === "project_process" && e.processAction !== "stop" && args.action !== "stop");
+    if (poll && e.state === "completed" && !e.error && !(Array.isArray(e.approvalRefs) && e.approvalRefs.length) &&
+        item.kind === "activity" && !args.query) {
+      const keys = receiptKeys(item);
+      if (keys.some(key=>known.has(key) || seen.has(stepScope(item) + key))) continue;
+      for (const key of keys) seen.add(stepScope(item) + key);
+    }
+    const previous = rows.at(-1);
+    if (previous?.thoughtOnly && !previous.pendingExplanation && item.kind === "message" &&
+        e.toolPrelude === true && e.toolPreludeFallback !== true && !item.thoughtBoundaries?.length &&
+        typeof e.turn === "number" && e.turn === previous.event.turn && stepScope(previous) === stepScope(item)) {
+      rows.pop();
+      rows.push({...item, progressThought:previous});
+    } else rows.push(item);
+  }
+  return rows;
+}
+
 export function groupConversationSteps(items: ConversationItem[], foldGeneratedNote?: (item: ConversationItem)=>boolean) {
   const groups: {id: string; items: ConversationItem[]; batch: boolean}[] = [];
   let batchTurn: unknown;
   for (const item of items) {
     const e = item.event;
-    const batch = item.kind === "activity" && !item.thoughtOnly && !e.eventCard &&
+    const batch = item.kind === "activity" && !item.thoughtOnly && !e.eventCard && e.tool !== "run_project_shell" &&
       (typeof e.tool === "string" || typeof e.action_id === "string");
     const previous = groups.at(-1);
     const previousItem = previous?.items.at(-1);
@@ -88,6 +125,20 @@ export function groupConversationSteps(items: ConversationItem[], foldGeneratedN
     }
   }
   return groups;
+}
+
+function activityKind(tool: string): UiMessage {
+  if (tool === "download_project_file") return "文件下载";
+  if (/^(read_|inspect_|search_|list_)/.test(tool)) return "读取与搜索";
+  if (/^(edit_|write_|create_project_file|delete_project_file|restore_|apply_patch)/.test(tool)) return "文件改动";
+  if (/^run_|^stop_project_check$|^project_process$/.test(tool)) return "运行与检查";
+  if (/^web_|^navigate_/.test(tool)) return "网络操作";
+  return "其他操作";
+}
+
+export function batchTitle(items: ConversationItem[], t: UiTranslator) {
+  const labels = new Set(items.map(item => activityKind(String(item.event.tool || ""))));
+  return [...labels].map(label=>t(label)).join(" · ");
 }
 
 const edits = new Set(["write_project_file", "edit_project_file", "restore_project_file", "undo_own_project_write", "write_file", "edit_file", "apply_patch"]);
@@ -166,6 +217,9 @@ const actionLabels: Record<string,string> = {
   run_project_shell: "运行终端命令",
   inspect_git_repository: "查看 Git 仓库",
   run_project_check: "运行项目检查",
+  read_check_output: "读取检查日志",
+  download_project_file: "文件下载",
+  project_process: "查看后台命令",
   stop_project_check: "请求停止检查",
   write_project_file: "修改项目文件",
   edit_project_file: "局部编辑项目文件",

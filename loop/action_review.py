@@ -3,6 +3,7 @@
 # 主要引用方包括 `workbench.py` 和 `evidence.py`。
 
 import json
+import re
 from pathlib import Path, PureWindowsPath
 
 from . import change_history, code_feedback, projects, workbench as W
@@ -13,6 +14,7 @@ CODE_TOOLS = {
     "inspect_code", "write_project_file", "download_project_file", "run_project_check", "inspect_git_repository", "run_project_shell",
     "restore_project_file", "prepare_code_branch", "initialize_code_project",
     "edit_project_file", "undo_own_project_write",
+    "project_process",
 }
 REPLAY_TOOLS = {
     "read_action_evidence", "read_correction_evidence",
@@ -46,6 +48,14 @@ def timeline_event(row):
     label = describe(row["tool"], args if isinstance(args, dict) else {})
     safe = {key: value for key, value in row.items()
             if key not in {"args", "out", "impact", "path", "error"}}
+    if tool in {"run_project_shell", "run_project_check", "project_process"}:
+        for key in ("operationId", "processId"):
+            value = impact.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+                safe[key] = value
+    if tool == "project_process" and isinstance(args, dict):
+        safe["processAction"] = "stop" if args.get("action") == "stop" else "read"
+        label = "停止后台命令" if safe["processAction"] == "stop" else "查看后台命令"
     if special:
         safe["eventCard"] = special
         if special == "imageView":

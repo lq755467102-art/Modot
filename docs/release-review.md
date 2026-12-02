@@ -1,5 +1,12 @@
 # 公开预览版审查
 
+## Windows x64 预览 .20
+
+- 下载与后台进程分别显示。需要结果的任务可以暂停等待，结果返回后自动续接。模型请求遇到可恢复的网络故障时，宿主可在网络恢复后继续。[后台任务用例](../tools/test_async_checks.py) · [断网续接用例](../tools/test_provider_recovery.py)
+- 会话显示联网动作回执及子 Agent 的独立状态，精简工具活动标题。[会话投影用例](../tools/test_conversation_projection.cjs)
+- Windows 沙箱为任务准备独立临时目录。恢复 Windows 标准输入输出（stdio）MCP，并保留宿主检查回执。[沙箱权限用例](../tools/test_permission_safety.py) · [插件用例](../tools/test_plugin_packages.py)
+- 修复快速打开对话框被编辑器遮住，以及切回文件后代码视口短暂空白的问题。
+
 ## Windows x64 预览 .19
 
 - 正常完成时写回经过授权且可回滚的改动。检查失败、缺少报告或版本不同会在回执中说明。本地保护分支的项目文件按实际权限写回。[写回用例](../tools/test_project_delivery.py)

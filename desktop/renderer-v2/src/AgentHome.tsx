@@ -224,7 +224,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const [workflowPane, setWorkflowPane] = useState("materials");
   const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
-  const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;serial:number}>();
+  const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [sideStates, setSideStates] = useState<Record<string, SideState>>(() => loadJSON("conversation-side-tabs", {}));
   const openedLinkPages=useRef(new Set<string>());
@@ -284,6 +284,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       const tabs=tab==="start"?state.tabs:state.tabs.filter(t=>t!=="start");
       return {tabs:tabs.includes(tab)?tabs:[...tabs,tab],active:tab,collapsed:false};
     });
+  }
+  function openAgent(id?: string, run?: string) {
+    setAgentFocus(old => ({owner:selected,id,run,serial:(old?.serial ?? 0)+1}));
+    openSideTab("agents");
   }
   // 关闭当前会话的一项，若它正被选中则回到最后保留的页签。
   function closeSideTab(tab: SideTab) {
@@ -1356,7 +1360,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       hasWorkspace={!!codeResources.length} hasWorktree={codeResources.some(resource => !!resource.worktreeOf)}
       canSwitchWorkspace={!!codeResources.length && !thread?.subtaskOf && !thread?.readonlyEvidence && !thread?.scheduledPlanId}
       onOpen={openSideTab} onToggle={toggleSide}
-      onAgent={id=>{setAgentFocus(old=>({owner:selected,id,serial:(old?.serial??0)+1}));openSideTab("agents");}}
+      onAgent={openAgent}
       onAddSource={() => void openScope(true)} onReadSources={() => openSideTab("sources")}
       onChanges={snapshot => {
         if (snapshot && !changeSummary.error && changeSummary.data?.frames.length)
@@ -1534,6 +1538,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               onMessageSettled={settleMessage}
               onSummary={historyBefore?undefined:onHandoffPresentation}
               conversationId={selected} onReview={openCodeReview}
+              subtasks={agents.error ? undefined : agents.data?.tasks}
+              onSubtask={task=>openAgent(task.id,task.runId)}
               onSources={run=>{setSourceFocus({owner:selected,run});openSideTab("sources");}}
               onArtifact={(id,version,imageLabel)=>{
                 if (imageLabel) {

@@ -52,13 +52,46 @@ def _ordinary(info):
         raise PermissionError('不能跟随重解析点、硬链接或特殊文件')
 
 
+class StageLock:
+    """Serialize access to the same journal from a task and its command host."""
+    def __init__(self, view):
+        self.view = view
+        self.thread = threading.RLock()
+        self.file = FileLock(view.marker.with_suffix('.lock'))
+        self.depth = 0
+
+    def __enter__(self):
+        self.thread.acquire()
+        try:
+            if not self.depth:
+                self.file.__enter__()
+                try:
+                    self.view.refresh()
+                except BaseException:
+                    self.file.release()
+                    raise
+            self.depth += 1
+        except BaseException:
+            self.thread.release()
+            raise
+
+    def __exit__(self, *_):
+        self.depth -= 1
+        try:
+            if not self.depth:
+                self.file.release()
+        finally:
+            self.thread.release()
+
+
 class View:
     def __init__(self, store, marker, record):
         self.store, self.marker, self.record = store, marker, record
         self.directory = store / marker.stem
         self.project = Path(record['project'])
         self.entries = record['entries']
-        self.lock = threading.RLock()
+        self.lock = StageLock(self) if record.get('delivery') else threading.RLock()
+        self.marker_stamp = None
         self.guard = lambda: None
         self.path_guard = lambda name,write: None
         self.readonly = False
@@ -98,7 +131,8 @@ class View:
         return view
 
     def revision(self):
-        return 'stage:' + self.marker.stem + ':' + str(self.generation)
+        with self.lock:
+            return 'stage:' + self.marker.stem + ':' + str(self.generation)
 
     def changed(self):
         self.generation += 1
@@ -107,6 +141,27 @@ class View:
     def save(self):
         self.record['generation'] = self.generation
         W.atomic_json(self.marker, self.record)
+        self.marker_stamp = self._marker_stamp()
+
+    def _marker_stamp(self):
+        info = self.marker.stat()
+        return info.st_ino, info.st_mtime_ns, info.st_size
+
+    def refresh(self):
+        stamp = self._marker_stamp()
+        if stamp == self.marker_stamp:
+            return
+        updated = json.loads(self.marker.read_bytes())
+        if any(updated[key] != self.record[key] for key in ('version', 'project', 'rootKey', 'stageKey', 'storeKey')):
+            raise _conflict('暂存身份已变化')
+        if updated['generation'] != self.generation:
+            self.verified = self.verified_test = None
+        self.record = updated
+        self.entries = updated['entries']
+        self.generation = updated['generation']
+        self.latest_test = updated.get('latestTest')
+        self.failed_checks = updated.get('failedChecks', {})
+        self.marker_stamp = stamp
 
     @classmethod
     def load(cls, store, ident):
@@ -130,8 +185,9 @@ class View:
         owner = W.RT.identity(os.getpid())
         if not owner or owner == 'unknown':
             raise W.Problem('owner_unknown', '不能核对当前运行的进程身份', 503)
-        self.record.update(task=list(task), active=True, pid=os.getpid(), owner=owner)
-        self.save()
+        with self.lock:
+            self.record.update(task=list(task), active=True, pid=os.getpid(), owner=owner)
+            self.save()
 
     def check_checkout(self, current=None):
         if _key(self.project) != self.record['rootKey']:
@@ -584,7 +640,7 @@ class View:
             raise W.Problem('disposable_check', '临时检查层只能丢弃', 409)
         with self.lock, FileLock(W.writer_lock_path(self.project), check=live):
             self._usable()
-            if self.record.get('mounts'):
+            if self.record.get('mounts') or self.record.get('backgroundShells'):
                 raise W.Problem('project_unmount_busy', '本轮仍有活动命令，尚未写回', 409)
             live()
             changed = []
@@ -711,7 +767,7 @@ class View:
         with self.lock:
             if self.record['phase'] == 'publishing':
                 raise _conflict('需先核对中断的写回')
-            if self.record.get('mounts'):
+            if self.record.get('mounts') or self.record.get('backgroundShells'):
                 raise _conflict('暂存卷仍被进程持有')
             if self.record['phase'] == 'published':
                 self.release_swaps()
@@ -744,7 +800,13 @@ def recover(store, *, ident=None):
                         or type(record.get('pid')) is not int or not str(record.get('owner', '')).isdigit()
                         or W.RT.identity(record['pid']) in (record['owner'], 'unknown')):
                     continue
+                if any(W.RT.identity(job['pid']) in (job['identity'], 'unknown')
+                       for job in record.get('backgroundShells', {}).values()):
+                    continue
                 view = View(store, marker, record)
+                if record.pop('backgroundShells', None):
+                    view.changed()
+                    view.save()
                 if record.get('mounts'):
                     from .project_mount import detach
                     for mount in record['mounts']:

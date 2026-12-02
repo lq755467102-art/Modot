@@ -16,7 +16,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from . import authority_paths, permissions, projects, repository_staging, work_folders, workbench as W
+from . import authority_paths, network_activity, permissions, projects, repository_staging, work_folders, workbench as W
 from .filelock import FileLock
 
 
@@ -317,7 +317,9 @@ def _download(destination, stage, profile, check):
     if destination.private:
         from .repository_ssh import fetch_bundle
         bundle = stage / "received.bundle"
-        ref, expected_head = fetch_bundle(destination, bundle, addresses.split(",")[0].strip("[]"), check)
+        with network_activity.observe('repository', destination.host, 'SSH') as observed:
+            ref, expected_head = fetch_bundle(destination, bundle, addresses.split(",")[0].strip("[]"), check)
+            observed('received')
         _acl(bundle, sid, "R", recursive=False)
         _run_git(arguments + ["-c", "protocol.file.allow=always"] + clone + ["--branch", ref, "--", str(bundle), "."],
                  checkout, env, profile, checkout, check)
@@ -327,8 +329,10 @@ def _download(destination, stage, profile, check):
                  "-c", "http.followRedirects=false", "-c", "http.proxy=", "-c", "http.sslVerify=true",
                  "-c", "http.emptyAuth=false", "-c", "http.sslCAInfo=" + str(runtime / "ca-bundle.crt"),
                  "-c", "http.curloptResolve=" + destination.host + ":443:" + addresses]
-        _run_git(arguments + https + clone + ["--depth=1", "--", destination.url, "."],
-                 checkout, env, profile, checkout, check, network=True)
+        with network_activity.observe('repository', destination.host, 'Git HTTPS') as observed:
+            _run_git(arguments + https + clone + ["--depth=1", "--", destination.url, "."],
+                     checkout, env, profile, checkout, check, network=True)
+            observed('received')
     _run_git(arguments + ["refs", "migrate", "--ref-format=files"], checkout, env, profile, checkout, check)
     head = _run_git(arguments + ["rev-parse", "--verify", "HEAD"], checkout, env, profile, checkout, check).decode("ascii").strip()
     branch = _run_git(arguments + ["symbolic-ref", "--short", "HEAD"], checkout, env, profile, checkout, check).decode("utf-8").strip()

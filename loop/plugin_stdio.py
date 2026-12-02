@@ -50,7 +50,7 @@ class Client(M.Client):
             total=0
             try:
                 while True:
-                    line=self.proc.stdout.stream.readline(M.MAX_RESPONSE+1)
+                    line=self.proc.stdout.readline(M.MAX_RESPONSE+1)
                     if not line:raise EOFError('MCP stdio closed')
                     total+=len(line)
                     if len(line)>M.MAX_RESPONSE or total>8*M.MAX_RESPONSE:raise ValueError('MCP output capacity')

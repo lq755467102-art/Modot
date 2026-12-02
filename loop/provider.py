@@ -16,10 +16,12 @@
 # 主要引用方包括 `subtasks.py` 和 `execution_policy.py`。
 from __future__ import annotations
 
+from http.client import IncompleteRead
 import json
 import os
 import queue
 import re
+import ssl
 import threading
 import time
 import urllib.error
@@ -95,6 +97,12 @@ def backoff(attempt: int, base: float = 1.0, cap: float = 8.0) -> float:
     加抖动只会让"这次等了多久"更难解释。真要并发跑多个再考虑。
     """
     return min(base * (2 ** attempt), cap)
+
+
+def transport_failure(error):
+    if isinstance(getattr(error, 'reason', error), ssl.SSLCertVerificationError):
+        return ProviderError('模型服务的 TLS 证书验证失败', kind='tls_certificate', can_fallback=False)
+    return ProviderError('模型连接中断或超时', kind='network')
 
 
 def _context_limit_error(error):
@@ -287,6 +295,7 @@ class Reply:
         self.finish_reason = finish_reason
         self.input_image_urls = None
         self.input_image_actions = None
+        self.recovered_transport = None
 
     @property
     def wants_tool(self) -> bool:
@@ -665,10 +674,13 @@ class OpenAICompatProvider(Provider):
                                or cred.get(pre + "RETRIES") or 2)
         except ValueError:
             self.retries = 2
+        recovery_setting = os.environ.get(pre + 'RECOVERY_SECONDS')
+        self.wait_for_network = True
         try:
-            self.recovery_seconds = max(1, int(os.environ.get(pre + 'RECOVERY_SECONDS') or 60))
+            self.recovery_seconds = max(1, int(recovery_setting or 60))
         except ValueError:
             self.recovery_seconds = 60
+        self.network_recovery_seconds = self.recovery_seconds if recovery_setting else None
         # ★★★ 网络出口**自己定**，不再继承系统/环境里的代理（2026-10-27 用户「还是不对」）。
         #   根因不是模型，也不是抖动：界面里的后端是 Electron 起的子进程，
         #   它继承的是**主进程启动那一刻**的环境变量；而本机的代理软件
@@ -868,7 +880,6 @@ class OpenAICompatProvider(Provider):
                 if m.get('tool_calls') and choices[0].get('finish_reason') == 'length':
                     raise ProviderError('模型输出预算不足，未执行残缺调用', kind='budget', can_fallback=False)
                 recovery.check()
-                recovery.success()
                 break
             except Interrupted:
                 if observation is not None:
@@ -877,8 +888,8 @@ class OpenAICompatProvider(Provider):
                 raise
             except urllib.error.HTTPError as e:
                 error=_http_failure(e)
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                error = ProviderError('模型连接中断或超时', kind='network')
+            except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
+                error = transport_failure(e)
             except (ValueError, KeyError, TypeError):
                 error = ProviderError('模型响应格式错误', kind='incomplete_stream')
             except ProviderError as e:
@@ -921,6 +932,7 @@ class OpenAICompatProvider(Provider):
                      reasoning=_rsn,
                      usage=d.get("usage") or {},
                      finish_reason=_fr)
+        result.recovered_transport = recovery.success()
         from .image_evidence import request_image_actions, request_image_urls
         result.input_image_actions = request_image_actions(body)
         result.input_image_urls = request_image_urls(body["messages"])
@@ -997,7 +1009,7 @@ class OpenAICompatProvider(Provider):
             try:
                 result = stream_reply(lines, on_delta, acc, strict=True, observation=observation)
                 recovery.check()
-                recovery.success()
+                result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
                 record_usage(self,body,result.usage)
                 from .image_evidence import request_image_actions, request_image_urls
@@ -1011,8 +1023,8 @@ class OpenAICompatProvider(Provider):
                 raise
             except urllib.error.HTTPError as e:
                 error=_http_failure(e)
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                error = ProviderError('模型连接中断或超时', kind='network')
+            except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
+                error = transport_failure(e)
             except ProviderError as e:
                 error = e
             except BaseException as e:

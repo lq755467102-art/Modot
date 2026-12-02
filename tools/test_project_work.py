@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import unittest
 
 from loop import code_service, project_shell, project_task_view
@@ -121,3 +122,19 @@ class ProjectWork(unittest.TestCase):
         self.panel('/outputs/' + first['id'], dict(action='clear', confirm=True))
         self.assertFalse(file.exists())
         self.assertEqual((Path(second['directory']) / 'report.txt').read_text(), 'fixture')
+
+    @unittest.skipUnless(os.path.isfile(os.path.join(os.environ.get('WINDIR', ''), 'System32', 'dokan2.dll'))
+                         and shutil.which('node'), 'uses Node and the installed Dokan driver')
+    def test_node_recursively_lists_a_wide_project_directory(self):
+        folder = self.case.folder / 'nested' / 'wide'
+        folder.mkdir(parents=True)
+        for i in range(145):
+            (folder / f'{i:04d}-sample-output-for-directory-enumeration.txt').touch()
+        script = ("const fs = require('node:fs'); "
+                  "const rows = fs.readdirSync('nested', {recursive:true, withFileTypes:true}); "
+                  "console.log('entries=' + rows.length);")
+        (self.case.folder / 'enumerate.cjs').write_text(script, encoding='utf8')
+        with self.owner('directory-enumeration') as root:
+            result = project_shell.run(root, self.rid, ['cmd', '/d', '/c', 'node', 'enumerate.cjs'], timeout=6)
+            self.assertTrue(result['ok'], result)
+            self.assertIn('entries=146', result['output'])

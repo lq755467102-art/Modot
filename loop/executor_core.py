@@ -119,9 +119,11 @@ class ExecutorCore:
                 '默认源码只读。需要留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT；一次性中间文件用 TEMP。'
                 'writable_copy 只改检查用副本。检查结果只记录，不决定草稿能否写回。'
                 '返回进程/输出/退出码和源版本，不推断任务完成。普通调用省略expected_revision；'
-                '长检查可先返回starting/operationId或running/processId。可继续独立工作；只等结果时按回执readOutput调用read_check_output有界等待。'
+                '长检查可在后台运行并返回operationId。若后续判断依赖终态，启动时传 await_result=true；宿主会主动交回结果。'
                 '指定版本用Git项目projectRevision或普通目录checkRevision。capture_changes需要Git基线和写入授权。')
             check.parameters = deepcopy(check.parameters)
+            check.parameters['properties']['await_result'] = dict(type='boolean',
+                description='仅当本轮后续依赖检查结果时启用。可先做独立工作，宿主会在原操作完成后唤醒本轮。')
             check.parameters['properties']['scope_reason']['description'] = '可选短验证目标，可注明原公共入口/输入及预期出处；不创建验收义务。'
             check.parameters['properties']['purpose']['description'] = (
                 '临时探查用exploration。验收自测用真实断言、已有测试或工作间具名断言。'
@@ -156,7 +158,7 @@ class ExecutorCore:
             registry.omit({'read_image'})
         self.vision_available = not batch and vision_transcription.install(self.session, self.root, registry, self.stop)
         check_environments = C.adapter(self.root, 'check_environments')
-        from . import project_download, project_shell
+        from . import agent_gateway, project_download, project_processes, project_shell
         thread = W.registry()["threads"].get(self.session.dir.name, {})
         if project_download.accepts_thread(thread):
             from . import account_balance, local_file_access, permissions
@@ -185,11 +187,24 @@ class ExecutorCore:
                      required=['resource_id','url','relative_path'], additionalProperties=False),
                 lambda **args: project_download.run(self.root, **args), zone='offflow', kind='write'))
         registry.add(Tool('run_project_shell', '运行项目终端命令。三档共享当前任务的暂存文件。需要保留的日志和构建产物用 MODOT_TASK_OUTPUT，'
-            '它们可在「草稿与产物」管理。省略 timeout 就没有固定时限。正常收尾、具备写权限且可回滚时写回，检查结果照实报告。',
+            '它们可在「草稿与产物」管理。省略 timeout 就没有固定时限。耗时命令返回 operationId 后由宿主继续运行。'
+            '如果后续依赖退出码或输出，启动时传 await_result=true；可以先做独立工作，宿主完成后主动交回原结果。'
+            '持续运行的服务省略该参数。项目终端为离线环境，下载公网文件使用 download_project_file。检查结果照实报告。',
             dict(type='object', properties=dict(resource_id=dict(type='string'),
                  argv=dict(type='array',items=dict(type='string')),timeout=dict(type='integer',minimum=1),
+                 yield_time_ms=dict(type='integer', minimum=0, maximum=30000,
+                                    description='只控制等待首个回执的时间。0 表示立即返回后台操作编号。'),
+                 await_result=dict(type='boolean', description='本轮需要收到这条后台命令的终态才可完成。'),
                  outside_reason=dict(type='string',description='兼容原调用参数，本轮项目终端始终使用项目暂存视图。')),required=['resource_id','argv'],additionalProperties=False),
-            lambda **args: project_shell.run(self.root, **args), zone='offflow', kind='exec'))
+            lambda **args: project_processes.launch(self.root, **args), zone='offflow', kind='exec'))
+        registry.add(Tool('project_process', '按原 operationId 读取后台终端的状态、退出码和日志，或停止该命令的进程树。'
+            '只查状态可立即返回。对已标记 await_result 的操作，wait_ms 会交给宿主等待终态。'
+            '日志续读用 next 作为 after。切换话题或追加要求不需要重启原命令。',
+            dict(type='object', properties=dict(resource_id=string,operation_id=string,
+                 action=dict(type='string',enum=['read','stop']),
+                 after=dict(type='integer',minimum=0),wait_ms=dict(type='integer',minimum=0,maximum=30000)),
+                 required=['resource_id','operation_id'],additionalProperties=False),
+            agent_gateway.adapter('shell-operation'), zone='offflow', kind='meta'))
         registry.add(Tool("inspect_git_repository",
             "用内置 Git 查看已授权项目的状态、提交、分支或差异；仓库在子目录时传 directory。log 看近期记录，show 看一次提交的说明及改动文件（默认 HEAD）。diff/staged 看变更概览，传 file 看文件补丁。",
             dict(type="object", properties=dict(resource_id=string, directory=string, file=string, commit=string,
@@ -306,7 +321,7 @@ class ExecutorCore:
         advertised = set(registry.names())
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
-            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','download_project_file','inspect_project_work',
+            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','project_process','download_project_file','inspect_project_work',
             'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
             'read_local_file','get_account_balance',
             'record_working_summary','read_task_requirements',
@@ -398,6 +413,8 @@ class ExecutorCore:
                 '节点文字用双引号括住。用户明确要求 PNG 等图片文件时，按要求生成图片成果。'
                  '正常收尾自动尝试写回可回滚的改动，失败、未执行或未确认的检查只作为结果报告。'
                  '停止或等待用户时保留草稿。最终答复应区分写回状态、测试覆盖和下一步。'
+                 '后台命令仍在运行时可继续独立工作或如实交代进度，等到实际退出回执后再依赖其结果。命令未结束时草稿不会提前写回。'
+                 '需要向用户说明当前进展时，用用户使用的语言简短说明目的、已有发现或下一步，省略工具名称和内部推理。'
                  '若工具拒绝写入或执行，告知被拒绝的目标、回执说明的原因及所需权限。')
         if self.vision_available:
             text += ('\n需要精确转写图片中的文字（区分大小写、标点和顺序）时，优先调用 transcribe_image。'
@@ -682,6 +699,9 @@ class ExecutorCore:
                 if aid in self.state['checks']:
                     self.state['checks'][aid]['resultVersion'] = stamp
                     self.save()
+            if op.get('awaitResult'):
+                # Required checks are handed back by the same path as required commands.
+                continue
             # A terminal tool response already in history is itself delivery.
             # Keep an existing runtime snapshot stable; don't remove/re-add it.
             view = check_receipt(out, dict(resource_id=op['resourceId']))
@@ -705,6 +725,71 @@ class ExecutorCore:
             facts[op['id']] = view
         if facts:
             append_state_update(messages, 'background-checks', dict(taskId=self.task.get('id'), checks=facts))
+
+    def awaited_background(self, messages):
+        """Deliver terminal results once and report which dependencies still run."""
+        from . import check_sessions, projects
+        from .tool_results import check_receipt, terminal_check_version
+        from .working_context import fold_state_updates
+
+        ident, task = self.session.dir.name, self.task.get('id')
+        operations = check_sessions.awaited(ident, task) if task else []
+        if not operations:
+            return [], False
+        scope = projects.scope(ident)
+        workspaces = W.registry()['workspaces']
+        captured = {r['id']: r.get('path') for r in (scope.get('lastRun') or {}).get('resources', [])}
+        allowed = {r['id']: r['path'] for r in scope['resources'] if r['kind'] == 'code'
+                   and r['permission'] == 'read' and captured.get(r['id']) == r['path']
+                   and not projects.checkout_grant_changed(scope, r)}
+        by_id = {op['id']: op for op in operations}
+        previous = fold_state_updates(m.content for m in messages
+            if isinstance(m.content, str) and m.content.startswith('[context-update:awaited-project-results:')
+            and any(kind == 'runtimeUpdate' for kind, _ in m.context_parts)) or {}
+        retained = previous.get('results', {}) if previous.get('taskId') == task else {}
+        observed = {}
+        for message in messages:
+            if message.role != 'tool' or not isinstance(message.content, str):
+                continue
+            try:
+                value = json.loads(message.content)
+            except ValueError:
+                continue
+            oid = value.get('operationId') if isinstance(value, dict) else None
+            if isinstance(oid, str) and oid in by_id and not check_sessions.pending(value):
+                observed[oid] = value
+
+        pending, facts = [], {}
+        for op in operations:
+            oid, rid = op['id'], op['resourceId']
+            workspace = workspaces.get(op.get('workspaceId'))
+            if (rid not in allowed or (workspace and workspace['path'] != allowed[rid])
+                    or (op.get('workspaceId') and workspace is None)
+                    or (workspace is None and op['source']['runId'] != self.session.run_id)):
+                if oid not in observed:
+                    facts[oid] = dict(operationId=oid, state='unavailable',
+                                      error='项目范围或所选目录已变化，无法读取原后台结果。')
+                continue
+            if op['state'] == 'running':
+                pending.append(oid)
+                continue
+            prior = observed.get(oid, {})
+            if op['operation'] == 'shell':
+                value = dict(op['result'])
+                if oid not in retained and (prior.get('execution') or {}).get('state') == op['state']:
+                    continue
+                value['readOutput'] = dict(tool='project_process', resource_id=rid, operation_id=oid)
+            else:
+                value = check_receipt(check_sessions.result(op), dict(resource_id=rid))
+                version = terminal_check_version(value)
+                if oid not in retained and version and terminal_check_version(prior) == version:
+                    continue
+            value['_harnessEvidence'] = dict(actionId=op['source']['actionId'], runId=op['source']['runId'])
+            facts[oid] = value
+        if not facts and not retained:
+            return pending, False
+        changed = append_state_update(messages, 'awaited-project-results', dict(taskId=task, results=facts))
+        return pending, changed and bool(facts)
 
     def completion(self, status, verify, why=''):
         """One projection for the final text and the completion card."""

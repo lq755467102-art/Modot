@@ -1,5 +1,6 @@
 """Actual HTTP failure injection through the production response boundary."""
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -18,6 +19,9 @@ class RecoveryTests(unittest.TestCase):
             def do_POST(self):
                 observed.append(self.rfile.read(int(self.headers.get('Content-Length',0))))
                 code, body = responses[min(len(observed)-1,len(responses)-1)]
+                if code is None:
+                    self.close_connection = True
+                    return
                 self.send_response(code)
                 self.send_header('Content-Type','text/event-stream')
                 if callable(body):
@@ -31,6 +35,8 @@ class RecoveryTests(unittest.TestCase):
         t=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True);t.start()
         self.addCleanup(lambda: (server.shutdown(),server.server_close(),t.join()))
         pv=object.__new__(OpenAICompatProvider)
+        pv.base_url='http://127.0.0.1:%d'%server.server_port
+        pv.model='fixture'
         pv._opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         pv.timeout=2;pv.retries=retries;pv.recovery_seconds=2;pv.proxy='offline'
         pv._body=lambda *a,**kw: dict(messages=[dict(role='user',content='fixture')])
@@ -89,6 +95,43 @@ class RecoveryTests(unittest.TestCase):
         pv,seen=self.fixture([(503,b'busy'),(200,OK)])
         with self.assertRaises(Interrupted): pv.chat_stream([],[],should_stop=lambda: bool(seen))
         self.assertEqual(len(seen),1)
+
+    def test_owned_dialogue_reconnects_after_original_attempt_budget(self):
+        from loop.context_inspection import request_owner
+        from loop.session import Session
+
+        pv, seen = self.fixture([(None, b'')] * 4 + [(200, OK)], retries=2)
+        pv.wait_for_network = True
+        with tempfile.TemporaryDirectory() as directory:
+            session = Session(directory)
+            with request_owner(session, 'executor'):
+                reply = pv.chat_stream([Msg('user', 'keep this request')], [], should_stop=lambda: False)
+            rows = [json.loads(line) for line in session.events_path.read_text(encoding='utf8').splitlines()]
+        self.assertEqual(reply.text, 'recovered')
+        self.assertEqual(reply.recovered_transport['retries'], 4)
+        self.assertEqual(len(seen), 5)
+        self.assertEqual(len(set(seen)), 1)
+        self.assertEqual([row['state'] for row in rows if row['act'] == 'provider_recovery'],
+                         ['waiting'] * 4 + ['recovered'])
+
+    def test_offline_backoff_yields_to_user_followup(self):
+        from loop.context_inspection import request_owner
+        from loop.control import request_stop
+        from loop.session import Session
+
+        pv, seen = self.fixture([(None, b''), (200, OK)], retries=0)
+        pv.wait_for_network = True
+        with tempfile.TemporaryDirectory() as directory:
+            session = Session(directory)
+
+            def follow_up(event):
+                if event.get('state') == 'waiting':
+                    request_stop(session.dir, after_turn=True)
+
+            session.on_event = follow_up
+            with request_owner(session, 'executor'), self.assertRaises(Interrupted):
+                pv.chat_stream([], [], should_stop=lambda: False)
+        self.assertEqual(len(seen), 1)
 
     def test_fallback_wrapper_returns_reply_not_generator(self):
         pv,seen=self.fixture([(200,OK)])

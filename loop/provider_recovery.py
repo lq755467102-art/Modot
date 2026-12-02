@@ -37,12 +37,22 @@ def public_event(row):
 # `id` 和 `attempt` 关联同一请求的尝试，`deadline` 限定整个重连窗口，`stop` 取自运行方的取消信号。
 class Recovery:
     def __init__(self, provider, stop, *, request_timeout=None):
+        from .context_inspection import active_request
+        from .control import StopWatch, path
+
         self.provider, self.stop = provider, stop
+        owner = active_request.get()
+        directory = getattr(owner[0], 'dir', None) if owner else None
+        self.wait_for_network = bool(directory and stop and getattr(provider, 'wait_for_network', False))
+        self.boundary_stop = StopWatch(path(directory)) if self.wait_for_network else None
         self.id = uuid.uuid4().hex
         self.started = time.monotonic()
         self.request_deadline = self.started + request_timeout if request_timeout is not None else None
         self.deadline = None
         self.attempt = 0
+        self.transient_retries = 0
+        self.network_since = None
+        self.network_retries = 0
 
     def emit(self, state, **fields):
         from .context_inspection import active_request
@@ -66,30 +76,53 @@ class Recovery:
         return False
 
     def retry(self, error, partial=False):
-        from .provider import ProviderError, backoff
+        from .provider import Interrupted, ProviderError, backoff
         # 只重试可恢复的传输/响应问题；鉴权或协议等错误直接交回调用方，不扩大为任务重跑。
         if error.kind not in {'network', 'server', 'rate_limit', 'empty_response', 'incomplete_stream'}:
             self.emit('failed', errorKind=error.kind, httpStatus=error.status)
             raise error
-        # 恢复时限从第一次可重试失败开始共享，后续重试不能重新获得一整段时限。
-        if self.deadline is None:
-            self.deadline = time.monotonic() + getattr(self.provider, 'recovery_seconds', 60)
-        if self.attempt >= max(0, self.provider.retries) + (error.kind == 'network'):
-            self.emit('exhausted', errorKind=error.kind, httpStatus=error.status, partial=partial)
-            raise ProviderError('上游暂不可用，自动重连未成功；进度已保留（%s）' % error.kind,
-                                kind='recovery_exhausted', can_fallback=False) from error
-        delay = min(max(backoff(self.attempt), getattr(error, 'retry_after', 0)),
-                    max(0, self.deadline-time.monotonic()))
+        # 会话断网可等连接恢复。其他上游错误沿用各自的次数与时限。
+        now = time.monotonic()
+        network = error.kind == 'network'
+        if network and self.network_since is None:
+            self.network_since = now
+        wait_online = network and self.wait_for_network
+        if wait_online:
+            seconds = getattr(self.provider, 'network_recovery_seconds', None)
+            self.deadline = self.network_since + seconds if seconds is not None else None
+        else:
+            if self.deadline is None:
+                self.deadline = now + getattr(self.provider, 'recovery_seconds', 60)
+            if self.transient_retries >= max(0, self.provider.retries) + network:
+                self.emit('exhausted', errorKind=error.kind, httpStatus=error.status, partial=partial)
+                raise ProviderError('上游暂不可用，自动重连未成功；进度已保留（%s）' % error.kind,
+                                    kind='recovery_exhausted', can_fallback=False) from error
+        # Use a bounded exponent even for a long offline wait.
+        attempt = self.network_retries if wait_online else self.transient_retries
+        delay = max(backoff(min(attempt, 5), cap=30.0 if wait_online else 8.0),
+                    getattr(error, 'retry_after', 0))
+        if self.deadline is not None:
+            delay = min(delay, max(0, self.deadline-now))
         self.emit('waiting', errorKind=error.kind, httpStatus=error.status,
                   retryAfterSeconds=round(delay, 2), partial=partial)
         end = time.monotonic() + delay
         # 退避也持续响应停止和总恢复期限；等完退避不意味着一定还能发下一次请求。
-        while time.monotonic() < end:
+        while True:
             self.check()
+            # Between attempts, a user follow-up can safely take the saved step boundary.
+            if wait_online and self.boundary_stop():
+                self.emit('cancelled')
+                raise Interrupted('已保存断线前的请求状态，转入用户要求的下一步')
+            if time.monotonic() >= end:
+                break
             time.sleep(min(.05, max(0, end-time.monotonic())))
-        self.check()
         self.attempt += 1
+        self.network_retries += network
+        self.transient_retries += not wait_online
 
     def success(self):
         if self.attempt:
             self.emit('recovered')
+        if self.network_since is not None:
+            return dict(requestId=self.id, retries=self.network_retries,
+                        elapsedMs=round((time.monotonic()-self.network_since)*1000))

@@ -37,8 +37,8 @@ from .workbench import Problem
 
 APPROVAL_STOPS = {"approval_denied", "approval_expired", "approval_revoked", "security_stopped"}
 TOOL_PRELUDE_INSTRUCTION = (
-    "\n每批工具调用前，在同一条回复的公开正文用一句简短的话说明要核对的对象和目的。"
-    "例如「核对构建配置缺少模型名时会怎样处理」，随后发送工具调用。"
+    "\n进入新的工作阶段或获得有用发现时，在公开正文用用户使用的语言简短交代对象、目的或结论。"
+    "例如「检查构建配置缺少模型名时会怎样处理」。同一步中的连续读写、日志查询和进程状态更新无需重复播报。"
     "依据当前已知信息，不提前宣称工具结果，不输出内部推理。"
 )
 
@@ -50,7 +50,7 @@ def tool_prelude(text, calls):
     operations = []
     if names & {"write_project_file", "edit_project_file", "restore_project_file", "undo_own_project_write", "write_file", "apply_patch", "edit_file"}:
         operations.append("处理文件改动")
-    if names & {"run_project_check", "run_shell", "shell", "bash"}:
+    if names & {"run_project_check", "run_project_shell", "run_shell", "shell", "bash"}:
         operations.append("运行命令并核对输出")
     if names & {"inspect_code", "search_project_code", "read_project_resource", "read_file", "search_files"}:
         operations.append("读取相关资料")
@@ -333,6 +333,7 @@ def run(task: str, provider, registry, verify, *,
     from . import project_delivery, project_task_view
     project_owner = Path(session.dir).name if executor_only and execution_core and not role_coordinator and session else None
     hold_text = False
+    recovered_transport = None
     downloads = project_delivery.DownloadReceipts()
     buffered_final = False
     audit_notes = []
@@ -483,7 +484,8 @@ def run(task: str, provider, registry, verify, *,
                 final, turns = recovered_answer['text'], recovered_answer.get('turn', turns)
             from .working_context import append_update
             append_update(msgs, 'project-writeback', receipt)
-            held = [row for row in writeback_rows if row['state'] not in {'published', 'unchanged'}]
+            held = [row for row in writeback_rows if row['state'] not in {'published', 'unchanged'}
+                    and row.get('code') not in {'background_command_running', 'background_command_stopped'}]
             if any(row['state'] != 'download_failed' for row in held):
                 reason = '；'.join(dict.fromkeys(row['reason'] for row in held))
                 last_verify = dict(last_verify or {}, ok=False, writeback='incomplete', reason=reason)
@@ -651,6 +653,33 @@ def run(task: str, provider, registry, verify, *,
     def stop_model():
         return bool((_stop_step and _stop_step()) or handoff_due() or review and review.timed_out())
 
+    def wait_for_background(turn):
+        from . import corrections
+
+        waiting = False
+        while True:
+            if stop_model() or (should_stop and should_stop()):
+                if waiting:
+                    rec('background_wait', role='executor', state='interrupted', turn=turn)
+                return 'stopped'
+            pending, delivered = execution_core.awaited_background(msgs)
+            if delivered:
+                rec('background_wait', role='executor', state='ready', turn=turn)
+                return 'continue'
+            if not pending:
+                return None
+            if corrections.deliver(session, msgs, _run_id, turn):
+                if waiting:
+                    rec('background_wait', role='executor', state='interrupted', turn=turn)
+                return 'continue'
+            if not waiting:
+                _checkpoint(turn)
+                rec('background_wait', role='executor', state='waiting', turn=turn, operationIds=pending)
+                waiting = True
+            # Workers and the model runner are separate processes. The original
+            # operation becomes visible after the host commits its receipt.
+            time.sleep(.2)
+
     def finish_review(turn, reason):
         nonlocal final, review_reason
         if (_stop_step and _stop_step()) or (should_stop and should_stop()):
@@ -790,12 +819,21 @@ def run(task: str, provider, registry, verify, *,
                     "未完成就明确写出当前改动、已知失败和剩余工作，不要宣称通过。"))
             # Legacy byte-estimate compaction is intentionally retired. The
             # provider boundary is the only owner of actual-limit compaction.
+            background_pending = []
             if execution_core:
                 execution_core.feedback(msgs)
+                if project_owner:
+                    background_pending, _ = execution_core.awaited_background(msgs)
                 from .runtime_facts import refresh
                 refresh(execution_core,msgs)
                 from .workspace_instructions import refresh as refresh_instructions
                 refresh_instructions(session,msgs)
+            if recovered_transport:
+                from .working_context import append_update
+
+                append_update(msgs, 'model-network-recovered', json.dumps(recovered_transport, ensure_ascii=False),
+                    prefix='宿主记录：上一次模型连接曾中断。宿主按原请求重连，现已收到完整响应，可沿已保存的任务状态继续。')
+                recovered_transport = None
             review_ids = role_coordinator.feedback(msgs, validation=review_boundary) if role_coordinator else []
             if _checkpoint(turn) and review_ids:
                 role_coordinator.acknowledge(review_ids)
@@ -888,7 +926,8 @@ def run(task: str, provider, registry, verify, *,
             except Exception:
                 # 面板没数据是可以接受的；让这一轮任务因此失败不行。
                 pass
-            hold_text = bool(project_owner and (downloads or project_task_view.pending_changes(project_owner, _run_id)))
+            hold_text = bool(project_owner and (background_pending or downloads
+                             or project_task_view.pending_changes(project_owner, _run_id)))
             public_stream = review_notes.PublicStream(forward_delta) if audit_enabled and on_delta else None
             try:
                 # ★ 流式只在「调用方给了 on_delta」且「provider 声明支持」时才走。
@@ -925,6 +964,7 @@ def run(task: str, provider, registry, verify, *,
                 continue
             if public_stream:
                 public_stream.flush()
+            recovered_transport = getattr(reply, 'recovered_transport', None)
             if attached_images or any(getattr(message, "image_action", None) for message in _call_msgs):
                 from .image_evidence import confirm_model_images
 
@@ -977,7 +1017,10 @@ def run(task: str, provider, registry, verify, *,
             if reply.wants_tool:
                 # ★ 模型调工具时说的话也要记 —— 否则事后只能看到"调了什么"，
                 #   看不到它"为什么调"，而后者才是测试者要审的东西。
-                if (reply.text or "").strip() or audit_enabled:
+                only_status = all(call["name"] == "read_check_output" or
+                                  (call["name"] == "project_process" and (call.get("args") or {}).get("action") != "stop")
+                                  for call in reply.tool_calls)
+                if (reply.text or "").strip() or audit_enabled and not only_status:
                     _say_txt = tool_prelude(reply.text, reply.tool_calls)
                     # ★ 不再截到 500 字。原来流式时能看到全文、事件里只有前 500 字，
                     #   于是"它说完了"和"我看到的"对不上 —— 人分不清是模型输出坏了
@@ -1200,19 +1243,19 @@ def run(task: str, provider, registry, verify, *,
                         if tool_waits(result):
                             _batch_wait.set()
                         reused_check = check_reused(result)
-                        background_check = _j['name'] == 'run_project_check' and check_pending(result) and not reused_check
-                        if (review and background_check and result['execution']['state'] == 'starting'
+                        background_process = _j['name'] in {'run_project_check','run_project_shell'} and check_pending(result) and not reused_check
+                        if (review and _j['name'] == 'run_project_check' and background_process and result['execution']['state'] == 'starting'
                                 and isinstance(resource_id := _j['args'].get('resource_id'), str)):
                             review.preparing_resources.add(resource_id)
-                        state = ("unknown" if background_check and result['execution']['state']=='unknown' else
-                                 "running" if background_check else
+                        state = ("unknown" if background_process and result['execution']['state']=='unknown' else
+                                 "running" if background_process else
                                  "waiting_approval" if isinstance(result, dict) and result.get("needs_human") else
                                  "cancelled_before_start" if isinstance(result, dict) and result.get("code") in {
                                      "verification_closed", "completion_review_budget"} else
                                  "unknown" if isinstance(result, dict) and result.get("ok") is False and (result.get("state")=="unknown" or result.get("execution_state")=="unknown" or result.get("code")=="unknown") else
                                  "failed" if isinstance(result, dict) and result.get("ok") is False else "completed")
                         from . import evidence as _EVIDENCE
-                        observed = dict(backgroundPending=True) if background_check else dict(finishedAt=time.time(),
+                        observed = dict(backgroundPending=True) if background_process else dict(finishedAt=time.time(),
                             outputEvidence=_EVIDENCE.capture(session, _j["action_id"], result, tool=_j["name"]))
                         _j['evidence'] = observed.get('outputEvidence')
                         impact = (dict(reused=True, operationId=result['operationId'],
@@ -1497,10 +1540,11 @@ def run(task: str, provider, registry, verify, *,
                                 _summ = _TOOLS.describe(_j["name"], _j["args"])
                             except Exception:
                                 _summ = ""
-                        background_check = _j['name'] == 'run_project_check' and check_pending(out) and not check_reused(out)
+                        background_process = _j['name'] in {'run_project_check','run_project_shell'} and check_pending(out) and not check_reused(out)
                         rec("tool", action_id=_j["action_id"], tool=_j["name"], args=_j["args"],
-                            state=('unknown' if out['execution']['state'] == 'unknown' else 'running') if background_check else None,
-                            backgroundPending=background_check,
+                            state=('unknown' if out['execution']['state'] == 'unknown' else 'running') if background_process else None,
+                            backgroundPending=background_process,
+                            turn=turn,
                             ok=bool(out.get("ok")) if isinstance(out, dict) else None,
                             summary=_summ,
                             # ★ "这是第几次改动"——界面据此显示，撤回也按它定位。
@@ -1613,6 +1657,16 @@ def run(task: str, provider, registry, verify, *,
                                          action_id=waiting["action_id"], tool=waiting["name"],
                                          args=waiting["args"], zone=getattr(waiting["tool"], "zone", None))
                     return _done("needs_human", turn, why=why)
+                if project_owner and any(
+                    job['name'] in {'project_process', 'read_check_output'}
+                    and isinstance(value := _results.get(job['i'], (None, 0))[0], dict)
+                    and value.get('waitReason') == 'required_background' for job in _jobs
+                ):
+                    if wait_for_background(turn) == 'stopped':
+                        paused = pause_or_handoff(turn, "已暂停会话，后台操作由宿主继续管理")
+                        if paused is not None:
+                            return paused
+                    continue
                 boundary = verification_boundary([
                     (job["name"], _results.get(job["i"], (None, 0))[0]) for job in _jobs
                 ])
@@ -1688,6 +1742,17 @@ def run(task: str, provider, registry, verify, *,
                             review_reason = 'deadline'
                             return _done("needs_human", turn, why="收尾复核等待子任务到期，保留已确认的回执")
                         return _done("needs_human", turn, why="子任务状态无法确认，不继续或重放")
+                    continue
+            if project_owner:
+                background = wait_for_background(turn)
+                if background == 'continue':
+                    continue
+                if background == 'stopped':
+                    if review and review.timed_out():
+                        return finish_review(turn, 'deadline')
+                    paused = pause_or_handoff(turn, "已暂停会话，后台操作由宿主继续管理")
+                    if paused is not None:
+                        return paused
                     continue
             if review is not None:
                 if (should_stop and should_stop()) or (_stop_step and _stop_step()):

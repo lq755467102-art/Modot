@@ -15,7 +15,7 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs,urlencode,urlsplit,urlunsplit
 from urllib.request import Request,build_opener,ProxyHandler
-from . import workbench as W, plugins, plugin_mcp as M, netpath
+from . import workbench as W, plugins, plugin_mcp as M, netpath, network_activity
 from .filelock import atomic_json, read_text
 
 GITHUB_RESOURCE = M.GITHUB_RESOURCE
@@ -192,23 +192,25 @@ def request_json(url,fields=None,form=False,*,oauth_errors=False,authorization=N
         deadline=time.monotonic()+10
         request=Request(url,data=body,headers=headers)
         http_error=False
-        try:
-            response=opener.open(request,timeout=10)
-        except HTTPError as error:
-            if not oauth_errors or error.code not in (400,401,403,429):raise
-            response=error
-            http_error=True
-        with response:
-            raw=bytearray()
-            while True:
-                remaining=deadline-time.monotonic()
-                if remaining<=0:raise TimeoutError('OAuth response deadline')
-                sock=getattr(getattr(getattr(response,'fp',None),'raw',None),'_sock',None)
-                if sock is not None:sock.settimeout(min(2,remaining))
-                chunk=response.read1(8192)
-                if not chunk:break
-                raw.extend(chunk)
-                if len(raw)>limit:raise ValueError('oversize')
+        with network_activity.observe('github', urlsplit(url).hostname, request.get_method()) as observed:
+            try:
+                response=opener.open(request,timeout=10)
+            except HTTPError as error:
+                if not oauth_errors or error.code not in (400,401,403,429):raise
+                response=error
+                http_error=True
+            with response:
+                observed('response', httpStatus=getattr(response, 'status', None))
+                raw=bytearray()
+                while True:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0:raise TimeoutError('OAuth response deadline')
+                    sock=getattr(getattr(getattr(response,'fp',None),'raw',None),'_sock',None)
+                    if sock is not None:sock.settimeout(min(2,remaining))
+                    chunk=response.read1(8192)
+                    if not chunk:break
+                    raw.extend(chunk)
+                    if len(raw)>limit:raise ValueError('oversize')
         row=json.loads(raw)
         if not isinstance(row,dict):raise ValueError('not an object')
         if http_error:

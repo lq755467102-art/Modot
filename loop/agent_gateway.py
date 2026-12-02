@@ -87,6 +87,8 @@ def validate_call(ident, body, receipt_id=None):
         "check-settle": "__completion_review_wait__",
         "check-stop": "stop_project_check",
         "check-environments": "review_test_environment",
+        "shell-start": "run_project_shell",
+        "shell-operation": "project_process",
         "subtask-create": "create_subtask",
         "subtask-status": "inspect_subtasks",
         "subtask-cancel": "cancel_subtask",
@@ -153,6 +155,14 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
     try:
         from . import permissions
         permissions.effective_mode()
+        if operation.startswith('shell-'):
+            from . import project_processes
+            directory = server._resolve_sid(ident) if server else None
+            if not directory:
+                raise W.Problem('host_required', '命令需要会话运行服务', 503)
+            if operation == 'shell-start':
+                return project_processes.start(root, context, body['args'], directory, validate_live)
+            return project_processes.query(root, context, body['args'], directory, validate_live)
         # `check_sessions` 持有后台检查及其原进程。
         # 启动和环境操作需要宿主会话目录，读取和停止沿原检查身份处理。
         if operation.startswith('check-'):
@@ -214,7 +224,7 @@ def adapter(operation):
 
 def call(operation, **args):
     result = _request(operation, **args)
-    if (operation=='check-start' and isinstance(result,dict)
+    if (operation in {'check-start','shell-start'} and isinstance(result,dict)
             and (result.get('code')=='unknown' or not result.get('operationId') and result.get('state') in {'running','starting','claimed','unknown'})):
         from .tools import current_call
         from .check_sessions import operation_identity
@@ -222,7 +232,8 @@ def call(operation, **args):
         if source:
             result=dict(result,background=True,operationId=operation_identity(source),
                 execution=dict(state='unknown',exitCode=None),
-                readOutput=dict(tool='read_check_output',resource_id=args.get('resource_id'),
+                readOutput=dict(tool='read_check_output' if operation=='check-start' else 'project_process',
+                    resource_id=args.get('resource_id'),
                     operation_id=operation_identity(source)))
     return result
 

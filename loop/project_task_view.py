@@ -19,8 +19,8 @@ _check_views = ContextVar('standalone_check_views', default=None)
 
 
 @contextmanager
-def check_scope(session, resource):
-    if lookup(session, resource) is not None:
+def check_scope(session, resource, *, use_task_view=True):
+    if use_task_view and lookup(session, resource) is not None:
         yield
         return
     # An ordinary hosted check has no task transaction to publish. Drop its
@@ -79,7 +79,10 @@ def _claim(project, key, delivery):
                 except FileNotFoundError:
                     view = None  # Recovery can release an empty view.
                 if view is not None:
-                    if (view.record['phase'] != 'open' or owned(view) or view.record.get('mounts')):
+                    background = view.record.get('backgroundShells', {})
+                    foreground_mount = any(mount.get('operationId') not in background
+                                           for mount in view.record.get('mounts', ()))
+                    if view.record['phase'] != 'open' or owned(view) or foreground_mount:
                         raise W.Problem('draft_busy', '上次写回尚未恢复或草稿仍在使用，请在草稿与产物中核对', 409)
                     view.check_checkout(delivery['checkout'])
                     view.assign_owner(key)
@@ -142,8 +145,10 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None):
         stop = stop or current_stop()
         v.checkout = checkout
         def access(need):
-            if (stop and stop()) or permissions.profile(key[0])['revision'] != revision:
-                raise W.Problem('approval_revoked', '任务已停止或本轮的权限已变化', 403)
+            if stop and stop():
+                raise W.Problem('cancelled', '用户已停止本轮，已保留草稿', 409)
+            if permissions.profile(key[0])['revision'] != revision:
+                raise W.Problem('approval_revoked', '本轮的权限已变化', 403)
             _, actual, _, _ = C.context_resource(root, key[2], need, register_workspace=False)
             if actual['path'] != ws['path']:
                 raise W.Problem('resource_denied', '工作目录或授权已变化', 403)
@@ -198,8 +203,11 @@ def disposable(v):
 def pending_changes(session, run):
     """Cheap streaming check. Content hashes are compared only at settlement."""
     with _lock:
-        if any(v.generation for key, v in _views.items() if key[:2] == (session, run)):
-            return True
+        selected = [view for key, view in _views.items() if key[:2] == (session, run)]
+    for view in selected:
+        with view.lock:
+            if view.generation or view.record.get('backgroundShells'):
+                return True
     from . import check_sessions
     return any(job.args.get('capture_changes') and (job.context['sessionId'], job.context['runId']) == (session, run)
                for job in check_sessions.owned_jobs())
@@ -282,103 +290,114 @@ def _publish(v):
 
 def settle(session, run, status, *, downloads=None):
     from . import check_sessions
-    # A check may have yielded during preparation, before entering its action gate.
-    # Its owner must finish recording the actual result before publishing or discarding this view.
     for job in check_sessions.owned_jobs():
         if (job.context['sessionId'], job.context['runId']) == (session, run):
-            if status != 'success' or pending_changes(session, run):
+            if status != 'success':
                 job.cancel.set()
-            job.done.wait()
+            # Checks with their own view retain their own output and cleanup.
+            # Only checks borrowing this draft need to release it for settlement.
+            if job.uses_task_view:
+                if pending_changes(session, run):
+                    job.cancel.set()
+                job.done.wait()
     outcomes = []
     readable = set()
     with _lock:
         selected = [(k,v) for k,v in list(_views.items()) if k[:2] == (session,run)]
         gates = {k: _gates.get(k, threading.RLock()) for k,_ in selected}
     for key,v in selected:
-        gate = gates[key]
-        gate.acquire()
-        outcome = dict(resourceId=key[2], revision=v.revision())
-        try:
-            paths = list(v.changes())
-            if paths and status != 'success':
-                # The run's stop flag may already be set. Parking never writes
-                # to the checkout and does not require a live execution grant.
-                outcome.update(state='retained', draftId=v.marker.stem,
-                               reason=('等待用户回答，改动已保留为草稿' if status == 'needs_human'
-                                       else '本轮未正常收尾，改动已保留为草稿'))
-                outcomes.append(outcome)
-                continue
-            if not paths and not v.generation:
-                # A transfer can fail before staging any bytes. Only query read access
-                # to decide whether to name its target; there is no writeback here.
-                if downloads and downloads.concerns(key[2]):
-                    try:
-                        v.guard()
-                    except (OSError, ValueError, W.Problem):
-                        pass
-                    else:
-                        readable.add(key[2])
-                continue
-            v.guard()
-            readable.add(key[2])
-            if not paths:
-                if status == 'success' or (downloads and key[2] in downloads.received):
-                    outcome.update(state='unchanged', paths=[], reason='暂存最终没有内容差异')
-                    if v.latest_test:
-                        outcome['test'] = v.latest_test
-                    if downloads:
-                        downloads.add_transfers(outcome, v.entries)
-                    outcomes.append(outcome)
-                continue
-            outcome.update(paths=paths, test=v.latest_test or dict(state='not_run'))
-            if v.failed_checks:
-                outcome['failedTest'] = next(reversed(v.failed_checks.values()))
-            outcome.update(_publish(v))
-            if downloads:
-                downloads.add_transfers(outcome, v.entries)
-            outcomes.append(outcome)
-        except (OSError, ValueError, W.Problem) as exc:
-            if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
-                readable.discard(key[2])
-                outcome = dict(resourceId=key[2])
-            state = 'unknown' if v.record['phase'] == 'publishing' else 'withheld'
-            code = getattr(exc, 'code', 'write_permission_denied' if isinstance(exc, PermissionError) else 'writeback_failed')
-            outcome.update(state=state, draftId=v.marker.stem, code=code,
-                           reason=str(getattr(exc,'message',exc)))
-            if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
-                outcome['nextStep'] = f'请核对 {v.project} 的会话写入授权或 Windows 文件权限，获得许可后可写回草稿。'
-            if downloads and key[2] in readable:
-                downloads.add_transfers(outcome, v.entries)
-            outcomes.append(outcome)
-        finally:
+        with gates[key], v.lock:
+            outcome = dict(resourceId=key[2], revision=v.revision())
             try:
-                if v.record.get('restores'):
-                    from . import restorations
-                    from .filelock import FileLock
-                    committed = bool(outcomes and outcomes[-1].get('resourceId') == key[2] and outcomes[-1]['state'] == 'published')
-                    for plan in v.record['restores']:
-                        path = restorations.plan_path(plan)
-                        with FileLock(path.with_suffix('.lock')):
-                            value = restorations.load(session, plan)
-                            if value.get('state') == 'applying' and value.get('source', {}).get('runId') == run:
-                                path_result = value['result']
-                                written = (v.project / path_result['path'])
-                                completed = committed and written.is_file() and W.digest(written.read_bytes()) == path_result['revision']
-                                value['state'] = path_result['state'] = 'completed' if completed else 'failed'
-                                path_result['staged'] = False
-                                W.atomic_json(path, value)
-                if v.record['phase'] == 'open':
-                    if v.record.get('delivery') and (v.record.get('mounts') or outcome.get('state') in {'retained', 'withheld'}):
-                        v.park()
-                    elif not v.record.get('mounts'):
-                        v.discard()
-            except (OSError, ValueError, W.Problem):
-                # Cleanup/restore bookkeeping can be retried. Never erase an observed checkout outcome.
-                if outcomes and outcomes[-1].get('resourceId') == key[2]:
-                    outcomes[-1]['cleanupPending'] = True
+                if v.record.get('backgroundShells'):
+                    outcome.update(state='retained', draftId=v.marker.stem, code='background_command_running',
+                                   reason='后台命令仍在运行，草稿留在「草稿与产物」。命令结束后可继续本任务或手动写回。')
+                    outcomes.append(outcome)
+                    continue
+                paths = list(v.changes())
+                if paths and v.record.get('interruptedShellRun') == run:
+                    outcome.update(state='retained', draftId=v.marker.stem, code='background_command_stopped',
+                                   paths=paths, reason='后台命令已中断，未写回。改动已保留为草稿。')
+                    outcomes.append(outcome)
+                    continue
+                if paths and status != 'success':
+                    # The run's stop flag may already be set. Parking never writes
+                    # to the checkout and does not require a live execution grant.
+                    outcome.update(state='retained', draftId=v.marker.stem,
+                                   reason=('等待用户回答，改动已保留为草稿' if status == 'needs_human'
+                                           else '本轮未正常收尾，改动已保留为草稿'))
+                    outcomes.append(outcome)
+                    continue
+                if not paths and not v.generation:
+                    # A transfer can fail before staging any bytes. Only query read access
+                    # to decide whether to name its target; there is no writeback here.
+                    if downloads and downloads.concerns(key[2]):
+                        try:
+                            v.guard()
+                        except (OSError, ValueError, W.Problem):
+                            pass
+                        else:
+                            readable.add(key[2])
+                    continue
+                v.guard()
+                readable.add(key[2])
+                if not paths:
+                    if status == 'success' or (downloads and key[2] in downloads.received):
+                        outcome.update(state='unchanged', paths=[], reason='暂存最终没有内容差异')
+                        if v.latest_test:
+                            outcome['test'] = v.latest_test
+                        if downloads:
+                            downloads.add_transfers(outcome, v.entries)
+                        outcomes.append(outcome)
+                    continue
+                outcome.update(paths=paths, test=v.latest_test or dict(state='not_run'))
+                if v.failed_checks:
+                    outcome['failedTest'] = next(reversed(v.failed_checks.values()))
+                outcome.update(_publish(v))
+                if downloads:
+                    downloads.add_transfers(outcome, v.entries)
+                outcomes.append(outcome)
+            except (OSError, ValueError, W.Problem) as exc:
+                if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
+                    readable.discard(key[2])
+                    outcome = dict(resourceId=key[2])
+                state = 'unknown' if v.record['phase'] == 'publishing' else 'withheld'
+                code = getattr(exc, 'code', 'write_permission_denied' if isinstance(exc, PermissionError) else 'writeback_failed')
+                outcome.update(state=state, draftId=v.marker.stem, code=code,
+                               reason=str(getattr(exc,'message',exc)))
+                if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
+                    outcome['nextStep'] = f'请核对 {v.project} 的会话写入授权或 Windows 文件权限，获得许可后可写回草稿。'
+                if downloads and key[2] in readable:
+                    downloads.add_transfers(outcome, v.entries)
+                outcomes.append(outcome)
             finally:
-                with _lock:
-                    _views.pop(key, None)
-                    _gates.pop(key, None)
-                gate.release()
+                try:
+                    if v.record.get('restores'):
+                        from . import restorations
+                        from .filelock import FileLock
+                        committed = bool(outcomes and outcomes[-1].get('resourceId') == key[2] and outcomes[-1]['state'] == 'published')
+                        for plan in v.record['restores']:
+                            path = restorations.plan_path(plan)
+                            with FileLock(path.with_suffix('.lock')):
+                                value = restorations.load(session, plan)
+                                if value.get('state') == 'applying' and value.get('source', {}).get('runId') == run:
+                                    path_result = value['result']
+                                    written = (v.project / path_result['path'])
+                                    completed = committed and written.is_file() and W.digest(written.read_bytes()) == path_result['revision']
+                                    value['state'] = path_result['state'] = 'completed' if completed else 'failed'
+                                    path_result['staged'] = False
+                                    W.atomic_json(path, value)
+                    if v.record['phase'] == 'open':
+                        if v.record.get('delivery') and (v.record.get('mounts') or outcome.get('state') in {'retained', 'withheld'}):
+                            v.park()
+                        elif not v.record.get('mounts'):
+                            v.discard()
+                except (OSError, ValueError, W.Problem):
+                    # Cleanup/restore bookkeeping can be retried. Never erase an observed checkout outcome.
+                    if outcomes and outcomes[-1].get('resourceId') == key[2]:
+                        outcomes[-1]['cleanupPending'] = True
+                finally:
+                    with _lock:
+                        _views.pop(key, None)
+                        _gates.pop(key, None)
     return (downloads.blockers(readable) if downloads else []) + outcomes

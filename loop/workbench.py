@@ -1876,16 +1876,16 @@ def _dispatch_route(method, path, query, body, sv):
     from .human_actions import professional
 
     if method == 'POST' and path == '/api/v2/lifecycle':
-        from . import check_sessions, verification_workspace
+        from . import check_sessions, project_processes, verification_workspace
 
         status, result = route(method, path, query, body, sv)
         if status != 200:
             return status, result
         # Collectors acquire _lock to publish their terminal receipts.
         deadline = time.monotonic() + 8
-        while (_processes or check_sessions.owned_jobs()) and time.monotonic() < deadline:
+        while (_processes or check_sessions.owned_jobs() or project_processes.owned_jobs()) and time.monotonic() < deadline:
             time.sleep(.05)
-        pending_processes = list(_processes)
+        pending_processes = list(_processes) + [job.id for job in project_processes.owned_jobs()]
         pending_checks = [job.operation_id for job in check_sessions.owned_jobs()]
         verification_workspace.cleanup()
         complete = not (pending_processes or pending_checks)
@@ -2187,6 +2187,11 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         from . import project_work
 
         return project_work.route(parts[2], parts[4:], method, b, sv)
+    if len(parts) == 6 and parts[3] == "project-processes" and parts[5] == "stop" and method == "POST":
+        from . import project_processes
+
+        projects.conversation(parts[2])
+        return 200, project_processes.stop(parts[2], parts[4])
     if len(parts) >= 4 and parts[3] == "change-ranges":
         from . import change_ranges
         return change_ranges.route(parts[2], parts[4:], method, q)
@@ -2456,9 +2461,12 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         stop_owned(sv)
         from .repository_import import stop_owned as stop_repository_imports
         from .check_sessions import owned_jobs
+        from . import project_processes
 
         stop_repository_imports()
         for job in owned_jobs():
+            job.cancel.set()
+        for job in project_processes.owned_jobs():
             job.cancel.set()
         # Only handles owned by this backend are signalled; recovered PIDs are never killed.
         for ident in list(_processes):
@@ -2695,7 +2703,7 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
                 from .repository_import import cancel_private_import
 
                 cancel_private_import(d, RT.read(d).get("run_id"))
-            control.request_stop(d, why="工作台请求步边界暂停", after_turn=True)
+            control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
             if thread.get("projectless"):
                 from . import debugging
 

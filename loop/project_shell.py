@@ -225,7 +225,7 @@ def run(root, resource_id, argv, timeout=None, outside_reason=None):
         return _run(root, resource_id, argv, timeout, outside_reason)
 
 
-def _run(root, resource_id, argv, timeout, outside_reason):
+def _run(root, resource_id, argv, timeout, outside_reason, *, background=None):
     if (not isinstance(argv, list) or not argv or any(not isinstance(a,str) or "\0" in a for a in argv)
             or timeout is not None and (type(timeout) is not int or timeout < 1)):
         raise W.Problem("invalid_command", "请提供 argv，指定超时时请使用正整数秒")
@@ -239,9 +239,14 @@ def _run(root, resource_id, argv, timeout, outside_reason):
     revision = permissions.profile(thread["id"])["revision"]
     stop = current_stop()
     def live():
-        if (stop and stop()) or permissions.profile(thread["id"])["revision"] != revision:
-            raise W.Problem("approval_revoked", "任务已停止或终端权限已变化", 403)
-        C.context_resource(root, resource_id, "execute", register_workspace=False)
+        if background:
+            background.live()
+        else:
+            if stop and stop():
+                raise W.Problem("cancelled", "用户已停止命令", 409)
+            if permissions.profile(thread["id"])["revision"] != revision:
+                raise W.Problem("approval_revoked", "终端权限已变化", 403)
+            C.context_resource(root, resource_id, "execute", register_workspace=False)
         if mode != "read-only":
             C.context_resource(root, resource_id, "write", register_workspace=False)
 
@@ -252,7 +257,7 @@ def _run(root, resource_id, argv, timeout, outside_reason):
         raise W.Problem("policy_denied", why, 403)
     grant = None
     from . import project_task_view
-    project_view = project_task_view.for_action(root, thread, resource, ws, owner, 'execute')
+    project_view = background.view if background else project_task_view.for_action(root, thread, resource, ws, owner, 'execute')
     if (outside_reason is not None or mode == "danger-full-access") and argv[0].casefold() in {"git", "git.exe"}:
         executable = W.git_exe()
         if executable:
@@ -290,14 +295,19 @@ def _run(root, resource_id, argv, timeout, outside_reason):
                            retain_output=sync.collect if sync else None)
         deadline = time.monotonic() + timeout if timeout is not None else None
         ident = process["id"]
-        timed_out = False
+        interruption = None
         try:
+            if background:
+                background.launched(process)
             while W.process_record(ident)["state"] in {"starting","running","stopping"}:
-                live()
-                if deadline is not None and time.monotonic() >= deadline:
-                    W.stop_process(ident)
-                    timed_out = True
-                    break
+                if interruption is None:
+                    try:
+                        live()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise W.Problem("shell_timeout", f"命令超过指定的 {timeout} 秒，已停止。", 409)
+                    except W.Problem as error:
+                        interruption = error
+                        W.stop_process(ident)
                 time.sleep(.1)
         except BaseException:
             W.stop_process(ident)
@@ -307,24 +317,28 @@ def _run(root, resource_id, argv, timeout, outside_reason):
         result = dict(ok=row["state"] == "completed" and row.get("exitCode") == 0,
                       exitCode=row.get("exitCode"), processId=ident, sandboxMode=mode,
                       isolation=row.get("isolation"), output=page["text"], hasMore=page["hasMore"])
+        if interruption:
+            result.update(ok=False, code=interruption.code, error=interruption.message, processState=row["state"])
+            if interruption.code == "shell_timeout":
+                result['timeout'] = timeout
+        elif row['state'] == 'interrupted':
+            result.update(ok=False, code='cancelled', error='命令已停止，草稿已保留', processState=row["state"])
+        elif row['state'] == 'unknown':
+            result.update(ok=False, code='unknown', error='命令终态尚未确认', processState=row["state"])
         if project_view is not None:
+            result['networkAccess'] = 'offline'
             if outside_reason is not None:
                 result['executionScope'] = 'project-overlay'
-                result['scopeNotice'] = '本次命令及子进程在所选项目的暂存视图内执行。'
+                result['scopeNotice'] = '本次命令及子进程在离线项目暂存视图内执行。下载公网文件请使用宿主下载工具。'
             diagnostics = C.check_diagnostics(dict(process=row))
             report = diagnostics['testReport']
-            project_task_view.note_check(project_view, ident, report, passed=result['ok'] and not timed_out,
+            project_task_view.note_check(project_view, ident, report, passed=result['ok'],
                                          check_key=C.check_key(dict(argv=argv)), revision=tested_stage,
                                          exit_code=row.get('exitCode'), diagnostics=diagnostics)
             if diagnostics.get('outputFailure'):
                 result['outputFailure'] = diagnostics['outputFailure']
             result.update(projectRevision=project_view.revision(), testReport=report,
                           stagedFiles=list(project_view.changes())[:50])
-        if timed_out:
-            live()
-            result.update(ok=False, code="shell_timeout", error=f"命令超过 {timeout} 秒，已请求停止。", timeout=timeout,
-                          processState=row["state"])
-            return result
         if sync and result["ok"]:
             if not sync.ready:
                 if sync.failure:

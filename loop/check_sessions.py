@@ -58,6 +58,13 @@ def reused(value):
     return isinstance(value, dict) and value.get('reused') is True and value.get('executedThisCall') is False
 
 
+def waits_in_loop(operation, source):
+    task = source.get('logicalTaskId')
+    return (task and source.get('nativeExecutor') and 'completionReviewDeadline' not in source
+            and operation.get('awaitResult') and operation.get('backgroundYielded')
+            and operation['state'] == 'running' and operation['source'].get('logicalTaskId') == task)
+
+
 # 启动身份由会话、轮次和动作共同确定；同一调用重试仍指向原操作，不能据此再启动一份命令。
 def operation_identity(context):
     return hashlib.sha256(json.dumps([context['sessionId'], context['runId'], context['actionId']]).encode()).hexdigest()[:32]
@@ -268,6 +275,8 @@ def join_preparing(root, context, args, directory, validate_live):
 # `ready` 表示启动已知，`done` 表示回执已收尾，`yielded` 决定是否另发原动作终态。
 class Job:
     def __init__(self, root, context, args, directory, oid, preparation_key=None):
+        from . import project_task_view
+
         self.root, self.context, self.args = Path(root), deepcopy(context), deepcopy(args)
         self.working_directory = None
         self.directory, self.operation_id = Path(directory), oid
@@ -280,6 +289,8 @@ class Job:
         self.op = self.process = self.result = None
         self.yielded = False
         self.started = time.time()
+        self.uses_task_view = project_task_view.for_run(
+            context['sessionId'], context['runId'], args.get('resource_id')) is not None
 
     def confirm_preparation_source(self, ws, state):
         if self.preparation_key is not None:
@@ -388,7 +399,7 @@ class Job:
             if remaining is not None and type(requested) is int and requested >= 1:
                 args['timeout'] = min(requested, max(1, math.ceil(remaining)))
             from . import project_task_view
-            with project_task_view.check_scope(ident, rid):
+            with project_task_view.check_scope(ident, rid, use_task_view=self.uses_task_view):
                 self.result = C.invoke(self.root, 'check', rid, **args)
             if self.op is None:
                 self.finish_preparation()
@@ -513,9 +524,12 @@ def publish_result(ident, oid, directory):
         if op['state'] == 'running' or op.get('backgroundPublished'):
             return
         source = op['source'];aid = source['actionId']
+        shell = op.get('operation') == 'shell'
+        tool = 'run_project_shell' if shell else 'run_project_check'
+        background = 'backgroundProcess' if shell else 'backgroundCheck'
         session = Session(directory);session.run_id = source['runId']
         path = Path(directory) / 'evidence-output' / (aid + '.json')
-        value = result(op)
+        value = op['result'] if shell else result(op)
         # 输出先不可变落盘，再追加原动作的终态事件，最后标记已发布；崩溃窗口只补缺失步骤。
         if path.exists():
             data = path.read_bytes()
@@ -530,18 +544,19 @@ def publish_result(ident, oid, directory):
                 lines = session.events_path.read_text('utf8').splitlines()
             for line in lines:
                 row = json.loads(line)
-                if row.get('action_id')==aid and row.get('backgroundCheck') and row.get('outputEvidence')==meta:
+                if row.get('action_id')==aid and row.get(background) and row.get('outputEvidence')==meta:
                     recorded=True
                     break
         else:
-            meta = evidence.capture(session, aid, value, tool='run_project_check')
+            meta = evidence.capture(session, aid, value, tool=tool)
             recorded=False
         if not recorded:
-            session.emit('action', action_id=aid, tool='run_project_check', role=source.get('role', 'executor'),
+            session.emit('action', action_id=aid, tool=tool, role=source.get('role', 'executor'),
                 state='unknown' if op['state'] == 'unknown' else 'completed' if value['ok'] else 'failed',
                 finishedAt=time.time(), outputEvidence=meta, impact=evidence.impact(value),
-                operationId=oid, backgroundCheck=True, summary=op['target'].get('checkLabel') or '隔离检查',
-                checkState=(value.get('verification') or {}).get('status'), error=value.get('error'))
+                operationId=oid, **{background: True},
+                checkState=(value.get('execution') or {}).get('state') if shell else (value.get('verification') or {}).get('status'),
+                error=value.get('error'))
         with C.database() as db:
             db.execute("UPDATE operations SET data=json_set(data,'$.backgroundPublished',json('true')) WHERE thread=? AND id=?", (ident,oid))
 
@@ -551,6 +566,9 @@ def start(root, context, args, directory, validate_live=lambda: None):
 
     args = deepcopy(args)
     wait_ms = _milliseconds(args.pop('yield_time_ms', None), 'yield_time_ms', 3000)
+    await_result = args.pop('await_result', False)
+    if type(await_result) is not bool:
+        raise W.Problem('invalid_arguments', 'await_result 必须是布尔值', 400)
     deadline = _wait_deadline(context, wait_ms)
     if args.get('capture_changes'):
         raise W.Problem('invalid_arguments', '可回写检查仍需同步独占执行', 400)
@@ -605,9 +623,7 @@ def start(root, context, args, directory, validate_live=lambda: None):
                         _jobs[registry_key] = job = candidate
             if job is candidate:
                 try:
-                    from . import project_task_view
-                    stage = project_task_view.lookup(context['sessionId'], args.get('resource_id'))
-                    threading.Thread(target=job.run, name='owned-check', daemon=stage is None).start()
+                    threading.Thread(target=job.run, name='owned-check', daemon=not job.uses_task_view).start()
                 except RuntimeError:
                     with _lock:
                         del _jobs[registry_key]
@@ -647,9 +663,14 @@ def start(root, context, args, directory, validate_live=lambda: None):
             if remaining_time(context) == 0 and not joined:
                 job.cancel.set()
             # The owner still publishes a synchronous result if another caller yields first.
-            if not joined and not job.yielded:
+            if not job.yielded and (not joined or await_result):
                 job.mark_yielded()
             receipt = job.snapshot()
+            if await_result:
+                with C.database() as db:
+                    db.execute("UPDATE operations SET data=json_set(data,'$.awaitResult',json('true')) WHERE thread=? AND id=?",
+                               (context['sessionId'], job.operation_id))
+                receipt['awaitResult'] = True
         if joined:
             validate_live()
             return _joined_receipt(job, receipt)
@@ -766,6 +787,7 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
     if set(args) - allowed or 'query' in args and (set(args) & {'after', 'stream'}):
         raise W.Problem('invalid_arguments', '未声明的检查查询参数，query与after/stream分别使用', 400)
     wait_ms = _milliseconds(args.pop('wait_ms', None), 'wait_ms')
+    can_defer = wait_ms and not (args.keys() & {'query', 'after', 'stream'})
     deadline = _wait_deadline(context, wait_ms)
     rid, pid = args.pop('resource_id', None), args.get('process_id')
     # 读输出需要当前读取授权；停止路径仍严格绑定原会话/资源/进程，允许撤权后请求收尾。
@@ -791,8 +813,11 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
             raise W.Problem('wrong_source', '操作不属于当前资源的后台检查', 403)
         pid = recorded.get('processId')
         if not pid and wait_ms and owned and recorded['state'] == 'running':
-            recorded, reason, _ = _wait_for_result(owned, context, recorded, None, args, deadline)
-            pid = recorded.get('processId')
+            if can_defer and waits_in_loop(recorded, context):
+                reason = 'required_background'
+            else:
+                recorded, reason, _ = _wait_for_result(owned, context, recorded, None, args, deadline)
+                pid = recorded.get('processId')
         if not pid:
             if not stop:
                 if wait_ms:
@@ -845,7 +870,10 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
     page = None
     if wait_ms and reason is None:
         if job and op['state'] == 'running':
-            op, reason, page = _wait_for_result(job, context, op, process, args, deadline)
+            if can_defer and waits_in_loop(op, context):
+                reason = 'required_background'
+            else:
+                op, reason, page = _wait_for_result(job, context, op, process, args, deadline)
         elif op['state'] != 'running':
             reason = 'check_ready'
     # A long wait cannot retain read access revoked while it was waiting.
@@ -886,6 +914,16 @@ def completed(ident, task_id):
             AND json_extract(data,'$.backgroundCheck')=1
             AND json_extract(data,'$.source.logicalTaskId')=?
             AND json_extract(data,'$.state')!='running' ORDER BY seq""", (ident, task_id)).fetchall()
+    return [json.loads(raw) for raw, in rows]
+
+
+def awaited(ident, task_id):
+    """Read original receipts across the host/runner process boundary."""
+    with C.database() as db:
+        rows = db.execute("""SELECT data FROM operations WHERE thread=?
+            AND json_extract(data,'$.source.logicalTaskId')=?
+            AND json_extract(data,'$.awaitResult')=1
+            AND json_extract(data,'$.backgroundYielded')=1 ORDER BY seq""", (ident, task_id)).fetchall()
     return [json.loads(raw) for raw, in rows]
 
 

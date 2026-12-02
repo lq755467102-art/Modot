@@ -1,6 +1,9 @@
 """Project download authority and the visibility of its staged bytes."""
 import hashlib
+import json
+from pathlib import Path
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -9,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from loop import permissions, project_download, project_task_view, workbench as W
-from loop.tools import current_call
+from loop.tools import current_call, reset_call, set_call
 from tools import test_checkout_permissions as fixtures
 
 
@@ -171,3 +174,24 @@ class PublicTransport(unittest.TestCase):
                     list(project_download.download_chunks(base + path, lambda:None))
                 self.assertEqual(failed.exception.code, code)
             self.assertEqual([p for p, _ in requests], ["/private","/truncated"])
+
+    def test_network_receipt_comes_from_the_response_and_transferred_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp, self.endpoint() as (base, requests):
+            data = Path(tmp)
+            directory = data / 'runs' / 'receipt-fixture'
+            directory.mkdir(parents=True)
+            action_id = 'e' * 32
+            token = set_call(dict(sessionId=directory.name, runId='f' * 32,
+                                  actionId=action_id, tool='download_project_file'))
+            try:
+                with patch.object(W.P, 'data_root', return_value=data):
+                    received = b''.join(project_download.download_chunks(base + '/asset', lambda: None))
+            finally:
+                reset_call(token)
+            rows = [json.loads(line) for line in (directory / 'events.jsonl').read_text(encoding='utf8').splitlines()]
+        self.assertEqual([path for path, _ in requests], ['/asset'])
+        self.assertEqual([row['networkState'] for row in rows], ['connecting', 'response', 'received'])
+        self.assertTrue(all(row['act'] == 'network_activity' and row['action_id'] == action_id for row in rows))
+        self.assertEqual(rows[-1]['networkHost'], 'files.example.org')
+        self.assertEqual(rows[-1]['httpStatus'], 200)
+        self.assertEqual(rows[-1]['bytesReceived'], len(received))

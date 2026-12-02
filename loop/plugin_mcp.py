@@ -9,7 +9,7 @@ import re
 import time
 import urllib.request
 import urllib.parse
-from . import netpath,workbench as W
+from . import netpath, network_activity, workbench as W
 
 MAX_RESPONSE=1024*1024
 GITHUB_RESOURCE = 'https://api.githubcopilot.com/mcp/'
@@ -43,7 +43,9 @@ class Client:
         if self.session:headers['Mcp-Session-Id']=self.session
         request=urllib.request.Request(self.url,data=raw,headers=headers,method='POST')
         try:
-            with self.opener.open(request,timeout=min(10,remaining)) as response:
+            with network_activity.observe('mcp', urllib.parse.urlsplit(self.url).hostname, method) as observed, \
+                    self.opener.open(request,timeout=min(10,remaining)) as response:
+                observed('response', httpStatus=getattr(response, 'status', None))
                 self.validate_live()
                 if time.monotonic() >= self.deadline:
                     raise W.Problem('plugin_timeout','MCP 响应超过总时限，未自动重试',504)

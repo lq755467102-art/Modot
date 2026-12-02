@@ -2,7 +2,7 @@
 // 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import type { UiTranslator } from "./uiMessages";
-import {batchSummary, groupConversationSteps, timelineToolStatus, type ToolStatus} from "./toolActivityGroups";
+import {batchSummary, batchTitle, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
 import {Fragment,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
@@ -11,7 +11,7 @@ import {StreamingMessage} from "./StreamingMessage";
 import {AnswerCitations} from "./AnswerCitation";
 import { Message } from "./Panels";
 import { parentEvent, projectConversation, roleLabel, type ConversationItem } from "./conversationProjection";
-import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment } from "./generated";
+import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment,SubtaskOverviewItem } from "./generated";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api,queryString } from "./client";
 import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
@@ -23,6 +23,7 @@ import {StepDisclosure} from "./StepDisclosure";
 import {MessageAttachments} from "./ComposerInputs";
 import {QueuedFollowups} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
+import {ConversationSubtasks} from "./ConversationSideTabs";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
 function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
@@ -45,10 +46,10 @@ function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;
   </div>;
 }
 
-function CallIcon({label, icon, activate}: {
-  label: string; icon: "search" | "log-end"; activate: () => void;
+function CallIcon({label, icon, activate, disabled}: {
+  label: string; icon: "search" | "log-end" | "stop"; activate: () => void; disabled?: boolean;
 }) {
-  return <button type="button" title={label} aria-label={label}
+  return <button type="button" title={label} aria-label={label} disabled={disabled}
     onKeyDown={event=>{
       if(event.key!=="Enter"&&event.key!==" ")return;
       event.preventDefault();
@@ -61,9 +62,10 @@ function CallIcon({label, icon, activate}: {
 }
 
 // 协调同一工具记录的展开和输出定位，把原证据跳转留给上层。
-function CallDetails({open, onToggle, title, status, running, evidence, onEvidence, children}: {
+function CallDetails({open, onToggle, title, status, running, evidence, onEvidence, control, children}: {
   open: boolean; onToggle: (open: boolean) => void; title: string; status: ToolStatus; running: boolean;
-  evidence?: string; onEvidence: () => void; children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
+  evidence?: string; onEvidence: () => void; control?:ReactNode;
+  children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
 }) {
   const [tail, setTail] = useState<HTMLSpanElement | null>(null);
   return <StepDisclosure className="step-disclosure" open={open} onOpen={onToggle}
@@ -71,12 +73,32 @@ function CallDetails({open, onToggle, title, status, running, evidence, onEviden
       <span className="tool-call-title" title={title}><span className="conversation-step-label" data-running={running||undefined}>{title}</span></span>
       <span className="tool-call-actions">
         <span ref={setTail}/>
+        {control}
         {evidence && <CallIcon label={evidence} icon="search" activate={onEvidence}/>}
       </span>
       {status.label && <small className="tool-call-status" data-tone={status.tone}>{status.label}</small>}
     </summary>}>
     {present=><div className="tool-call-body">{children(tail,present)}</div>}
   </StepDisclosure>;
+}
+
+function StopProjectCommand({conversationId, operationId}: {conversationId:string;operationId:string}) {
+  const {t} = useUiLanguage();
+  const [stopping,setStopping] = useState(false);
+  const [error,setError] = useState("");
+  async function stop() {
+    setStopping(true);
+    setError("");
+    try {
+      const receipt = await api<{ok:boolean}>(`/api/v2/conversations/threads/${queryString(conversationId)}/project-processes/${queryString(operationId)}/stop`,{});
+      if (!receipt.ok) throw new Error(t("待核对"));
+    } catch (failure) {
+      setStopping(false);
+      setError(String(failure instanceof Error ? failure.message : failure));
+    }
+  }
+  return <><CallIcon icon="stop" label={t(stopping?"正在停止命令":"停止此命令")} disabled={stopping} activate={()=>void stop()}/>
+    {error&&<small role="alert">{error}</small>}</>;
 }
 
 function DokanInstall() {
@@ -173,7 +195,7 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
     {page && !page.complete && <small>{running && !text ? t("执行中，等待可读取的输出。") : page.reason}</small>}
     {page?.complete && !text && <small>{t("工具没有文本输出。")}</small>}
     {page?.requiredComponent === "dokan2" && <DokanInstall/>}
-    {terminal&&<footer><span>{terminal.timedOut ? t("已超时") : terminal.error}</span>
+    {terminal&&<footer><span>{terminal.timedOut ? t("已超时") : terminal.error}{terminal.pid ? ` · PID ${terminal.pid}` : ""}</span>
       <span>{typeof terminal.exitCode==="number" ? t("退出码 {n}",{n:terminal.exitCode}) : running ? t("执行中") : t("未记录退出码")}</span></footer>}
     {pages && output.hasNextPage && <button disabled={output.isFetchingNextPage} onClick={() => output.fetchNextPage()}>{t("加载更多输出")}</button>}
     {text && tail && away && createPortal(<CallIcon label={endLabel} icon="log-end" activate={toLatest}/>,tail)}
@@ -181,6 +203,8 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
 }
 
 type StepGroup = ReturnType<typeof groupConversationSteps>[number];
+const activityStep = ({event, role}:ConversationItem) => JSON.stringify([event.run_id,role,event.childId||event.agent_id,event.turn]);
+const titleText = (text:string) => text.trim().replace(/[。.!！]$/, "");
 
 // The final message can own Markdown split by a later thought in the source
 // events. Extract that thought as well, without crossing another visible row.
@@ -244,7 +268,7 @@ export function PendingMessageBubble({message,conversationId}: {message:PendingU
   </article>;
 }
 
-export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, active,runId,runStatus,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups }: {
+export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, active,runId,runStatus,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
   events: EventRow[];
   nativeRuns: ReadonlySet<string>;
   importRecovery?: {runId: string; actionId: string; panel: ReactNode};
@@ -261,6 +285,8 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   pendingMessage?: PendingUserMessage;
   showFollowups?: boolean;
   onMessageSettled?: (owner: string, messageId: string) => void;
+  subtasks?: readonly SubtaskOverviewItem[];
+  onSubtask?: (task: SubtaskOverviewItem) => void;
 }) {
   const { t } = useUiLanguage();
   const scope=useQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
@@ -274,6 +300,15 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
   const items=useMemo(()=>projectConversation(events),[events]);
+  const subtasksByRun = useMemo(() => {
+    const grouped = new Map<string, SubtaskOverviewItem[]>();
+    for (const task of subtasks ?? []) {
+      const existing = grouped.get(task.runId);
+      if (existing) existing.push(task);
+      else grouped.set(task.runId, [task]);
+    }
+    return grouped;
+  }, [subtasks]);
   const historicalCrews=useMemo(()=>new Set(events.filter(e=>parentEvent(e)&&
     (e.role==="planner"||e.role==="reviewer")).map(e=>e.run_id)),[events]);
   const isLive=(item:ConversationItem)=>!!runId && item.event.run_id === runId && parentEvent(item.event) &&
@@ -366,6 +401,9 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       break;
     }
   }
+  const progressTitles = new Map(visible.filter(item => item.event.toolPrelude === true &&
+    item.event.toolPreludeFallback !== true && typeof item.event.turn === "number")
+    .map(item => [activityStep(item),titleText(item.text)]));
   function renderItem(item: ConversationItem, detailsVisible = true) {
     const e = item.event;
     if(item.thoughtOnly && look.think==='hide')return null;
@@ -382,15 +420,36 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     const revealing = detailsVisible && (legacyRevealing || nativeRevealing);
     const settle = revealing && (!item.pendingExplanation && !item.streaming || legacyRevealing && barrier < items.length - 1);
     const onRevealed = legacyRevealing ? finish : nativeRevealing && text ? () => rememberRevealed(item.id, text) : undefined;
-    const running = inActiveRun && item.kind==="activity" && (item.thoughtOnly ? item.id===latestThought :
-      e.state==="running" || e.act==="context_compaction" && e.state==="preparing");
+    const command = e.tool==="run_project_shell" && e.backgroundPending===true && e.state==="running" &&
+      typeof e.operationId==="string" ? e.operationId : undefined;
+    const running = !!command || inActiveRun && item.kind==="activity" && (item.thoughtOnly ? item.id===latestThought :
+      e.state==="running" || e.act==="context_compaction" && e.state==="preparing" ||
+      e.act==="background_wait" && e.state==="waiting");
+    const network = e.observedNetwork as {kind?:string; host:string; state?:string; operation?:string;
+      httpStatus?:number; bytes?:number} | undefined;
+    const networkStatus = network ? [
+      network.state === "received" ? typeof network.bytes === "number"
+        ? t("已接收 {n} 字节",{n:network.bytes.toLocaleString()}) : t("已收到远端数据") :
+        network.state === "failed" ? t("联网动作未完成") : network.state === "interrupted" ? t("传输已中断") :
+        network.state === "response" ? t("已收到响应") : t("正在连接"),
+      typeof network.httpStatus === "number" ? `HTTP ${network.httpStatus}` : null,
+    ].filter(Boolean).join(" · ") : undefined;
     if (e.eventCard) {
-      const title = t(e.eventCard === "imageArtifact" ? "图片成果" : e.eventCard === "search" ? "网页搜索" : "查看图片");
-      return <article key={item.id} data-conversation-item-id={item.id} data-history-run={e.run_id} data-history-offset={e.sourceOffset} className="conversation-event-card" data-event-card={String(e.eventCard)}>
-        <header><span><UiIcon name={e.eventCard === "search" ? "browser" : "image"}/>
+      const title = t(e.eventCard === "network" ? network?.kind === "download" ? "联网下载" : "网络操作" :
+        e.eventCard === "imageArtifact" ? "图片成果" : e.eventCard === "search" ? "网页搜索" : "查看图片");
+      const toolStatus = network ? timelineToolStatus(e) : undefined;
+      return <article key={item.id} data-conversation-item-id={item.id} data-history-run={e.run_id} data-history-offset={e.sourceOffset}
+        className="conversation-event-card" data-event-card={String(e.eventCard)}
+        data-activity-kind={network ? network.kind === "download" ? "download" : "network" : undefined}
+        data-network-state={network?.state}>
+        <header><span><UiIcon name={network || e.eventCard === "search" ? "browser" : "image"}/>
           <span className="conversation-step-label" data-running={running||undefined}>{title}</span></span><small>{label}</small>
+          {toolStatus && <small className="tool-batch-status" data-tone={toolStatus.tone}>{t(toolStatus.label)}</small>}
           {action && <CallIcon label={t("审查这次调用")} icon="search" activate={()=>onEvidence(action,e.run_id??undefined)}/>}
         </header>
+        {network && <small className="conversation-network-receipt" title={network.operation}>
+          <span>{network.host}</span><span>{networkStatus}</span>
+        </small>}
         {item.explanation && look.think!=="hide" && <StepDisclosure className="event-explanation" open={open} onOpen={next=>{
           setDisclosure(item.id,next);
           if (!next) setRevealed(old=>new Map(old).set(item.id,item.explanation!));
@@ -400,7 +459,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
         </StepDisclosure>}
         {e.eventCard === "imageHistory" ? <small>{t("原图未关联，历史预览不可用。")}</small> : e.eventCard === "search" ?
           e.run_id && onSources && <button onClick={()=>onSources(e.run_id!)}>{t("查看本轮来源")}</button> :
-          detailsVisible && action && conversationId && <ConversationImageCard conversation={conversationId} action={action}
+          e.eventCard !== "network" && detailsVisible && action && conversationId && <ConversationImageCard conversation={conversationId} action={action}
             version={scope.error ? undefined : scope.data?.revision} title={title} state={e.state} queued={e.imageQueued === true} onArtifact={onArtifact}/>}
       </article>;
     }
@@ -410,10 +469,15 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     return <article key={item.id} data-conversation-item-id={item.id} data-role={item.role} data-history-run={e.run_id} data-history-offset={e.sourceOffset}
       data-tool-prelude={e.toolPrelude===true||undefined}
       data-generated-tool-prelude={e.toolPreludeFallback===true||undefined}
+      data-activity-kind={e.tool==="download_project_file"?"download":e.tool==="run_project_shell"?"command":undefined}
       data-live-step={isLive(item)||undefined}
       data-role-summary={item.roleSummary||undefined} aria-label={streaming ? t("正在生成") : undefined} className={`conversation-item ${item.kind}`}>
       {item.kind === "activity" ? <CallDetails open={open} running={running}
-        title={item.text}
+        title={e.act==="background_wait" ? t(item.text as Parameters<UiTranslator>[0]) :
+          item.thoughtOnly && item.text==="梳理当前步骤" ? t("思考详情") :
+          typeof e.tool === "string" && titleText(item.text)===progressTitles.get(activityStep(item))
+            ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : item.text}
+        control={command&&conversationId?<StopProjectCommand conversationId={conversationId} operationId={command}/>:undefined}
         status={{label: [label,toolStatus && t(toolStatus.label)].filter(Boolean).join(" · "), tone: toolStatus?.tone}}
         evidence={!item.thoughtOnly ? action ? t("审查这次调用") : e.run_id ? t("查看本轮证据") : undefined : undefined}
         onEvidence={()=>onEvidence(action,e.run_id??undefined)} onToggle={next=>{
@@ -438,7 +502,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
           <span className="sr-only">{label}</span><div className="body md">
             {conversationId&&!!e.attachments?.length&&<MessageAttachments conversationId={conversationId} items={e.attachments}/>}
             <Message text={item.text}/>
-          </div>
+            </div>
         </div>:
           <div className="turn" data-role={item.role}><div className="msg agent">
             {item.role==='executor' ? <span className="sr-only">Agent</span> :
@@ -455,6 +519,13 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
           : <p>{t("这一步遇到问题，后续结果请继续核对。")}</p>)}
         {item.role !== "user" && typeof e.t === "string" &&
           <div className="conversation-message-footer"><span className="ts">{e.t}</span></div>}
+        {look.think!=="hide" && item.progressThought?.explanation && <StepDisclosure
+          className="progress-thought" open={disclosureOpen(item.progressThought.id, look.think==="expand")}
+          onOpen={value=>setDisclosure(item.progressThought!.id,value)}
+          summary={<summary>{t("思考详情")}</summary>}>
+          {present=>present&&<ThoughtBlock text={item.progressThought!.explanation!}
+            revealing={false} streaming={false} settle={true}/>}
+        </StepDisclosure>}
         {(canStartChat || action) && <div className="conversation-message-side">
           {canStartChat && <button type="button" title={t("用这段回复开新会话")} aria-label={t("用这段回复开新会话")}
             onClick={() => onDiscuss(item.text)}><UiIcon name="compose"/></button>}
@@ -463,7 +534,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       </>}
     </article>;
   }
-  const groups = groupConversationSteps(visible.filter(item=>!item.thoughtOnly||look.think!=="hide"),
+  const groups = groupConversationSteps(readableProcess(visible).filter(item=>!item.thoughtOnly||look.think!=="hide"),
     item=>look.think!=="expand"&&isNative(item));
   const outcomes = new Map<string,string>();
   const starts = new Map<string,EventRow>();
@@ -504,11 +575,16 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   // disclosure mounted. A following boundary distinguishes earlier segments
   // when a user message or a different role interrupts the same run.
   const laterScopes = new Set<string>();
+  const subtaskAnchors = new Map<string,string>();
   for (let i=segments.length-1;i>=0;i--) {
     const segment=segments[i];
     if (!segment.scope) continue;
     if (laterScopes.has(segment.scope)) segment.key += ":"+segments[i+1].groups[0].items[0].id;
     laterScopes.add(segment.scope);
+    const event = segment.groups[0].items[0].event;
+    const run = event.run_id;
+    if (run && segment.role === "executor" && parentEvent(event) && subtasksByRun.has(run) && !subtaskAnchors.has(run))
+      subtaskAnchors.set(run, segment.key);
   }
   // 共用同一批次的过程容器，并在可核对的轮次位置附上变更卡。
   function ownsImportRecovery(group: StepGroup) {
@@ -525,13 +601,12 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     const first = group.items[0];
     const card=withCard?renderCard(group):null;
     if (!group.batch) return <Fragment key={first.id}>{renderItem(first,detailsVisible)}{card}</Fragment>;
-    const open = openBatches.has(group.id);
     const calls=group.items.filter(item=>item.kind==="activity");
+    if (calls.length<=1) return <Fragment key={group.id}>{renderItem(calls[0]??first,detailsVisible)}{card}</Fragment>;
+    const open = openBatches.has(group.id);
     const summary = batchSummary(calls, !!active && first.event.run_id === runId,t);
-    const labels = [...new Set(calls.map(item => item.text))];
-    const title = summary.running?.text ??
-      (labels.length ? labels.slice(0, 2).join(" · ") : t("步骤说明"));
-    const count = calls.length > 1 ? t("{n} 步", {n:calls.length}) : "";
+    const title = batchTitle(calls,t);
+    const count = t("{n} 步", {n:calls.length});
     const block=<StepDisclosure className="tool-activity-group tool-step-batch" key={group.id} open={open} live={isLive(first)}
       onOpen={expanded=>{
         setOpenBatches(old=>{const next=new Set(old); if(expanded)next.add(group.id);else next.delete(group.id);return next;});
@@ -540,7 +615,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
         {count && <span className="tool-batch-status">{" · "}{count}</span>}
         {summary.statuses.map(status => <span key={status.label} className="tool-batch-status" data-tone={status.tone}>{" · "}{status.label}</span>)}
       </span></summary>}>
-      {present=><ol>{group.items.map(item => <li key={item.id}>
+      {present=><ol>{calls.map(item => <li key={item.id}>
         {renderItem(item, detailsVisible && present)}
       </li>)}</ol>}
     </StepDisclosure>;
@@ -558,11 +633,14 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     const renderProcess = (steps: StepGroup[], id: string, duration: string | undefined, completed: boolean) => {
       const readingStep=steps.some(group=>openBatches.has(group.id)||group.items.some(item=>disclosureOpen(item.id,false)));
       const open = disclosureOpen(id,!completed&&(look.think==="expand"||readingStep));
-      const failed=steps.flatMap(group=>group.items).filter(item=>item.event.state==="failed").length;
+      const failed=steps.flatMap(group=>group.items).filter(item=>
+        item.event.state==="failed" && item.event.checkState!=="cancelled").length;
+      const networking = steps.flatMap(group=>group.items).filter(item=>item.event.observedNetwork).length;
       return <Fragment key={id}><StepDisclosure className="conversation-process" open={open} foldOnMount={run===runId&&lastActiveRun.current===run}
           onOpen={value=>setDisclosure(id,value)} summary={<summary aria-expanded={open} data-conversation-item-id={id} data-history-run={run} data-history-offset={steps[0].items[0].event.sourceOffset}><span>{t("执行过程")}</span>
             {duration && <span className="conversation-process-duration">· {t("用时 {duration}",{duration})}</span>}
             {failed>0 && <span className="tool-batch-status" data-tone="failed">· {t("{n} 步失败",{n:failed})}</span>}
+            {networking>0 && <span className="tool-batch-status">· {t("{n} 项联网动作",{n:networking})}</span>}
             <span className="conversation-process-chevron" aria-hidden="true">›</span>
           </summary>}>
           {present=><div className="conversation-process-steps">{present ? steps.map(group=>renderGroup(group,true,false)) :
@@ -579,7 +657,8 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
         const canFold = group.items.every(item =>
           (item.kind==="activity" || item.event.toolPreludeFallback===true ||
             hasCompleteRun && item.event.toolPrelude===true) &&
-          item.event.state!=="waiting_approval");
+          item.event.state!=="waiting_approval" &&
+          !(item.event.tool==="run_project_shell" && item.event.backgroundPending===true && item.event.state==="running"));
         if (canFold) steps.push(group);
         else {
           blocks.push({steps,following:group});
@@ -616,9 +695,12 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       // execution steps in place without treating the slice as a successful run.
       rows = renderProcessRows(segment.groups);
     } else rows = segment.groups.map(group=>renderGroup(group));
+    // A child's status belongs to the dispatching round and stays outside the foldout.
+    const delegated = run && subtaskAnchors.get(run) === segment.key ? subtasksByRun.get(run) : undefined;
     // Keep the original receipt mounted when the completed run folds its tool steps.
     return <div key={segment.key} className="role-rail" data-rail-role={segment.role}>
       {rows}{importRecovery && segment.groups.some(ownsImportRecovery) && importRecovery.panel}
+      {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
     </div>;
   }
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>

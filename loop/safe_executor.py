@@ -323,12 +323,12 @@ try:
 finally:
     sys.path.pop(0)
 
-# Windows supplies a profile-specific TEMP/TMP to a fresh AppContainer.
-# TMPDIR is the private scratch explicitly supplied by the controller.
+# The controller aligns all three temp variables. The runtime health check
+# does not have a HOME; its scratch is next to the staging workspace.
 scratch = Path(os.environ["TMPDIR"])
-private_root = scratch.parent
-private_directories = (scratch, private_root / "workspace")
-inaccessible_parents = {os.path.normcase(str(p)) for p in private_root.parents}
+workspace = Path(os.environ.get("HOME", scratch.parent / "workspace"))
+private_directories = (scratch, workspace)
+inaccessible_parents = {os.path.normcase(str(p)) for p in workspace.parent.parents}
 _is_dir = Path.is_dir
 _path_mkdir = Path.mkdir
 
@@ -482,7 +482,8 @@ def _runtime(base, argv, minimal=False, *, paths, shared=False, lease=None):
     if runtime is None:
         raise W.Problem("sandbox_runtime", "缺少随包Python运行时，未使用本机解释器替代", 503)
     if lease is not None:
-        spec=dict(root=str(runtime),minimal=minimal,fingerprint=_runtime_fingerprint(runtime))
+        spec=dict(root=str(runtime),minimal=minimal,fingerprint=_runtime_fingerprint(runtime),
+                  tempBootstrap=W.digest(_PYTHON_TEMP_BOOTSTRAP.encode('ascii')))
         target=base/'runtime'
         lease['runtimeReused']=lease.get('runtimeSpec') == spec and (target/'python.exe').is_file()
         if not lease['runtimeReused']:
@@ -925,6 +926,11 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             _acl(target, sid, 'RX' if readonly_source else 'M', recursive=False)
             scratch.mkdir()
             _acl(scratch, sid, "M")
+        # AppContainer computes TEMP and TMP below the supplied LOCALAPPDATA.
+        # Keeping that subtree in scratch also lets the existing lease reset
+        # and process-family cleanup own the files created by native tools.
+        temporary = scratch / "Packages" / profile["name"].lower() / "AC" / "Temp"
+        temporary.mkdir(parents=True)
         if lease:
             lease["profile"] = profile
         preparation = base / "environment" if lease and lease.get("environmentId") else None
@@ -996,6 +1002,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             # The copy omits links. Resolve modules inside it without walking inaccessible host ancestors.
             preload = (base/'node-runtime'/'node_appcontainer.cjs').as_posix()
             safe['NODE_OPTIONS'] = f'--preserve-symlinks-main --preserve-symlinks --require="{preload}"'
+            if mount is not None:
+                safe['MODOT_NODE_PROJECT_MOUNT'] = str(target)
         safe['PYTHONIOENCODING'] = 'utf-8'
         # Redirected Python streams stay UTF-8. Unconfigured checks keep the
         # Windows locale for native child pipes; a host UTF-8 profile is opt-in.
@@ -1005,8 +1013,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
         # A script starts with its own directory on sys.path. Add the project
         # roots from the copy so it can import sibling modules without host paths.
         safe["PYTHONPATH"] = os.pathsep.join((str(target), str(target/"src")))
-        safe.update(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch), USERPROFILE=str(target), HOME=str(target),
-                    LOCALAPPDATA=str(target), APPDATA=str(target),
+        safe.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary), USERPROFILE=str(target), HOME=str(target),
+                    LOCALAPPDATA=str(scratch), APPDATA=str(target),
                     PATH=os.pathsep.join(map(str, [*runtime_paths, Path(os.environ.get("SystemRoot","C:/Windows"))/"System32"])))
         if preparation is not None:
             safe["MODOT_TEST_ENV"] = str(preparation)
@@ -1036,7 +1044,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             pool.record(lease)
         result = Process(native, family, base, name, out, err, time_limit, launched[4] if duplex else None,
                          defer_cleanup=defer_cleanup, retain_output=retain_output, workspace_lease=lease, project_mount=mount)
-        result.execution_environment = dict(cwd=str(execution_cwd), workingDirectory=working_directory, temporaryDirectory=str(scratch),
+        result.execution_environment = dict(cwd=str(execution_cwd), workingDirectory=working_directory, temporaryDirectory=str(temporary),
             sourceMode=('readonly_overlay' if readonly_source else 'project_overlay') if mount else ('readonly' if readonly_source else 'writable_copy'),
             memoryLimitBytes=applied_memory,
             writableDirectories=[str(scratch), str(target/'.harness-check')] if readonly_source else [str(scratch), str(target)])

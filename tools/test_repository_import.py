@@ -26,22 +26,27 @@ class RepositoryImportTests(ConversationFixture, unittest.TestCase):
         root, owner, sid = self.project_chat(writable=False)
         self.selected_folder()
         url = "git@fixture.example:team/sample.git"
-        def set_read(permission):
-            route = f"/api/v2/projects/{owner['id']}/resources/{owner['folderResourceId']}/permission"
-            status, result = W.handle("POST", route, {}, dict(permission=permission, confirm=True), self.sv)
+        def select_checkout(selected):
+            status, result = self.call("POST", "/" + sid + "/scope", {
+                "projectId": owner["id"],
+                "resourceIds": [owner["folderResourceId"]] if selected else [],
+            })
             self.assertEqual(status, 200, result)
-        set_read("none")
+
+        select_checkout(False)
+        projects.snapshot(sid)
+
         def revoke(action, *, human_only, validate_live):
-            set_read("none")
+            select_checkout(False)
             validate_live()
         with patch("loop.tools.current_call", return_value=dict(sessionId=sid, nativeExecutor=True, role="executor")), \
                 patch.object(permissions, "authorize", side_effect=revoke) as approvals, patch.object(R, "_download") as download:
             self.assertEqual(R.private_tool(url).get("code"), "project_import_permission")
-            set_read("read")
+            select_checkout(True)
             self.assertEqual(R.private_tool(url).get("code"), "project_import_permission")
             approvals.assert_not_called()
             projects.snapshot(sid)
-            self.assertFalse(R.private_tool(url)["ok"])
+            self.assertEqual(R.private_tool(url).get("code"), "project_import_permission")
             approvals.assert_called_once()
             download.assert_not_called()
         self.assertEqual(list(root.iterdir()), [])

@@ -28,9 +28,8 @@ const selectLineByNumber = lineNumbers({
     },
   },
 });
-// CodeMirror 的光标锚点和选区末端为文档偏移，`top`、`left` 是滚动坐标。
-// 调用方可按文件保存并恢复这四项。
-export type EditorPosition={anchor:number;head:number;top:number;left:number};
+// 记录选区、滚动坐标和可视区起点。旧记录只有坐标时仍可恢复。
+export type EditorPosition={anchor:number;head:number;top:number;left:number;viewportAnchor?:number;viewportMargin?:number};
 // Editor offsets and selections are measured against CodeMirror's LF document.
 export const normalizeEditorText=(value:string)=>value.replace(/\r\n?/g,"\n");
 // `WorkroomPage.tsx` 提供当前标签的草稿、字号、定位和保存选区回调，`Panels.tsx` 负责懒加载。
@@ -65,10 +64,10 @@ export function EditorView({
   const callbacks=useRef({onChange,onLine,onPosition});callbacks.current={onChange,onLine,onPosition};
   // 草稿每次输入都会让父页重渲染；稳定回调可保留 CodeMirror 当前的片段占位和查找面板。
   const change=useCallback((text:string)=>callbacks.current.onChange?.(text),[]);
-  // 选区变化时才回报当前行号和位置。滚动位置由下方的滚动处理器单独同步。
+  // 滚动后可视区可能还会重新排版，排版完成时同步源码锚点。
   const update=useCallback((event:ViewUpdate)=>{
-    if(!event.selectionSet)return;
-    remember(event.view);callbacks.current.onLine(event.state.doc.lineAt(event.state.selection.main.head).number);
+    if(event.selectionSet||event.viewportChanged)remember(event.view);
+    if(event.selectionSet)callbacks.current.onLine(event.state.doc.lineAt(event.state.selection.main.head).number);
   },[]);
   const {data:packs}=useEditorPacks(!readOnly);
   // CodeMirror stores LF internally. Comparing a CRLF value to the normalized
@@ -86,7 +85,15 @@ export function EditorView({
   }
   useEffect(()=>{const view=editorRef.current?.view;if(view&&lineJump)reveal(view,lineJump);},[lineJump?.serial]);
   // 将光标、选区和滚动位置回传给 `WorkroomPage.tsx`，供切换文件后恢复。
-  function remember(view:CodeView){const selection=view.state.selection.main;callbacks.current.onPosition?.({anchor:selection.anchor,head:selection.head,top:view.scrollDOM.scrollTop,left:view.scrollDOM.scrollLeft});}
+  function remember(view:CodeView){
+    const onPosition=callbacks.current.onPosition;
+    if(!onPosition)return;
+    const selection=view.state.selection.main;
+    const viewport=view.scrollSnapshot().value;
+    onPosition({anchor:selection.anchor,head:selection.head,
+      top:view.scrollDOM.scrollTop,left:view.scrollDOM.scrollLeft,
+      viewportAnchor:viewport.range.head,viewportMargin:viewport.yMargin});
+  }
   // 字号作为 CodeMirror 主题配置更新，编辑器会重新测量行高并同步行号。
   const fontTheme=useMemo(()=>CodeView.theme({".cm-scroller":{fontSize:`${codeSize}px`}}),[codeSize]);
   // 按路径装配语言支持，从 `editorSnippetCompletions.ts` 接入插件片段，并接入 `DocumentFormatting.tsx` 的草稿版本。
@@ -122,9 +129,27 @@ export function EditorView({
         }else if(position){
           // 上次保存的位置可能超出新文档长度，传给 CodeMirror 前先裁剪偏移。
           const clamp=(value:number)=>Math.max(0,Math.min(view.state.doc.length,value));
-          view.dispatch({selection:{anchor:clamp(position.anchor),head:clamp(position.head)}});
-          // 等编辑器布局可用再恢复滚动。文件已经切走时，旧节点不再接收这次更新。
-          requestAnimationFrame(()=>{if(view.dom.isConnected){view.scrollDOM.scrollTop=position.top;view.scrollDOM.scrollLeft=position.left;}});
+          const restore=()=>{
+            if(!view.dom.isConnected)return;
+            const selection={anchor:clamp(position.anchor),head:clamp(position.head)};
+            const line=view.lineBlockAtHeight(position.top);
+            if(wrap&&position.viewportAnchor!==undefined){
+              // 换行后的估算高度会随测量变化，让 CodeMirror 按原源码行恢复。
+              view.dispatch({selection,effects:CodeView.scrollIntoView(clamp(position.viewportAnchor),{
+                y:"start",yMargin:(position.viewportMargin??0)+view.documentPadding.top,
+              })});
+              // 读取行块时会同步处理 CodeMirror 待完成的布局测量。
+              view.lineBlockAtHeight(position.top);
+              return;
+            }
+            view.scrollDOM.scrollTo(position.left,Math.min(position.top,line.bottom));
+            view.requestMeasure();
+            // 按当前布局测量可视区后，再对齐原来的源码位置。
+            view.scrollDOM.scrollTo(position.left,Math.min(position.top,view.lineBlockAtHeight(position.top).bottom));
+            view.dispatch({selection});
+          };
+          if(view.scrollDOM.clientHeight)restore();
+          else requestAnimationFrame(restore);
         }else if (line) {
           const target = view.state.doc.line(
             Math.max(1, Math.min(line, view.state.doc.lines)),
