@@ -1,5 +1,10 @@
 # 公开预览版审查
 
+## Windows x64 预览 .22
+
+- 后台检查固定启动时的暂存版本。检查期间可继续编辑。迟到回执保留原版本，取消会清理本次检查的隔离目录和暂存。
+- Dokan 回调按完整的卷内路径读写，兼容前导反斜杠省略的写法。[路径回调用例](../tools/test_project_mount_paths.py)
+
 ## Windows x64 预览 .21
 
 - Windows 项目支持长路径。会话创建、文件读取与回写、检查环境回收和停止运行使用一致的路径处理。[长路径用例](../tools/test_project_long_paths.py) · [停止用例](../tools/test_longpath_stop.py)

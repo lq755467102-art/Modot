@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from . import exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
+from . import directory_generation, exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
 from .filelock import FileLock
 from .windows_paths import io_path, resolve_path
 
@@ -134,6 +134,39 @@ class View:
     def revision(self):
         with self.lock:
             return 'stage:' + self.marker.stem + ':' + str(self.generation)
+
+    def pin_for_check(self):
+        """Freeze the staged files and keep the original checkout under observation."""
+        with self.lock:
+            self._usable()
+            generation = directory_generation.generation(self.project)
+            if generation is None:
+                raise W.Problem('check_source_unobserved', '无法持续核对本次检查的原目录', 409)
+            pinned = PinnedCheckView.create(self.store, self.project, self.record['task'])
+            try:
+                pinned.record['checkOnly'] = True
+                pinned.source_generation = generation
+                pinned.readonly = True
+                pinned.guard, pinned.path_guard = self.guard, self.path_guard
+                pinned.output_scope = self.record.get('delivery') or getattr(self, 'output_scope', None)
+                with file_publish.storage_write('固定检查材料'):
+                    for key, entry in self.entries.items():
+                        frozen = {name: entry[name] for name in ('id', 'name', 'kind', 'size')}
+                        origin, target = self._data(entry), pinned._data(frozen)
+                        if entry['kind'] == 'file':
+                            info = io_path(origin).lstat()
+                            _ordinary(info)
+                            file_publish.require_space(pinned.directory, info.st_size, '固定检查材料')
+                            shutil.copy2(io_path(origin), io_path(target))
+                        elif entry['kind'] == 'dir':
+                            io_path(target).mkdir()
+                        pinned.entries[key] = frozen
+                pinned.verify_for_check()
+                pinned.save()
+            except BaseException:
+                pinned.discard()
+                raise
+        return pinned
 
     def changed(self):
         self.generation += 1
@@ -638,7 +671,7 @@ class View:
         self.save()
 
     def publish(self, live, before=None, after=None):
-        if self.parent:
+        if self.parent or self.record.get('checkOnly'):
             raise W.Problem('disposable_check', '临时检查层只能丢弃', 409)
         with self.lock, FileLock(W.writer_lock_path(self.project), check=live):
             self._usable()
@@ -782,6 +815,44 @@ class View:
                     pass
                 self.marker.unlink(missing_ok=True)
             self.record['phase'] = 'closed'
+
+
+class PinnedCheckView(View):
+    def verify_for_check(self):
+        # Per-file staging writes are outside the checkout. A notification on
+        # the original checkout makes its live lower files unsafe to certify.
+        try:
+            generation = directory_generation.generation(self.project)
+        except (OSError, ValueError):
+            generation = None
+        if generation != self.source_generation:
+            raise W.Problem('check_source_changed', '检查的原目录已变化，无法确认被测版本', 409)
+
+    @contextmanager
+    def _checking_source(self):
+        self.verify_for_check()
+        try:
+            yield
+        except FileNotFoundError:
+            self.verify_for_check()
+            raise
+        else:
+            self.verify_for_check()
+
+    @contextmanager
+    def existing(self, name):
+        with self._checking_source(), super().existing(name) as entry:
+            yield entry
+
+    def info(self, name=''):
+        if name:
+            return super().info(name)
+        with self._checking_source():
+            return super().info(name)
+
+    def list(self, name=''):
+        with self._checking_source():
+            return super().list(name)
 
 
 def recover(store, *, ident=None):

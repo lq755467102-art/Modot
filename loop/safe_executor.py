@@ -1033,7 +1033,14 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                 if project_view.project != root or populate_workspace:
                     raise W.Problem('unsupported_project_view', '该执行环境不能复用当前项目暂存', 409)
                 mount = Mount(project_view, target, sid, readonly_source, scratch=scratch, excluded=excluded)
-                verify_copy(target)
+                inputs = project_view.parent or project_view
+                if inputs.record.get('checkOnly'):
+                    # Prepare and launch the retained script through this check's own mount.
+                    verify_copy(mount.material.root)
+                    if python_command and argv[1:] == ['.harness-check/input.py']:
+                        command[-1] = str(io_path(target / '.harness-check/input.py'))
+                else:
+                    verify_copy(target)
                 source_reused = False
         copied = time.monotonic()
         if not normalized(command[0]).is_relative_to(target):

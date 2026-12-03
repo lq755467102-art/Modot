@@ -277,10 +277,12 @@ def automatic_result(ident, proof, target, sv):
         or arguments.get("resource_id") != target["id"]
     ):
         return "unknown"
-    # A check that modifies the worktree cannot certify the resulting new version.
+    # Certification needs a confirmed source and a check of the selected version.
+    verification = impact.get('verification') or {}
     if (
         process.get("revision") != target["revision"]
         or impact.get("projectRevisionAfter") != target["revision"]
+        or verification.get("status") == "stale"
     ):
         return "stale"
     if proof.get("sourceRunId") and not historical_check(ident, fact, target,
@@ -291,7 +293,6 @@ def automatic_result(ident, proof, target, sv):
         or type(process.get("exitCode")) is not int
     ):
         return "unknown"
-    verification = impact.get('verification') or {}
     if (verification.get('reason')=='assertion_failed' and verification.get('status')=='failed'
             and verification.get('revision')==target['revision']):
         return 'failed'
