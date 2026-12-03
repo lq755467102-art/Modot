@@ -213,12 +213,28 @@ def pending_changes(session, run):
                for job in check_sessions.owned_jobs())
 
 
-def note_check(v, process, report, *, passed, check_key, revision=None, exit_code=None, diagnostics=None, acceptance=False):
+def note_check(v, process, report, *, passed, check_key, revision=None, exit_code=None,
+               diagnostics=None, acceptance=False, pinned=False, started=None, matches_current=True):
     if v is None:
         return
     with v.lock:
+        current = v.revision()
+        revision = revision or current
+        # Fixed views have their own durable operation receipts. Only the receipt
+        # for the live draft may update this delivery summary.
+        if pinned and (not matches_current or revision != current or v.record['phase'] != 'open'):
+            return
+        if started is not None and revision == current:
+            order = v.record.get('checkResultOrder', {})
+            if order.get('revision') != current:
+                order = dict(revision=current, checks={})
+            prior = order['checks'].get(check_key)
+            if prior is not None and started <= prior:
+                return
+            order['checks'][check_key] = started
+            v.record['checkResultOrder'] = order
         diagnostics = diagnostics or {}
-        test = dict(processId=process, revision=revision or v.revision(), exitCode=exit_code,
+        test = dict(processId=process, revision=revision, exitCode=exit_code,
                     state=report.get('state', 'not_reported'), counts=diagnostics.get('counts', {}))
         if diagnostics.get('outputFailure'):
             test['outputFailure'] = diagnostics['outputFailure']
@@ -229,13 +245,18 @@ def note_check(v, process, report, *, passed, check_key, revision=None, exit_cod
         elif diagnostics.get('logTail'):
             test['log'] = [entry['text'] for entry in diagnostics['logTail']]
         # A later directory listing on this stage is not a new test of that stage.
-        if (acceptance or test['state'] != 'not_reported' or diagnostics.get('reportedTotal') or not passed
-                or not v.latest_test or test['revision'] != v.latest_test['revision']):
+        latest = v.latest_test
+        is_newest = (started is None or not latest or latest['revision'] != revision
+                     or latest.get('started', 0) <= started)
+        if is_newest and (acceptance or test['state'] != 'not_reported' or diagnostics.get('reportedTotal')
+                          or not passed or not latest or revision != latest['revision']):
+            if started is not None:
+                test['started'] = started
             v.latest_test = test
         if test['state'] == 'failed' or test.get('outputFailure'):
             v.failed_checks[check_key] = test
             v.verified = None
-        elif not passed or test['revision'] != v.revision():
+        elif not passed or revision != current:
             v.verified = None
         elif test['state'] == 'passed':
             v.failed_checks.pop(check_key, None)

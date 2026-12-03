@@ -126,9 +126,12 @@ def detach(record):
 
 
 def _name(raw):
-    if not raw.startswith('\\') or raw.startswith('\\\\'):
-        raise PermissionError('invalid volume-relative path')
-    return raw[1:].replace('\\', '/')
+    # Dokan passes the full name within this volume, sometimes without the initial separator.
+    if raw:
+        name = raw.removeprefix('\\').replace('\\', '/')
+        if not name.startswith('/'):
+            return name
+    raise PermissionError('invalid volume-relative path')
 
 
 class CommandScratch:
@@ -286,7 +289,8 @@ class Mount:
             return register
 
         def current(raw, fi):
-            return self.open_names.get(fi.contents.context, _name(raw))
+            name = self.open_names.get(fi.contents.context)
+            return _name(raw) if name is None else name
 
         def mapping(name):
             first, slash, tail = name.partition('/')
@@ -299,9 +303,10 @@ class Mount:
             return self.view, name
 
         def writable(name):
-            if self.readonly and mapping(name)[0] is self.view:
+            project_write = mapping(name)[0] is self.view
+            if self.readonly and project_write:
                 raise PermissionError('只读视图')
-            self.view._usable(True)
+            self.view._usable(project_write)
 
         @bind('create', U32, w, P, U32, U32, U32, U32, U32, f)
         def create(raw, _security, access, _attributes, _share, disposition, options, fi):

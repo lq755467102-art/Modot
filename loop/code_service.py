@@ -14,7 +14,7 @@ import json
 import sqlite3
 import shutil
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from . import workbench as W, projects, conversation_record
 from .evidence_redaction import redact
 from .filelock import FileLock, atomic_json
@@ -651,6 +651,11 @@ def _assertion_history(ops, workspace_id, state, environment):
                 or execution.get('sourceRevisionAfter') != before or result.get('environmentBlocker')
                 or result.get('verification',{}).get('status') not in {'passed','failed'}):
             continue
+        current = W.selected_check_revision(state, W.record_revision(before))
+        if (before != current and result.get('verification', {}).get('pinned')
+                and result.get('projectRevisionAfter') != before):
+            # A check that finished after the draft moved stays in operation history.
+            continue
         diagnostics = result.get('diagnostics') or {}
         if diagnostics.get('environmentBlockers'):
             continue
@@ -658,7 +663,7 @@ def _assertion_history(ops, workspace_id, state, environment):
         group = check_key(target)
         for case in report.get('cases', []):
             key = (group, source.get('logicalTaskId'), source.get('demandRevision'), case['framework'], case['selector'])
-            if before == W.selected_check_revision(state, W.record_revision(before)):
+            if before == current:
                 current_cases.setdefault(key, (op,case))
             elif case['state']=='failed':
                 earlier_failures.setdefault(key, (op,case))
@@ -750,11 +755,13 @@ def executor_verification(ident, run_id, *, task=None, prior_run_ids=(), include
             target = op["target"]
             current = W.selected_check_revision(state, W.record_revision(op['beforeRevision']))
             key = check_key(target)
+            matches = current == op['beforeRevision']
+            group = (matches, key)
             active = active_assertions.get(op['id'])
-            if key in seen and not active:
+            if group in seen and not active:
                 continue
-            seen.add(key)
-            if current != op['beforeRevision']:
+            seen.add(group)
+            if not matches:
                 if target.get('purpose', 'acceptance') != 'exploration':
                     pending.append(dict(kind='recheck', operationId=op['id'], actionId=op['source'].get('actionId'), revision=op['beforeRevision'],
                         currentRevision=current, status='stale', argv=target.get('argv'),
@@ -1552,8 +1559,9 @@ def _search_code(ws, args, stopped):
 def invoke(root, operation, resource_id, **args):
     from . import project_task_view
     gate = project_task_view.action_gate(resource_id) if operation in {'check','edit','write','restore','undo','branch','initialize'} else nullcontext()
-    with gate, W.git_observation.operation() as costs:
-        result = _invoke(root, operation, resource_id, **args)
+    with ExitStack() as action, W.git_observation.operation() as costs:
+        action.enter_context(gate)
+        result = _invoke(root, operation, resource_id, action.close, **args)
         if isinstance(result, dict):
             result["operationCosts"] = W.git_observation.summary(costs)
         return result
@@ -1567,7 +1575,7 @@ def staged_restore_path(thread, op_id, resource, source):
     return prior['result']['path']
 
 
-def _invoke(root, operation, resource_id, **args):
+def _invoke(root, operation, resource_id, release_action, /, **args):
     from .tools import current_stop
 
     # 先归一化动作，再按宿主调用身份校验所需能力；工具参数中的路径或名称不构成授权。
@@ -1585,6 +1593,7 @@ def _invoke(root, operation, resource_id, **args):
     result_sources = None
     effect_started = False
     disposable = None
+    pinned = None
     stopped = current_stop() or (lambda: False)
     started = time.monotonic()
 
@@ -2040,7 +2049,6 @@ def _invoke(root, operation, resource_id, **args):
                 timeout = args.get("timeout")
                 launch_start = time.monotonic()
                 cutoff = benchmark_deadline(W.P.data_root() / "runs" / thread["id"], source.get("role"))
-                effect_started = True
                 material_hooks = {}
                 if not capture_changes and check_scope:
                     material_hooks['workspace_scope'] = check_scope
@@ -2073,20 +2081,40 @@ def _invoke(root, operation, resource_id, **args):
                         context_resource(root, resource_id, "write")
                     if not capture_changes and check_environment() != environment:
                         raise W.Problem("sandbox_runtime", "检查准备期间运行时或依赖版本已变化，未启动命令", 409)
+                    if pinned is not None:
+                        pinned.verify_for_check()
                 try:
+                    # Once the check owns its inputs, it can outlive edits to the task view.
+                    if (background and background.uses_task_view and project_view is not None
+                            and not capture_changes and not includes_record(args)):
+                        try:
+                            pinned = project_view.pin_for_check()
+                        except W.Problem as error:
+                            if error.code != 'check_source_unobserved':
+                                raise
+                        if pinned is not None and not state.get('folderObservation'):
+                            # An empty Git overlay is identified by the checkout revision.
+                            # Recheck it after the source watch is in place.
+                            if project_task_view.check_state(ws, project_view)['revision'] != state['revision']:
+                                raise W.Problem('check_source_changed', '检查准备期间项目版本已变化，未启动命令', 409)
+                            pinned.verify_for_check()
+                    tested_stage = project_view.revision() if project_view is not None else None
                     # 普通检查释放工程写锁后在隔离环境运行；源版本由启动/退出时的观察继续核对。
                     if not capture_changes:
                         writer_lock.release()
+                    if pinned is not None:
+                        background.uses_task_view = False
+                        release_action()
+                    effect_started = True
                     with W.git_observation.phase('preparation'):
                         if source.get('nativeExecutor') and not capture_changes:
                             material_hooks['separate_output'] = True
                         if project_view is not None and writable_copy and not capture_changes:
-                            disposable = project_task_view.disposable(project_view)
-                        tested_stage = project_view.revision() if project_view is not None else None
+                            disposable = project_task_view.disposable(pinned or project_view)
                         process = W.launch(ws, argv, source=source, operation_id=op["id"],
                                            check=authorize_check, start_deadline=cutoff,
                                            force_isolated=project_view is not None or not capture_changes,
-                                           project_view=disposable or project_view, expected_revision=state["revision"],
+                                            project_view=disposable or pinned or project_view, expected_revision=state["revision"],
                                            include_project_record=includes_record(args) if project_view is not None else False,
                                            working_directory=args['directory'],
                                            **material_hooks)
@@ -2095,7 +2123,7 @@ def _invoke(root, operation, resource_id, **args):
                 except W.Problem as error:
                     # The runtime check happens while preparing the sandbox, before spawning.
                     if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime",
-                                      "verification_retire_failed"}:
+                                      "verification_retire_failed", "check_source_changed"}:
                         effect_started = False
                     raise
                 launched = time.monotonic()
@@ -2145,18 +2173,30 @@ def _invoke(root, operation, resource_id, **args):
                 cancelled = cancelled or bool(process.get('stopRequested')) or bool(background and background.cancel.is_set())
                 timed_out = timed_out or cutoff is not None and process.get("exitCode") == 124 and stopped()
                 result["projectRevisionAfter"] = None
+                pin_changed = False
                 if not cancelled:
                     try:
                         with W.git_observation.phase('after_exit'):
+                            live_view = project_view
+                            if pinned is not None:
+                                live_view = project_task_view.for_run(thread['id'], source['runId'], resource_id)
                             result["projectRevisionAfter"] = W.selected_check_revision(
-                                project_task_view.check_state(ws, project_view), W.record_revision(state["revision"]))
+                                project_task_view.check_state(ws, live_view), W.record_revision(state["revision"]))
+                            if pinned is not None:
+                                pinned.verify_for_check()
                     except W.Problem as error:
-                        if error.code != 'cancelled' or not stopped():
+                        if pinned is not None and error.code == 'check_source_changed':
+                            pin_changed = True
+                        elif error.code == 'cancelled' and stopped():
+                            cancelled = True
+                        else:
                             raise
-                        cancelled = True
                 # 版本变化及未确认终态优先于超时/取消和退出码；passed 是命令层事实，测试与验收另记。
+                matches_current = state['revision'] == result['projectRevisionAfter']
+                source_changed = pin_changed if pinned is not None else (
+                    not matches_current and not (project_view and capture_changes))
                 verification = (
-                    "stale" if not cancelled and state["revision"] != result["projectRevisionAfter"] and not (project_view and capture_changes) else
+                    "stale" if not cancelled and source_changed else
                     "unknown" if process["state"] == "unknown" else
                     "timed_out" if timed_out else
                     "cancelled" if cancelled else
@@ -2164,6 +2204,13 @@ def _invoke(root, operation, resource_id, **args):
                     "failed"
                 )
                 result["verification"] = dict(status=verification, revision=state["revision"])
+                tested_after = result['projectRevisionAfter']
+                if pinned is not None:
+                    tested_after = None if pin_changed or cancelled else state['revision']
+                    result["verification"]['pinned'] = True
+                    if pin_changed:
+                        result["verification"]['reason'] = 'check_source_changed'
+                    result['matchesCurrentRevision'] = matches_current and not (pin_changed or cancelled)
                 result["environment"] = environment
                 result['diagnostics'] = check_diagnostics(result)
                 if scenario_identity:
@@ -2221,7 +2268,7 @@ def _invoke(root, operation, resource_id, **args):
                     result['execution'] = dict(executed=True, processId=process['id'],
                         state=process['state'], exitCode=process.get('exitCode'),
                         timedOut=timed_out, cancelled=cancelled,
-                        sourceRevision=state['revision'], sourceRevisionAfter=result['projectRevisionAfter'])
+                        sourceRevision=state['revision'], sourceRevisionAfter=tested_after)
                     result['summary'] = ('命令状态 '+process['state']+'（退出码 '+str(process.get('exitCode'))+
                         '）。检查判定 '+verification+'，测试报告 '+report['state']+'。')
                     from .tool_results import command_summary
@@ -2238,10 +2285,15 @@ def _invoke(root, operation, resource_id, **args):
                 if disposable and disposable.changes():
                     result['disposableChanges'] = list(disposable.changes())[:50]
                     report = dict(state='modified_test_copy')
-                project_task_view.note_check(project_view, process['id'], report,
-                                            passed=result['verification']['status'] == 'passed', check_key=result['checkKey'],
-                                            revision=tested_stage, exit_code=process.get('exitCode'), diagnostics=result['diagnostics'],
-                                            acceptance=True)
+                with project_task_view.action_gate(resource_id) if pinned is not None else nullcontext():
+                    live_view = (project_task_view.for_run(thread['id'], source['runId'], resource_id)
+                                 if pinned is not None else project_view)
+                    project_task_view.note_check(live_view, process['id'], report,
+                                                 passed=result['verification']['status'] == 'passed', check_key=result['checkKey'],
+                                                 revision=tested_stage, exit_code=process.get('exitCode'), diagnostics=result['diagnostics'],
+                                                 acceptance=True, pinned=pinned is not None,
+                                                 started=op['started'] if pinned is not None else None,
+                                                 matches_current=result.get('matchesCurrentRevision', True))
             finalize_start = time.monotonic()
             if history_id:
                 outcome = result.get("state", result.get("process", {}).get("state"))
@@ -2309,6 +2361,8 @@ def _invoke(root, operation, resource_id, **args):
                     result['execution'] = dict(executed=False, state=state, exitCode=None)
                 elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed"}:
                     result['execution'] = dict(executed=False, state=state, exitCode=None)
+            if operation == "check" and result["code"] == "check_source_changed":
+                result["verification"] = dict(status="stale", revision=op["beforeRevision"], reason=result["code"])
             if operation == "check" and result["code"] in {"sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime", "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full", "verification_retire_failed"}:
                 result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
             if history_id:
@@ -2344,8 +2398,13 @@ def _invoke(root, operation, resource_id, **args):
             finish(thread["id"], op["id"], state, result)
         return result
     finally:
-        if disposable and not disposable.record.get('mounts'):
-            disposable.discard()
+        if disposable is None or not disposable.record.get('mounts'):
+            try:
+                if disposable is not None:
+                    disposable.discard()
+            finally:
+                if pinned is not None and not pinned.record.get('mounts'):
+                    pinned.discard()
 
 
 def finish(ident, oid, state, result, *, only_running=False):
