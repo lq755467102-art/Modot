@@ -3,9 +3,13 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from loop import evidence, workbench as W
 from loop.session import Session
@@ -107,3 +111,7 @@ class DriverReceiptTests(ConversationFixture, unittest.TestCase):
         with self.assertRaises(W.Problem) as refused:
             self.page("run_project_shell", {"ok": False, "code": "project_driver_missing"}, denied=True)
         self.assertEqual(refused.exception.status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,8 +44,14 @@ class OfficialWorkerExamples(ConversationFixture, TestCase):
 
         with (patch.object(models, 'path', return_value=self.root / 'models.json'),
               patch.object(models, '_creds', return_value={}),
-              patch.dict(os.environ, {'HARNESS_VISION_API_KEY': '', 'HARNESS_VISION_MODEL': '',
-                                      'HARNESS_VISION_BASE_URL': ''})):
+              patch.dict(os.environ, {
+                  'HARNESS_BASE_URL': '',
+                  'HARNESS_API_KEY': '',
+                  'HARNESS_MODEL': '',
+                  'HARNESS_VISION_BASE_URL': '',
+                  'HARNESS_VISION_API_KEY': '',
+                  'HARNESS_VISION_MODEL': '',
+              })):
             initial = preset()
             self.assertFalse(initial['enabled'])
             self.assertEqual(initial['modelState'], 'worker_model_missing')

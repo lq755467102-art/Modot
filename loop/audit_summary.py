@@ -62,10 +62,15 @@ def title(action):
         return "安装 GitHub 插件"
     if tool == "read_project_resource":
         kind = (action.get("impact") or {}).get("readKind")
+        mode = (action.get("videoDelivery") or {}).get("mode")
+        if mode == "native_video":
+            return "视频引用已送入模型"
+        if mode == "local_frames":
+            return "本机抽帧已送入模型"
         if label := {"directory": "列出目录", "text": "读取文件正文",
                      "document_locations": "列出文档位置",
                      "table": "读取表格行", "table_sheets": "列出工作表",
-                     "video_metadata": "查看视频信息",
+                     "video_metadata": "查看视频信息", "video_reference": "定位视频片段",
                      "video_frames": "视频画面已送入模型" if action.get("imageDelivery") else "读取视频画面",
                      "image": "图片已送入模型" if action.get("imageDelivery") else "读取图片"}.get(kind):
             return label

@@ -9,7 +9,7 @@ import type {PluginLogin} from './usePluginLogin';
 import {CatalogSkillDetail} from './CatalogSkillDetail';
 import {contributions, localSkill, packageCategoryLabels, packageKinds, packageSkill, packageStatus, sameInstallation, skillSourceLabel, useInstalledPackages, useLocalSkills, type CatalogPackage, type CatalogSkill} from './extensionCatalog';
 import {useUiLanguage} from './UiLanguage';
-import {LegacyManagementPane} from './LegacyManagementPane';
+import {SkillToolsPane} from './SkillToolsPane';
 import {MemoryProviderControl} from './MemoryProviderControl';
 import type {ToolHandoff} from './ToolHandoff';
 import {UiIcon} from './UiIcon';
@@ -85,7 +85,7 @@ export default function PluginManagementShell({visible, request, conversationId,
   const {t} = useUiLanguage();
   const [view, setView] = useState<View>(request?.target ?? {page:'packages'});
   const [navOpen, setNavOpen] = useState(false);
-  const [toolsVisited, setToolsVisited] = useState(false);
+  const [toolsVisited, setToolsVisited] = useState(request?.target.page === 'tools');
   const [packageSearch, setPackageSearch] = useState('');
   const [skillSearch, setSkillSearch] = useState('');
   const [kind, setKind] = useState('全部');
@@ -279,11 +279,13 @@ export default function PluginManagementShell({visible, request, conversationId,
         {((view.page === 'package' && !pkg) || (view.page === 'skill' && !skill)) && complete && <p role="status">此项的来源或版本已经变化，请返回目录重新选择。</p>}
         {view.page === 'memory' && <>{stack.current.length > 0 && backButton}<MemoryProviderControl visible={visible} heading={heading(titles.memory)}/></>}
         {view.page === 'applications' && <>{heading(titles.applications)}{readStatus}{visible&&units()}
-          <section><h2>导入与连接</h2><button data-catalog-key="open-tools" onClick={() => go({page:'tools'})}>技能导入与外部工具</button></section></>}
+          <section><h2>{t('导入与连接')}</h2><button data-catalog-key="open-tools" onClick={() => go({page:'tools'})}>{t('技能导入与外部工具')}</button></section></>}
         {login.message && <p role="status">{login.message}</p>}
       </div>
-      {toolsVisited && <div className="catalog-tools" hidden={view.page !== 'tools'}>{backButton}{heading(titles.tools)}
-        <LegacyManagementPane section="skills" embedded open={visible && view.page === 'tools' && !navOpen} theme={theme} onClose={back}/></div>}
+      {toolsVisited && <div className="catalog-tools" hidden={view.page !== 'tools'}>
+        <button type="button" className="catalog-back" onClick={back}><UiIcon name="back"/>{t('返回应用与工具')}</button>
+        {heading(t('技能导入与外部工具'))}
+        <SkillToolsPane active={visible && view.page === 'tools' && !navOpen}/></div>}
     </div>
     {replacement && <ReplacePackageDialog pkg={replacement} visible={visible}
       ready={catalog.complete && catalog.packages.some(item => sameInstallation(item, replacement))}

@@ -358,6 +358,8 @@ def snapshot(ident):
         dict(item, kind="attachment", permission="none", status="revoked")
         for item in thread.get("revokedAttachments", [])
     ]
+    from . import attachment_references
+
     for r in selected["resources"]:
         if r["permission"] != "read":
             unavailable.append(
@@ -370,6 +372,7 @@ def snapshot(ident):
                 }
             )
             continue
+        reference = attachment_references.describe(r) if attachment_references.is_reference(r) else None
         resources.append(
             {
                 "id": r["id"],
@@ -381,6 +384,9 @@ def snapshot(ident):
                 "write": r["id"] == checkout_id or r.get("write", False),
                 "execute": r["id"] == checkout_id or r.get("execute", False),
                 **({"mime": r["mime"]} if "mime" in r else {}),
+                **({"copiedFrom": r["copiedFrom"]} if "copiedFrom" in r else {}),
+                **({"storage": reference["storage"], "bytes": r["bytes"],
+                    "availability": reference["availability"]} if reference else {}),
             }
         )
     value = {
@@ -446,8 +452,20 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
             + json.dumps(value["unavailable"], ensure_ascii=False)
             + "\n这些记录只说明访问权限。先从当前消息及紧邻的公开对话确定指代对象，"
               "仅当用户问及这些资料时才说明当前不可读取。历史操作完成不代表现在仍可读取。"))
-    inline_images = {item["id"] for item in selected if item["mime"].startswith("image/")}
-    tool_resources = [item for item in value["resources"] if item["id"] not in inline_images]
+    from . import attachment_references, image_evidence
+
+    inline_images = {item["id"] for item in selected if item["mime"] in image_evidence.SUPPORTED_MIMES}
+    tool_resources = []
+    for item in value["resources"]:
+        if item["id"] in inline_images:
+            continue
+        if attachment_references.is_reference(item):
+            item = {key: field for key, field in item.items() if key != "path"}
+            if item["availability"] != "available":
+                parts.append(("resources", "\n本地引用「%s」的原文件已移动、变化或不可访问。"
+                              "读取时提示用户重新定位或拖入文件。此状态与旧读取回执无关。" % item["name"]))
+                continue
+        tool_resources.append(item)
     if tool_resources:
         parts.append((
             "resources",
@@ -500,8 +518,7 @@ def display_input(directory, prepared, *, with_parts=False, with_attachments=Fal
     return value["text"], parts
 
 
-def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
-                  image_only=False, view=None, text_page=None, stopped=None):
+def _read_scope(conversation_id, resource_id):
     t = conversation(conversation_id)
     from .subtasks import validate_child
     validate_child(conversation_id, resource_id)
@@ -518,12 +535,39 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
     ):
         raise W.Problem("resource_denied", "此资料不在本轮可读取范围内", 403)
     root = Path(r["path"])
-    if not io_path(root).is_dir() or str(resolve_path(root)) != r["path"]:
+    from . import attachment_references
+
+    if attachment_references.is_reference(r) or attachment_references.is_streamed_copy(r):
+        attachment_references.verify(r)
+    elif not io_path(root).is_dir() or str(resolve_path(root)) != r["path"]:
         raise W.Problem("resource_moved", "资料目录已移动或链接目标变化", 409)
+    return t, snap, r, root
+
+
+def _read_document(ident, item, locator, offset):
+    from . import documents
+
+    result = documents.read(ident, item, locator, offset)
+    _, _, current, _ = _read_scope(ident, item["id"])
+    if current.get("hash") != item.get("hash"):
+        raise W.Problem("resource_denied", "此附件已不在本轮可读取范围内", 403)
+    if "sheets" in result:
+        if "text" in result:
+            return dict(result, readKind="table", summary="读取表格行")
+        return dict(result, readKind="table_sheets", summary="列出工作表")
+    if "text" in result:
+        return dict(result, readKind="text", summary="读取文件正文")
+    return dict(result, readKind="document_locations", summary="列出文档位置")
+
+
+def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
+                  image_only=False, view=None, text_page=None, stopped=None, defer_video=False):
+    t, snap, r, root = _read_scope(conversation_id, resource_id)
     w = {"path": r["path"]}
-    from . import documents, image_evidence, project_image_view, video_frames
+    from . import attachment_references, documents, image_evidence, project_image_view, video_frames
 
     attachment = r["kind"] == "attachment"
+    reference = attachment_references.is_reference(r)
     is_video = attachment and r.get("mime") in video_frames.FORMAT_BY_MIME
     if video is not None and not is_video:
         raise W.Problem("unsupported_video", "只能对 MP4 或 WebM 附件指定抽帧范围")
@@ -531,6 +575,39 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
         path = r["file"]
     if not isinstance(path, str):
         raise W.Problem("invalid_path", "请提供文件相对路径，或用「.」列出目录")
+    if reference:
+        if r["mime"] in documents.FORMAT_BY_MIME and not image_only and view is None:
+            return _read_document(conversation_id, r, path, offset)
+        if Path(path) != Path(r["file"]):
+            raise W.Problem("attachment_file_mismatch", "此本地引用仅允许读取选择的原文件。", 403)
+        if r["mime"] in image_evidence.SUPPORTED_MIMES:
+            if view is None:
+                image = image_evidence.read_streamed(r)
+                _read_scope(conversation_id, resource_id)
+                return dict(ok=True, image=image, readKind="image", summary="读取图片")
+            from . import parser_process
+
+            with parser_process.open_attachment(r) as stream:
+                image = project_image_view.read(root / r["file"], view, opened=stream)
+            _read_scope(conversation_id, resource_id)
+            image["source"] = dict(resourceId=resource_id, root=r["path"], originalHash=r["hash"])
+            return dict(ok=True, image=image, readKind="image", summary="生成资料视图",
+                        sourceSha256=image["sourceHash"], view=image["view"])
+        if image_only or view is not None:
+            raise W.Problem("image_invalid", "请选择 PNG、JPEG、WebP 或静态 GIF 图片", 415)
+        if is_video:
+            if offset:
+                raise W.Problem("invalid_cursor", "视频按时间定位，不使用文字偏移")
+            candidate = root / r["file"]
+            if defer_video and video is not None:
+                from .video_inputs import deferred_read
+
+                if (deferred := deferred_read(conversation_id, r, candidate, video)) is not None:
+                    return deferred
+            return video_frames.read(conversation_id, r, candidate, video)
+        result = attachment_references.read(r, offset)
+        _read_scope(conversation_id, resource_id)
+        return result
     candidate = W.file_path(w, path) if attachment else W.agent_file_path(w, path)
     from . import project_task_view
     staged = project_task_view.lookup(conversation_id, resource_id) if r['kind'] == 'code' else None
@@ -551,17 +628,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
     if image_only and view is None and (not is_image or native.is_dir()):
         raise W.Problem("image_invalid", "请选择 PNG、JPEG、WebP 或静态 GIF 图片", 415)
     if r.get("mime") in documents.FORMAT_BY_MIME:
-        result = documents.read(r, path, offset)
-        current = next((item for item in scope(conversation_id)["resources"] if item["id"] == resource_id), None)
-        if not current or current.get("permission") != "read" or current.get("hash") != r.get("hash"):
-            raise W.Problem("resource_denied", "此附件已不在本轮可读取范围内", 403)
-        if "sheets" in result:
-            if "text" in result:
-                return dict(result, readKind="table", summary="读取表格行")
-            return dict(result, readKind="table_sheets", summary="列出工作表")
-        if "text" in result:
-            return dict(result, readKind="text", summary="读取文件正文")
-        return dict(result, readKind="document_locations", summary="列出文档位置")
+        return _read_document(conversation_id, r, path, offset)
     if attachment and (Path(path) != Path(r["file"]) or candidate != root / r["file"]):
         raise W.Problem("attachment_file_mismatch", "此附件引用仅允许读取原文件", 403)
     from . import baseline
@@ -576,6 +643,12 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
     if is_video:
         if offset:
             raise W.Problem("invalid_cursor", "视频按时间定位，不使用文字偏移")
+        if defer_video and video is not None:
+            from .video_inputs import deferred_read
+
+            deferred = deferred_read(conversation_id, r, candidate, video)
+            if deferred is not None:
+                return deferred
         return video_frames.read(conversation_id, r, candidate, video)
     if native.is_dir():
         if text_page and "cursor" in text_page:
@@ -597,13 +670,19 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
         if snap and not any(item["id"] == resource_id and item["path"] == r["path"] for item in snap["resources"]):
             raise W.Problem("resource_denied", "图片不在本轮读取范围内", 403)
         try:
-            if view is None:
+            if attachment_references.is_streamed_copy(r):
+                if view is not None:
+                    raise W.Problem("view_invalid", "请先读取此附件的图像，再指定需要单独查看的位置。", 409)
+                image = image_evidence.read_streamed(r)
+            elif view is None:
                 image = image_evidence.read(native, limit=2 * 1024 * 1024, expected_hash=r.get("hash"), logical_path=logical)
             else:
                 image = project_image_view.read(native, view, expected_hash=r.get("hash"), logical_path=logical)
         except OSError as error:
             raise W.Problem("image_missing", "无法读取图片文件", 404) from error
         image["source"] = dict(resourceId=resource_id, root=r["path"])
+        if attachment_references.is_streamed_copy(r):
+            image["source"]["originalHash"] = r["hash"]
         if view is not None:
             image["source"]["originalHash"] = image["sourceHash"]
             return dict(ok=True, image=image, readKind="image", summary="生成资料视图",
@@ -617,6 +696,8 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
         if r["kind"] == "code" and text_page is not None and (
                 "cursor" in text_page or native.is_file() and native.stat().st_size > W.LIMIT):
             from . import project_text
+            from .subtasks import validate_child
+
             if snap and not any(item["id"] == resource_id and item["path"] == r["path"]
                                 and item.get("permission") == "read" for item in snap["resources"]):
                 raise W.Problem("resource_denied", "代码文件不在本轮已授权范围内", 403)
@@ -645,6 +726,10 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
 
                 record_source(result, conversation_id, t.get("projectId"), r, relative)
     else:
+        if attachment_references.is_streamed_copy(r):
+            result = attachment_references.read(r, offset)
+            _read_scope(conversation_id, resource_id)
+            return result
         result = W.file_read(w, path)
         if result["revision"] != r["hash"]:
             raise W.Problem("resource_changed", "导入资料已发生变化，请重新导入", 409)
@@ -707,9 +792,10 @@ def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=N
         w = data["workspaces"].get(t["workspaceId"], {})
         if t.get("projectless") and Path(w.get("path", "")).resolve() == root:
             try:
-                from .tools import current_stop
+                from .tools import current_call, current_stop
                 result = read_resource(t["id"], resource_id, path, offset, confirm=True, video=video,
-                                       text_page=dict(offset=offset), stopped=current_stop())
+                                       text_page=dict(offset=offset), stopped=current_stop(),
+                                       defer_video=bool((current_call() or {}).get("nativeVideo")))
                 if result.get("readMode") == "stream":
                     return dict(result, ok=True)
                 if "text" in result and any(r["id"] == resource_id and r["kind"] == "code"

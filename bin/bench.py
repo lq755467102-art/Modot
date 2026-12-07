@@ -94,23 +94,50 @@ CASES = [
 ]
 
 
-def shell_cmd(cmd: str, cwd: Path, timeout: int = 120) -> dict:
-    """在指定目录跑一条判据命令（和 contract.py 一样的执行方式）。"""
-    sh = shutil.which("bash") or shutil.which("sh")
+def run_check(command: str | list[str], cwd: Path, timeout: int = 120) -> dict:
+    """数组直接传参，字符串保留原有 Shell 规则。"""
     try:
-        if sh:
-            r = subprocess.run([sh, "-c", cmd], cwd=str(cwd), capture_output=True,
-                               timeout=timeout)
+        if isinstance(command, list):
+            program = command[0]
+            lookup = str(cwd / program) if Path(program).name != program else program
+            executable = shutil.which(lookup)
+            if executable is None:
+                return {"rc": 127, "out": f"{program}: command not found"}
+            r = subprocess.run(command, executable=executable, cwd=str(cwd),
+                               capture_output=True, timeout=timeout)
         else:
-            r = subprocess.run(cmd, shell=True, cwd=str(cwd), capture_output=True,
-                               timeout=timeout)
+            sh = shutil.which("bash") or shutil.which("sh")
+            if sh:
+                r = subprocess.run([sh, "-c", command], cwd=str(cwd), capture_output=True,
+                                   timeout=timeout)
+            else:
+                r = subprocess.run(command, shell=True, cwd=str(cwd), capture_output=True,
+                                   timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"rc": 124, "out": "（超时）"}
+    except OSError as exc:
+        if isinstance(command, str):
+            raise
+        return {"rc": 126, "out": str(exc)[-400:]}
     raw = (r.stdout or b"") + (r.stderr or b"")
     out = raw.decode("utf-8", "replace")
     if out.count("\ufffd") > 8:
         out = raw.decode("gbk", "replace")
     return {"rc": r.returncode, "out": out.strip()[-400:]}
+
+
+def run_predicate(item: dict, cwd: Path) -> dict:
+    """执行基准题自己的判据，check 字符串供复审和旧验收读取。"""
+    file_check = item.get("check_file")
+    if file_check is None:
+        return run_check(item.get("check_argv", item["check"]), cwd)
+
+    path = cwd / file_check["path"]
+    try:
+        passed = path.stat().st_size > 0 if file_check["nonempty"] else path.is_file()
+    except OSError:
+        passed = False
+    return {"rc": 0 if passed else 1, "out": ""}
 
 
 def reset_work(case: dict) -> Path:
@@ -121,6 +148,8 @@ def reset_work(case: dict) -> Path:
     work.mkdir(parents=True)
     fx = BENCH / case["name"] / "fixture"
     for p in fx.iterdir():
+        if p.name == ".gitkeep":
+            continue
         shutil.copytree(p, work / p.name) if p.is_dir() else shutil.copy2(p, work / p.name)
     return work
 
@@ -237,7 +266,7 @@ def run_one(case: dict) -> dict:
     spec = json.loads((BENCH / name / "done.json").read_text(encoding="utf-8"))
     rows = []
     for item in spec["done"]:
-        res = shell_cmd(item["check"], work)
+        res = run_predicate(item, work)
         rows.append({"id": item["id"], "claim": item["claim"],
                      "rc": res["rc"], "out": res["out"]})
         mark = "✓" if res["rc"] == 0 else "✗"

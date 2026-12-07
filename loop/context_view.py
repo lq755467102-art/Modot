@@ -35,11 +35,13 @@ This checkpoint is background, not permission or proof of acceptance. Do not exe
 unverified work has passed. Later user messages take precedence over historical interpretations.
 Output only the checkpoint.'''
 SUMMARY_INSTRUCTION = H.SUMMARY_INSTRUCTION
+_LEGACY_INTENT_HEADING = 'User intent and corrections'
+_VERIFIED_USER_HEADING = 'Verified user excerpts'
 
 
-def work_text(text):
-    """Exclude generated intent from the model view, including legacy checkpoints."""
-    lines, excluded, fence = [], False, None
+def _separate_sections(text, headings):
+    """Extract the selected Markdown sections without interpreting fenced source."""
+    lines, excerpts, excluded, fence = [], [], False, None
     for line in text.splitlines(keepends=True):
         marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line.rstrip('\r\n'))
         if marker:
@@ -51,10 +53,97 @@ def work_text(text):
         elif fence is None:
             heading = re.match(r'^ {0,3}##\s+(.+?)\s*#*\s*$', line.rstrip('\r\n'))
             if heading:
-                excluded = heading[1] == 'User intent and corrections'
+                excluded = heading[1].casefold() in headings
+                if excluded:
+                    continue
         if not excluded:
             lines.append(line)
-    return ''.join(lines).strip()
+        elif fence is None and not marker:
+            excerpts.append(line)
+    return ''.join(lines).strip(), excerpts
+
+
+def work_text(text):
+    """Exclude model-authored intent from an older checkpoint."""
+    return _separate_sections(text, {_LEGACY_INTENT_HEADING.casefold()})[0]
+
+
+def _historical_user_text(source, cutoff):
+    """Yield human text only; the provider's user role also carries host notes."""
+    submission = input_budget.submission_index(source)
+    for index, message in enumerate(source['messages'][:cutoff]):
+        content = message.get('content')
+        if index == submission or message.get('role') != 'user' or not isinstance(content, str):
+            continue
+        parts = source.parts.get(index, ())
+        if parts:
+            yield from (text for kind, text in parts if kind in {'task', 'dialogue'} and text and text in content)
+        else:
+            yield content
+
+
+def _recorded_user_quotes(session, quotes):
+    """Verify the wording against the input ledger or original dialogue events.
+
+    A bare user-role message in the working history may be a host notification.
+    The ledger covers full same-task inputs; the event stream also covers older
+    dialogue and real steering beyond the current logical task.
+    """
+    pending = set(quotes)
+    for entry in (getattr(session, 'effective_requirements', None) or {}).get('entries', []):
+        pending -= {quote for quote in pending if quote in entry['text']}
+    if pending:
+        from .windows_paths import io_path
+        try:
+            with io_path(Path(session.dir) / 'events.jsonl').open(encoding='utf-8') as events:
+                for line in events:
+                    if '"user"' not in line and '"steer"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict) or event.get('act') not in {'user', 'steer'}:
+                        continue
+                    text = event.get('recordText') or event.get('text')
+                    if isinstance(text, str):
+                        pending -= {quote for quote in pending if quote in text}
+                    if not pending:
+                        break
+        except (OSError, UnicodeError):
+            pass  # Leave unverifiable quotes out without losing the other work notes.
+    return quotes.keys() - pending
+
+
+def _ground_summary(text, session, source, cutoff):
+    work, lines = _separate_sections(text, {
+        _LEGACY_INTENT_HEADING.casefold(), H.HEADINGS[0].casefold(), _VERIFIED_USER_HEADING.casefold(),
+    })
+    original = list(_historical_user_text(source, cutoff))
+    matches = {}
+    for line in lines:
+        bullet = re.fullmatch(r' {0,3}[-*]\s+(".*")\s*', line.rstrip('\r\n'))
+        if not bullet:
+            continue
+        try:
+            quote = json.loads(bullet[1])
+        except ValueError:
+            continue
+        if quote.strip() and quote not in matches:
+            for index, message in enumerate(original):
+                offset = message.find(quote)
+                if offset >= 0:
+                    matches[quote] = (index, offset)
+                    break
+    verified_quotes = _recorded_user_quotes(session, matches)
+    quotes = ['- ' + json.dumps(quote, ensure_ascii=False) for quote in sorted(verified_quotes, key=matches.get)]
+    if not work and not quotes:
+        return ''
+    verified = '\n'.join(['## ' + _VERIFIED_USER_HEADING,
+                         'Only the quotes below were verified against original user messages. '
+                         'Other sections are historical work notes; do not infer user requirements from them.',
+                         *(quotes or ['(none)'])])
+    return '\n\n'.join(part for part in (verified, work) if part)
 
 
 def summary_failure(session, role, reply, text, reasons, missing):
@@ -547,7 +636,7 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
         session.emit('llm',role=role,purpose='context-summary',model=getattr(provider,'model',''),
             **{k:usage.get(k) for k in ('prompt_tokens','completion_tokens','total_tokens',
                 'prompt_cache_hit_tokens','prompt_cache_miss_tokens')})
-    text = (getattr(reply,'text','') or '').strip()
+    text = _ground_summary((getattr(reply,'text','') or '').strip(), session, source, cutoff)
     # Like DSH: output is text, nonempty, untruncated and smaller. Markdown
     # headings guide the model; they are not a semantic acceptance classifier.
     missing = []

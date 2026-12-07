@@ -1,17 +1,17 @@
 """Native/legacy entry separation at real entry and tool seams; no model network."""
 import builtins
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import importlib.util
 import io
 import itertools
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 from loop import execution_policy as E
-from loop.native_entry import NativeEntry, selected
+from loop.native_entry import NativeEntry, draft_registry, selected
 from loop.provider import Interrupted, MockProvider, Msg
 from loop.session import Session
 from loop.tools import default_registry
@@ -23,11 +23,12 @@ FORBIDDEN = {'loop.legacy_entry', 'loop.scoped_roles', 'loop.role_coordination',
              'loop.delegations'}
 
 
-def guard_legacy_imports(name, globals=None, locals=None, fromlist=(), level=0):
+def guard_legacy_imports(name, globals=None, locals=None, fromlist=(), level=0, *, allow=()):
     module = importlib.util.resolve_name('.' * level + name, globals['__package__']) if level else name
     targets = {module, *(module + '.' + item for item in (fromlist or ()) if item != '*')}
-    if targets & FORBIDDEN:
-        raise AssertionError('native route imported a legacy role: ' + repr(targets & FORBIDDEN))
+    blocked = targets & (FORBIDDEN - set(allow))
+    if blocked:
+        raise AssertionError('native route imported a legacy role: ' + repr(blocked))
     return ORIGINAL_IMPORT(name, globals, locals, fromlist, level)
 
 
@@ -41,8 +42,8 @@ class NativeEntryTests(NativeToolsFixture):
         self.entry = NativeEntry(self.session, self.root, lambda: False)
         self.addCleanup(self.entry.close)
 
-    def prepare(self, messages=None, contract=None):
-        self.reg = default_registry(self.root)
+    def prepare(self, messages=None, contract=None, *, registry=None):
+        self.reg = registry if registry is not None else default_registry(self.root)
         return self.entry.prepare(self.reg, 'BASE', 'BASE', self.session.task_input,
                                   messages, 'Original requirement', [('task', 'Original requirement')], contract)
 
@@ -53,8 +54,10 @@ class NativeEntryTests(NativeToolsFixture):
             self.assertTrue(selected(config))
             self.assertEqual(config['contextLimit'], 131072)
         self.assertTrue(selected(dict(E.defaults(), subtaskId='a'*32)))
+        self.assertTrue(selected(dict(E.defaults(), purpose='delegation_draft')))
         for config in (None, dict(E.defaults(), crew='l1'),
-                       dict(E.defaults(), purpose='delegation_draft')):
+                       dict(E.defaults(), crew='l4', delegationId='a' * 32),
+                       dict(E.defaults(), crew='l4', purpose='delegation_draft')):
             self.assertFalse(selected(config))
 
     def test_actual_native_install_and_final_reply_without_legacy_imports(self):
@@ -62,6 +65,7 @@ class NativeEntryTests(NativeToolsFixture):
         with patch('builtins.__import__', side_effect=guard_legacy_imports):
             system, fragments, task, parts = self.prepare()
             self.assertEqual(exposed(self.reg), CORE)
+            self.assertIsNone(self.reg.get('propose_delegation'))
             result = self.entry.run('Original requirement', provider, self.reg,
                 lambda: dict(ok=False, why='not verified'), session=self.session,
                 system=system, system_fragments=fragments, max_turns=0,
@@ -71,6 +75,80 @@ class NativeEntryTests(NativeToolsFixture):
         self.assertEqual(result['final'], 'Result and unverified scope.')
         self.assertEqual(provider.i, 1)
         self.assertFalse(result.get('verify', {}).get('ok'))
+
+    def test_ordinary_l0_hides_predeclared_draft_proposal(self):
+        registry = default_registry(self.root, delegation_tools=True)
+        self.assertIn('propose_delegation', exposed(registry))
+        self.prepare(registry=registry)
+        self.assertNotIn('propose_delegation', exposed(registry))
+
+    def test_confirmed_delegation_registers_progress_without_worker_dispatch(self):
+        self.assertIsNotNone(default_registry(self.root).get('create_subtask'))
+        self.session.continuous_delegation = True
+        registry = default_registry(self.root, delegation_tools=True, single_executor=True)
+        with patch('loop.worker_plugins.install') as install_workers:
+            self.prepare(registry=registry)
+        install_workers.assert_not_called()
+        self.assertIn('record_delegation_progress', exposed(registry))
+        self.assertNotIn('propose_delegation', exposed(registry))
+        self.assertIsNone(registry.get('create_subtask'))
+        self.assertIsNone(registry.get('delegate_plugin_worker'))
+        groups = registry.get('use_tool_group').parameters['properties']['group']['enum']
+        self.assertNotIn('subtasks', groups)
+
+    def test_native_draft_keeps_its_scoped_tools_and_finishes_without_execution_core(self):
+        entry = NativeEntry(self.session, self.root, lambda: False, drafting=True)
+        self.addCleanup(entry.close)
+        provider = MockProvider([dict(text='Draft scope clarified.', finish_reason='stop')])
+        draft_imports = partial(guard_legacy_imports, allow={'loop.delegations'})
+        with patch('builtins.__import__', side_effect=draft_imports):
+            registry = draft_registry(self.root)
+            system, fragments, task, parts = entry.prepare(
+                registry, 'BASE', 'BASE', self.session.task_input, None, 'Draft a proposal',
+                [('task', 'Draft a proposal')], self.fixture.root / 'not-a-draft-agreement',
+            )
+            self.assertEqual(exposed(registry), {
+                'ask_human', 'read_project_resource', 'read_project_activity', 'inspect_code',
+                'search_project_code', 'read_check_output', 'read_action_evidence',
+                'read_context_history', 'read_conversation_dialogue', 'read_memory_tree',
+                'read_code_history', 'run_project_check', 'propose_delegation',
+            })
+            self.assertIsNone(entry.core)
+            self.assertIn('待用户确认', system)
+            result = entry.run(task, provider, registry, lambda: dict(ok=True),
+                               session=self.session, system=system, system_fragments=fragments,
+                               task_message=Msg('user', task, context_parts=parts))
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['final'], 'Draft scope clarified.')
+        self.assertEqual(provider.i, 1)
+        entry.settle(dict(status='paused', turns=1, why='boundary stop'))
+        self.assertEqual(self.session.load()['status'], 'paused')
+        self.assertEqual(self.session.events()[-1]['act'], 'end')
+
+    def test_native_draft_checkpoint_stays_resumable_and_keeps_send_purpose(self):
+        import os
+        from loop import runtime
+
+        directory = self.fixture.root / 'runs' / self.session.dir.name
+        directory.mkdir(parents=True, exist_ok=True)
+        runtime.register(directory, os.getpid())
+        session = Session(directory)
+        draft = dict(E.defaults(), purpose='delegation_draft')
+        E.begin(session, draft, self.root, entry='native_l0')
+        messages = [Msg('user', 'Draft the scope').dump(), Msg('assistant', 'Scope recorded.').dump()]
+        session.save(status='paused', msgs=messages)
+        state = session.load()
+        config = E.checkpoint_config(session.dir, state)
+        self.assertEqual(config['entry'], 'native_l0')
+        self.assertTrue(E.native_draft_checkpoint(config))
+        self.assertTrue(E.draft_session(session.dir))
+        self.assertFalse(E.legacy_checkpoint(config))
+        self.assertTrue(E.legacy_checkpoint(draft))
+        self.assertEqual(E.for_send(session.dir.name, {'text': '继续'})['purpose'], 'delegation_draft')
+        self.assertEqual(E.for_send(session.dir.name,
+                                    {'text': '继续', 'purpose': 'execute'})['purpose'], 'execute')
+        self.assertEqual(E.for_send(session.dir.name, {'text': 'Explain a different module.'})['purpose'], 'execute')
+        self.assertEqual(session.load()['msgs'], messages)
 
     def test_managed_main_does_not_import_legacy_or_restore_its_wait(self):
         # Exercise bin/run-task itself, not just an entry adapter selected by a test.
@@ -165,54 +243,6 @@ class NativeEntryTests(NativeToolsFixture):
         self.assertEqual(state['msgs'], [m.dump() for m in messages])
         self.assertEqual(self.entry.interrupt_errors, (Interrupted,))
 
-
-class LegacyEntryTests(unittest.TestCase):
-    def entry(self, **overrides):
-        from loop.legacy_entry import LegacyEntry
-        args = SimpleNamespace(no_benni=False, plan_first=False, resume=True,
-                               say='', max_turns=0)
-        values = dict(args=args, session=Mock(run_id='run', dir=Path('fixed-session')), root=Path('.'), task='Original task',
-            task_input=dict(id='task', kind='resume'), config=dict(E.defaults(), crew='l4'),
-            previous=dict(status='paused', roleWait=dict(role='reviewer', agreementVersion='locked-version',
-                executorRun='previous-executor', receipts=[], plan='Retained plan'), final='Retained output'),
-            input_kind='resume', controller={'contract':{'version':'locked-version'}}, bound=True, stop=lambda: False, watch=lambda: False, live=None)
-        values.update(overrides)
-        return LegacyEntry(**values)
-
-    def test_delegation_reviewer_resume_keeps_executor_result_and_plan(self):
-        entry = self.entry()
-        self.assertTrue(entry.resume_review)
-        result = entry.resume_result([Msg('assistant', 'Retained output')])
-        self.assertEqual(result['final'], 'Retained output')
-        self.assertEqual(entry.session.review_executor_run, 'previous-executor')
-        entry.plan_text = entry.recovery['plan']
-        entry.save_role_stop('reviewer', 'paused', 'wait')
-        self.assertEqual(entry.session.save.call_args.kwargs['roleWait']['plan'], 'Retained plan')
-
-    def test_delegation_amendment_does_not_resume_review(self):
-        entry = self.entry(input_kind='amend')
-        self.assertFalse(entry.resume_review)
-        args = SimpleNamespace(no_benni=True, plan_first=False, resume=True,
-                               say='', max_turns=0)
-        self.assertFalse(self.entry(args=args).resume_review)
-
-    def test_delegation_planner_direction_stays_before_executor_followup(self):
-        args = SimpleNamespace(no_benni=True, plan_first=True, resume=True,
-                               say='New amendment', max_turns=0)
-        entry = self.entry(args=args, previous={}, input_kind='amend',
-                           config=dict(E.defaults(), crew='l4'),
-                           task_input=dict(id='task', kind='amend'))
-        followup = Msg('user', 'New amendment')
-        messages = [Msg('user', 'Original task'), followup]
-        with (patch('loop.legacy_entry._plan_first', return_value='Investigate existing API') as plan,
-              patch('loop.scoped_roles.check_handoff', return_value=[])):
-            system, task, parts = entry.prepare(Mock(), 'BASE', 'Original task',
-                [('task','Original task')], messages, followup, 'New amendment', None, None, [])
-        self.assertEqual(plan.call_count, 1)
-        self.assertEqual(system, 'BASE')
-        self.assertEqual(messages[-1], followup)
-        self.assertEqual(messages[-2].role, 'assistant')
-        self.assertIn('Investigate existing API', messages[-2].content)
 
 if __name__ == '__main__':
     unittest.main()

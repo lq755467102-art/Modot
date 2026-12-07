@@ -6,6 +6,7 @@ import re
 import stat
 
 from . import artifacts, evidence, workbench as W
+from .windows_paths import io_path
 
 DIRECTORY = ".harness-check"
 MAX_BYTES = 256 * 1024
@@ -80,7 +81,7 @@ def prepare(thread, args):
 
 
 def stage(target, data):
-    folder = target / DIRECTORY
+    folder = io_path(target / DIRECTORY)
     try:
         folder.mkdir()
     except FileExistsError:

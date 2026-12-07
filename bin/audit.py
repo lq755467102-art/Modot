@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import shlex
 import shutil
@@ -110,11 +111,32 @@ def _shell() -> str | None:
     return None
 
 
+def _run_system_shell(cmd: str) -> subprocess.CompletedProcess[bytes]:
+    if os.name != "nt":
+        shell = "/system/bin/sh" if hasattr(sys, "getandroidapilevel") else "/bin/sh"
+        return subprocess.run([shell, "-c", cmd], capture_output=True, timeout=TIMEOUT)
+
+    comspec = os.environ.get("ComSpec")
+    if not comspec:
+        comspec = os.path.join(os.environ.get("SystemRoot", ""), "System32", "cmd.exe")
+        if not os.path.isabs(comspec):
+            raise FileNotFoundError("shell not found: neither %ComSpec% nor %SystemRoot% is set")
+
+    startupinfo = subprocess.STARTUPINFO(
+        dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE,
+    )
+    # cmd.exe 自己解释 /c 后的原始文本，参数数组会额外转义其中的引号。
+    return subprocess.run(
+        f'{comspec} /c "{cmd}"', executable=comspec if os.path.isabs(comspec) else None,
+        startupinfo=startupinfo, capture_output=True, timeout=TIMEOUT,
+    )
+
+
 def run_cmd(cmd: str) -> dict:
     """跑一条复核命令。
 
     ★ 两个 Windows 坑，都踩过：
-      ① `shell=True` 在 Windows 用 cmd.exe，而 **cmd 不把单引号当引号**
+      ① Windows 回退用 cmd.exe，而 **cmd 不把单引号当引号**
         ⇒ `grep -nE '^\\s+(import|from) '` 会被拆成两条命令，报"不是内部或外部命令"。
         改用 bash 执行（本机就有 Git Bash），引号和管道才按作者的意思走。
       ② 输出编码：cmd/Git Bash 混着 GBK 和 UTF-8，固定用 UTF-8 解码会出乱码。
@@ -125,7 +147,7 @@ def run_cmd(cmd: str) -> dict:
         if sh:
             r = subprocess.run([sh, "-c", cmd], capture_output=True, timeout=TIMEOUT)
         else:
-            r = subprocess.run(cmd, shell=True, capture_output=True, timeout=TIMEOUT)
+            r = _run_system_shell(cmd)
     except subprocess.TimeoutExpired:
         return {"cmd": cmd, "rc": 124, "out": "（超时 %d 秒）" % TIMEOUT}
     raw = (r.stdout or b"") + (r.stderr or b"")

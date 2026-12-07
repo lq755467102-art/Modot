@@ -13,6 +13,8 @@ import json
 FACT_FIELDS = ('ok','error','code','needs_human','question','state','execution_state',
     'verification','diagnostics','revision','operationId','processId','execution','background','approvalRefs','memoryProvider','memoryWrite',
     '_harnessEvidence','_harnessProjection')
+_FALLBACK_FIELDS = (*FACT_FIELDS, "process", "exitCode", "rc", "executed", "executedThisCall",
+                    "path", "written", "edited", "summary")
 NATIVE_PAGE_POLICIES = dict.fromkeys(('search_project_code','inspect_code','read_project_resource'),'code')
 NATIVE_PAGE_POLICIES.update(read_task_requirements='requirements',read_action_evidence='formatted')
 NATIVE_PAGE_POLICIES.update(read_context_history='history',read_plugin_file='reference',read_plugin_skill='reference')
@@ -222,12 +224,47 @@ class Projection:
     metadata: dict
 
 
+def fallback_value(result, error, *, facts_only=False):
+    """Represent presentation loss separately from the observed execution."""
+    from .private_keys import clean
+
+    def json_value(value):
+        payload = json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+        return clean(json.loads(payload))
+
+    notice = dict(state="fallback", errorType=type(error).__name__,
+                  note="仅结果呈现失败，不等于工具未执行；核对已记录的执行状态，不要仅因呈现失败重放工具。")
+    if not facts_only:
+        try:
+            value = dict(result, _harnessProjection=notice) if isinstance(result, dict) else result
+            return json_value(value)
+        except (TypeError, ValueError, RecursionError):
+            pass
+    value = {"_harnessProjection": notice}
+    if isinstance(result, dict):
+        for key in _FALLBACK_FIELDS:
+            if key not in result or key == "_harnessProjection":
+                continue
+            try:
+                value[key] = json_value(result[key])
+            except (TypeError, ValueError, RecursionError):
+                continue
+    return value
+
+
 def project(tool, result, args=None):
     """Render once after execution; presentation failures never replay a tool."""
     from .private_keys import clean
-    result = clean(result)
+
     renderer=getattr(tool,'result_renderer',None) or legacy_json
     metadata=dict(version=1,renderer=getattr(renderer,'__name__','declared'),state='rendered')
+    try:
+        result = clean(result)
+    except RecursionError as error:
+        # A cyclic result cannot be redacted as a whole. Publish only facts
+        # that can be independently serialized and redacted.
+        metadata.update(state="fallback", errorType=type(error).__name__)
+        return Projection(fallback_value(result, error, facts_only=True), metadata)
     if getattr(tool,'result_renderer',None) is None:
         return Projection(result,metadata)  # Unmigrated callers retain their original JSON path.
     try:
@@ -263,22 +300,5 @@ def project(tool, result, args=None):
                         raise ValueError('projection changed process fact: '+key)
         return Projection(value,metadata)
     except Exception as error:
-        metadata.update(state='fallback',errorType=type(error).__name__)
-        value=deepcopy(result)
-        notice=dict(state='fallback',errorType=type(error).__name__,
-            note='仅结果呈现失败，不等于工具未执行；核对已记录的执行状态，不要仅因呈现失败重放工具。')
-        if isinstance(value,dict):
-            value['_harnessProjection']=notice
-        try:
-            # Existing legacy tools may return an opaque JSON leaf. Keep
-            # factual status fields and report presentation loss separately.
-            value=json.loads(json.dumps(value,ensure_ascii=False,allow_nan=False,default=str))
-        except (TypeError,ValueError,RecursionError):
-            value={'_harnessProjection':notice}
-            if isinstance(result,dict):
-                for key in ('ok','error','code','needs_human','execution_state','revision','operationId'):
-                    try:
-                        if key in result:
-                            value[key]=json.loads(json.dumps(result[key],allow_nan=False,default=str))
-                    except (TypeError,ValueError,RecursionError):pass
-        return Projection(value,metadata)
+        metadata.update(state="fallback", errorType=type(error).__name__)
+        return Projection(fallback_value(result, error), metadata)

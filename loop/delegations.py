@@ -1,7 +1,7 @@
-"""Managed L4: draft, human mandate, bounded rounds, then human judgement.
+"""Continuous delegation: confirm an agreement, then execute it through L0.
 
 The existing job/contract directory and mandate verifier remain the authority.
-Private rounds use the normal conversation runner and scoped three-role tools.
+Earlier locked agreements remain readable. They no longer authorize runs.
 Controller threads are owned by this backend only; restart never replays them.
 """
 
@@ -74,6 +74,17 @@ def save(value):
     atomic_json(directory(value["id"]) / "delegation.json", value)
 
 
+def execution_mode(value):
+    if not value.get("activeVersion"):
+        return "draft"
+    return "native_l0" if value.get("executionMode") == "native_l0" else "legacy_readonly"
+
+
+def require_writable(value):
+    if execution_mode(value) == "legacy_readonly":
+        raise W.Problem("delegation_retired", "旧约定只供查看，请新建约定并确认后再执行", 409)
+
+
 # 将用户约定归一为可锁定的目标、边界和验收项。
 # 使用 `projects.py` 核对选中资料和可执行范围。
 def spec_for(ident, spec):
@@ -123,7 +134,7 @@ def spec_for(ident, spec):
             not isinstance(item["text"], str)
             or not 1 <= len(item["text"]) <= 2000
             or not isinstance(item["kind"], str)
-            or item["kind"] not in {"manual", "code_check", "artifact_contains"}
+            or item["kind"] not in {"manual", "agent_check", "code_check", "artifact_contains"}
         ):
             raise W.Problem("invalid_criterion", "验收要求或类型无效")
         if item["kind"] == "code_check":
@@ -172,11 +183,14 @@ def create(ident, spec, actor="human"):
         raise W.Problem("readonly_question", "证据追问不能建立执行委托", 403)
     checked = spec_for(ident, spec)
     with W._lock:
+        thread = projects.conversation(ident)
         current = thread.get("activeDelegation")
-        if current and load(ident, current)["state"] not in {
+        prior = load(ident, current) if current else None
+        if prior and execution_mode(prior) != "legacy_readonly" and prior["state"] not in {
             "accepted",
             "returned",
             "cancelled",
+            "completed",
         }:
             raise W.Problem(
                 "existing_delegation", "此事项已有委托，请修改其待确认版本", 409
@@ -209,10 +223,11 @@ def create(ident, spec, actor="human"):
 
 
 # 在原委托修订上追加待确认版本，正在执行的原版本保留到用户确认。
-def propose(ident, jid, spec, expected, actor="human"):
+def propose(ident, jid, spec, expected, actor="human", draft_run_id=None):
     checked = spec_for(ident, spec)
     with FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
+        require_writable(value)
         if projects.conversation(ident).get("activeDelegation") != jid:
             raise W.Problem(
                 "target_changed", "当前委托已改变，旧编辑不能写入其他委托", 409
@@ -233,8 +248,14 @@ def propose(ident, jid, spec, expected, actor="human"):
     from .control import request_stop
 
     d = W.P.data_root() / "runs" / ident
-    if value.get("activeVersion") and RT.status(d)["active"]:
-        request_stop(d, why="有新的约定待用户确认", after_turn=True)
+    if value.get("activeVersion"):
+        runtime = RT.status(d)
+        if runtime["active"]:
+            from .execution_policy import checkpoint_config, native_draft_checkpoint
+            same_draft = bool(draft_run_id and runtime.get("run_id") == draft_run_id
+                              and native_draft_checkpoint(checkpoint_config(d, dict(run_id=draft_run_id))))
+            if not same_draft:
+                request_stop(d, why="有新的约定待用户确认", after_turn=True)
     return value
 
 
@@ -265,6 +286,7 @@ def active_spec(value):
 def lock(ident, jid, body):
     with W._lock, FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
+        require_writable(value)
         if projects.conversation(ident).get("activeDelegation") != jid:
             raise W.Problem("target_changed", "当前委托已改变，请重新核对", 409)
         if body.get("confirm") is not True:
@@ -284,13 +306,15 @@ def lock(ident, jid, body):
             raise W.Problem("reconcile_required", "先核对已登记轮次，再锁定新约定", 409)
         draft = next(v for v in value["versions"] if v["id"] == body["version"])
         checked = spec_for(ident, draft["spec"])
+        if any(c["kind"] == "manual" for c in checked["criteria"]):
+            raise W.Problem("legacy_criterion", "请先把旧人工验收项改为 Agent 自查或可直接核对的检查")
         if (
-            any(c["kind"] != "code_check" for c in checked["criteria"])
+            any(c["kind"] == "artifact_contains" for c in checked["criteria"])
             and body.get("acknowledgeWeakChecks") is not True
         ):
             raise W.Problem(
                 "acknowledgement",
-                "人工要求和文字片段检查不能证明语义质量，请明确知悉后锁定",
+                "文字片段检查不能证明语义质量，请明确知悉后锁定",
             )
         from .execution_policy import saved_config
 
@@ -305,7 +329,7 @@ def lock(ident, jid, body):
                 maxRounds=checked["maxRounds"], modelCalls=checked["modelCalls"]
             ),
             scopeRevision=scoped["revision"],
-            execution=dict(execution, crew="l4", purpose="execute", delegationId=jid),
+            execution=dict(execution, crew="l0", purpose="execute", delegationId=jid),
         )
         root = directory(jid)
         atomic_json(
@@ -313,7 +337,7 @@ def lock(ident, jid, body):
             dict(
                 id=jid,
                 managedConversation=ident,
-                crew="l4",
+                crew="l0",
                 cwd=W.workspace(projects.conversation(ident)["workspaceId"])["path"],
                 scope=[r["id"] for r in scoped["resources"]],
                 kind="task",
@@ -338,6 +362,7 @@ def lock(ident, jid, body):
             activeVersion=draft["id"],
             pendingVersion=None,
             state="ready",
+            executionMode="native_l0",
             stopRequested=False,
             revision=value["revision"] + 1,
         )
@@ -364,8 +389,9 @@ def synchronize(value):
             if (
                 recorded["runId"] != row["runId"]
                 or not isinstance(config, dict)
-                or config.get("crew") != "l4"
+                or config.get("crew") != ("l0" if execution_mode(value) == "native_l0" else "l4")
                 or config.get("delegationId") != value["id"]
+                or (config.get("crew") == "l0" and recorded.get("delegationVersion") != row["version"])
                 or config.get("modelCalls") != row["allocatedCalls"]
                 or type(recorded["usedCalls"]) is not int
                 or not 0 <= recorded["usedCalls"] <= row["allocatedCalls"]
@@ -442,9 +468,15 @@ def _round_call_limit(contract, budget):
 def authorize_config(config, ident):
     jid = config.get("delegationId")
     value = load(ident, jid)
+    require_writable(value)
     if value["state"] not in {"ready", "running", "paused", "blocked", "budget_stopped"}:
         raise W.Problem("agreement_required", "当前委托状态不能启动执行", 409)
     contract = locked_contract(ident, jid, value)
+    agreed = contract["execution"]
+    if config["crew"] != "l0" or any(
+        config.get(key) != setting for key, setting in agreed.items() if key not in {"modelCalls", "maxTurns"}
+    ):
+        raise W.Problem("wrong_source", "执行设置与已确认的持续委托不一致", 409)
     budget = synchronize(value)
     if budget["unconfirmed"]:
         raise W.Problem(
@@ -467,7 +499,7 @@ def reserve_run(session, config):
     jid = config["delegationId"]
     ident = Path(session.dir).name
     with FileLock(directory(jid) / "delegation.lock"):
-        authorize_config(config, ident)
+        contract, _ = authorize_config(config, ident)
         value = load(ident, jid)
         if any(r["runId"] == session.run_id for r in value["rounds"]):
             raise W.Problem("duplicate_round", "此轮已登记，不能补充额度", 409)
@@ -485,10 +517,11 @@ def reserve_run(session, config):
         )
         value["revision"] += 1
         save(value)
+        return contract["version"]
 
 
 # 由工具记录本轮对某验收项的声明。原动作、约定版本和轮次归属用于后续证据核对。
-def record_progress(ident, jid, criterion, disposition, note, source, proof=None):
+def record_progress(ident, jid, criterion, disposition, note, source, proof=None, *, agreement_version=None):
     if (
         disposition not in {"claimed_done", "not_this_round", "deferred", "blocked"}
         or not isinstance(note, str)
@@ -499,8 +532,15 @@ def record_progress(ident, jid, criterion, disposition, note, source, proof=None
         )
     with FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
+        require_writable(value)
         if not value.get("activeVersion"):
             raise W.Problem("agreement_required", "尚未锁定约定", 409)
+        if agreement_version is not None and (
+            agreement_version != value["activeVersion"]
+            or not any(row["runId"] == source.get("runId") and row["version"] == agreement_version
+                       for row in value["rounds"])
+        ):
+            raise W.Problem("wrong_source", "推进回执与当前约定版本不匹配", 409)
         if criterion not in {c["id"] for c in active_spec(value)["criteria"]}:
             raise W.Problem("invalid_criterion", "未知验收条目，不会静默删除")
         if len(value["progress"]) >= 200:
@@ -541,7 +581,7 @@ def record_progress(ident, jid, criterion, disposition, note, source, proof=None
         )
 
 
-# 按有效约定只读取对应轮次的成果、检查与交付证据。用户接受决定由 `decide` 持有。
+# 按有效约定只读取对应轮次的自查、成果和检查回执。
 def evaluate(ident, jid, sv, *, value=None):
     from . import evidence, delivery_review as DR, artifacts
 
@@ -563,7 +603,9 @@ def evaluate(ident, jid, sv, *, value=None):
         )
         row = dict(criterion=criterion, claim=claim, result="uncovered")
         proof = (claim or {}).get("proof")
-        if claim and claim["disposition"] == "claimed_done" and proof:
+        if claim and claim["disposition"] == "claimed_done" and criterion["kind"] == "agent_check":
+            row.update(result="reported")
+        elif claim and claim["disposition"] == "claimed_done" and proof:
             try:
                 if criterion["kind"] == "code_check":
                     fact = evidence.detail(ident, proof["actionId"], sv)
@@ -617,9 +659,11 @@ def evaluate(ident, jid, sv, *, value=None):
     )
     return dict(
         criteria=rows,
-        allChecksMet=bool(rows) and all(r["result"] == "passed" for r in rows),
+        allChecksMet=bool(rows) and all(r["result"] in {"passed", "reported"} for r in rows),
         signature=signature,
-        notice="达到预设检查条件也不代表用户接受；文字片段检查不能证明语义质量。",
+        notice=("Agent 自查按其记录展示。代码和成果检查使用实际回执。"
+                if execution_mode(value) == "native_l0" else
+                "达到预设检查条件也不代表用户接受；文字片段检查不能证明语义质量。"),
     )
 
 
@@ -627,7 +671,8 @@ def evaluate(ident, jid, sv, *, value=None):
 def ensure_send_allowed(ident):
     thread = projects.conversation(ident)
     jid = thread.get("activeDelegation")
-    if jid and load(ident, jid)["state"] in ACTIVE and _controller_job.get() != jid:
+    value = load(ident, jid) if jid else None
+    if value and execution_mode(value) == "native_l0" and value["state"] in ACTIVE and not controller_owns(jid):
         raise W.Problem(
             "delegation_active",
             "持续委托在推进，请补充可追踪纠正或先停止；不要另起同一事项执行轮",
@@ -635,7 +680,12 @@ def ensure_send_allowed(ident):
         )
 
 
-CONTROLLER_PROMPT = "继续已由人锁定的L4委托；不得改目标、边界或标准。请先规划、完成当前可推进步骤、记录实际检查或成果证据。\n"
+CONTROLLER_PROMPT = ("按用户确认的持续委托约定推进；保持目标、边界和检查要求。"
+                     "用 record_delegation_progress 记录各项自查的依据、实际检查证据或尚未完成的原因。\n")
+
+
+def controller_owns(jid):
+    return bool(jid and _controller_job.get() == jid)
 
 
 def controller_material(prompt, jid):
@@ -646,7 +696,8 @@ def controller_material(prompt, jid):
         value, _ = json.JSONDecoder().raw_decode(prompt[len(CONTROLLER_PROMPT):])
     except (ValueError, RecursionError):
         return {}
-    if isinstance(value, dict) and value.get("jobId") == jid and isinstance(value.get("contract"), dict):
+    if (isinstance(value, dict) and value.get("jobId") == jid
+            and isinstance(value.get("contract"), dict) and isinstance(value["contract"].get("version"), str)):
         return value
     return {}
 
@@ -668,7 +719,8 @@ def controller_display():
 def stop(ident, jid, reason="用户请求停止"):
     with FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
-        if value["state"] in {"accepted", "returned", "cancelled"}:
+        require_writable(value)
+        if value["state"] in {"accepted", "returned", "cancelled", "completed"}:
             return value
         if projects.conversation(ident).get("activeDelegation") != jid:
             raise W.Problem("wrong_source", "此委托不是当前事项，不停止别的执行", 409)
@@ -712,11 +764,9 @@ def _reconcile_target(value):
 def _check_state(value, checked):
     if checked["allChecksMet"]:
         latest = value["rounds"][-1] if value["rounds"] else None
-        if latest and (latest["state"] != "completed" or
-                       any(state != "completed" for state in latest.get("roleStates", {}).values())):
-            value.update(state="blocked", reason="验收证据已满足检查，但本轮角色未全部完成。保留已有结果供核对。")
-            return True
-        value.update(state="checks_met", reason="预设检查条件已满足，等待用户裁定",
+        if not latest or latest["version"] != value["activeVersion"] or latest["state"] != "completed":
+            return False
+        value.update(state="completed", reason="已完成本轮执行和约定检查",
                      evaluationSignature=checked["signature"])
         return True
     if any(row["result"] == "unknown" for row in checked["criteria"]):
@@ -724,74 +774,10 @@ def _check_state(value, checked):
     return False
 
 
-def _read_finished_roles(ident, run_id, sv):
-    from . import progress
-    deadline = time.monotonic() + 2
-    while True:
-        try:
-            _, snapshot = progress.route(ident, [], "GET", {"run": [run_id]}, sv)
-            run = snapshot.get("run") or {}
-            if run.get("id") == run_id and not snapshot.get("evidenceIncomplete"):
-                states = {role: run["roles"].get(role, {}).get("state", "unknown")
-                          for role in ("planner", "executor", "reviewer")}
-                verdict = (run.get("latestCandidate") or {}).get("verdict")
-                if states["reviewer"] == "completed" and verdict in {"issues", "insufficient"}:
-                    states["reviewer"] = verdict
-                return states
-        except W.Problem as error:
-            if error.status not in {404, 425, 503}:
-                raise
-        if time.monotonic() >= deadline:
-            raise W.Problem("round_evidence_pending", "本轮角色事件尚未核对完整，保留运行编号供再次读取", 409)
-        time.sleep(0.10)
-
-
-def _recover_review_pause(ident, value, row, sv):
-    """Recover a stopped reviewer only when its executor handoff is durable."""
-    from . import evidence
-
-    root = Path(sv._resolve_sid(ident))
-    if row.get("budgetReadIssue") or Path(row["directory"]) != root:
-        return False
-    run_id = row["runId"]
-    with FileLock(root / "runtime.lock"), FileLock(root / "state.lock"):
-        runtime = RT.status(root)
-        if (runtime["active"] or runtime.get("run_id") != run_id
-                or runtime.get("pid") != row["pid"] or runtime.get("identity") != row["identity"]
-                or row["identity"] in (None, "unknown")):
-            return False
-        state_path = root / "session.json"
-        checkpoint = W.read(state_path)
-        handoff = checkpoint.get("roleWait") or {}
-        if (checkpoint.get("run_id") != run_id or checkpoint.get("status") != "running"
-                or checkpoint.get("waitQuestion") or not checkpoint.get("msgs")
-                or handoff.get("role") != "reviewer" or handoff.get("reviewRun") != run_id
-                or handoff.get("agreementVersion") != value["activeVersion"]):
-            return False
-        roles = _read_finished_roles(ident, run_id, sv)
-        if (roles["planner"] != "completed" or roles["executor"] != "completed"
-                or roles["reviewer"] not in {"running", "unknown"}):
-            return False
-        with evidence.projection(root) as (db, index):
-            if index["catchingUp"] or db.execute(
-                """SELECT 1 FROM actions WHERE run=? AND
-                   (state IN ('running','unknown','waiting_approval') OR (role='reviewer' AND tool='ask_human')) LIMIT 1""",
-                (run_id,),
-            ).fetchone():
-                return False
-        checkpoint.update(status="paused", why="原执行已交接，复核中断，待继续复核")
-        atomic_json(state_path, checkpoint)
-    return True
-
-
 def _settle_round(ident, value, sv, run_id, *, recovery=False):
     """Reconcile one exact reservation. This function never launches a round."""
     budget = synchronize(value)
     row = next((r for r in value["rounds"] if r["runId"] == run_id), None)
-    recovered_review = bool(recovery and row and row["state"] == "unknown"
-                            and _recover_review_pause(ident, value, row, sv))
-    if recovered_review:
-        budget = synchronize(value)
     if not row or row["state"] in UNSETTLED:
         issue = f"（预算记录 {row['budgetReadIssue']}）" if row and row.get("budgetReadIssue") else ""
         raise W.Problem("unknown_round", f"无法核对本轮退出状态或调用预算{issue}，未启动新轮", 409)
@@ -803,14 +789,9 @@ def _settle_round(ident, value, sv, run_id, *, recovery=False):
         exhausted = row["state"] == "budget" or row.get("budgetState") == "exhausted" or not budget["remainingCalls"]
         value.update(state="budget_stopped" if exhausted else "blocked" if row["state"] == "failed" else "paused",
                      reason="执行轮次或模型调用额度耗尽，未自动续跑" if exhausted else
-                     "原执行已交接，复核中断，待继续复核" if recovered_review else "本轮失败或需要决定，未自动继续")
-    else:
-        row["roleStates"] = _read_finished_roles(ident, run_id, sv)
-        missing = [name for name, state in row["roleStates"].items() if state != "completed"]
-        if missing:
-            value.update(state="blocked", reason="本轮角色未完成：" + "、".join(missing) + "。已保留实际检查缺口。")
-        elif not _check_state(value, evaluate(ident, value["id"], sv, value=value)) and recovery:
-            value.update(state="paused", reason="已核对原轮次，仍有待完成要求。继续时会沿用原进度。")
+                     "本轮失败或需要决定，未自动继续")
+    elif not _check_state(value, evaluate(ident, value["id"], sv, value=value)) and recovery:
+        value.update(state="paused", reason="已核对原轮次，仍有待完成要求。继续时会沿用原进度。")
     value.pop("reconcileRunId", None)
     value["revision"] += 1
     save(value)
@@ -828,6 +809,7 @@ def _record_reconcile_failure(value, run_id, error):
 def reconcile(ident, jid, body, sv):
     with W._lock, FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
+        require_writable(value)
         run_id = _reconcile_target(value)
         if (not run_id or body.get("runId") != run_id or
                 body.get("expectedRevision") != value["revision"]):
@@ -853,7 +835,6 @@ def _run(ident, jid, sv, answer=None):
     d = sv._resolve_sid(ident)
     run_id = None
     launch_unconfirmed = False
-    first_launch = True
     try:
         while True:
             with W._lock, FileLock(directory(jid) / "delegation.lock"):
@@ -877,13 +858,7 @@ def _run(ident, jid, sv, answer=None):
                     save(value)
                     return
                 checked = evaluate(ident, jid, sv, value=value)
-                checkpoint = W.read(Path(d) / "session.json") if first_launch else {}
-                last = value["rounds"][-1] if value["rounds"] else {}
-                resume_reviewer = (last.get("state") == "paused"
-                                   and checkpoint.get("run_id") == last.get("runId")
-                                   and (checkpoint.get("roleWait") or {}).get("role") == "reviewer"
-                                   and last.get("version") == value["activeVersion"])
-                if not ((answer or resume_reviewer) and checked["allChecksMet"]) and _check_state(value, checked):
+                if not answer and _check_state(value, checked):
                     save(value)
                     return
                 if not budget["remainingCalls"] or not budget["remainingRounds"]:
@@ -893,7 +868,7 @@ def _run(ident, jid, sv, answer=None):
                     )
                     save(value)
                     return
-                contract = W.read(directory(jid) / "contract" / "done.json")
+                contract = locked_contract(ident, jid, value)
                 config = dict(
                     contract["execution"],
                     modelCalls=_round_call_limit(contract, budget),
@@ -911,7 +886,8 @@ def _run(ident, jid, sv, answer=None):
                         dict(
                             jobId=jid,
                             contract=contract,
-                            priorProgress=value["progress"][-20:],
+                            priorProgress=[row for row in value["progress"]
+                                           if row["version"] == contract["version"]][-20:],
                             checks=checked,
                             userAnswer=answer,
                         ),
@@ -923,13 +899,12 @@ def _run(ident, jid, sv, answer=None):
                 try:
                     launch_unconfirmed = True
                     code, result = sv._continue(
-                        d, prompt, crew="l4", execution_config=config, wait_for_launch=False
+                        d, prompt, execution_config=config, wait_for_launch=False
                     )
                 finally:
                     _controller_reply.reset(reply_token)
                     _controller_job.reset(token)
                 answer = None
-                first_launch = False
                 if code != 200:
                     launch_unconfirmed = False
                     raise W.Problem(
@@ -984,13 +959,14 @@ def _run(ident, jid, sv, answer=None):
 def start(ident, jid, sv, *, answer=None, answer_run_id=None):
     with W._lock, FileLock(directory(jid) / "delegation.lock"):
         value = load(ident, jid)
+        require_writable(value)
         if _reconcile_target(value):
             raise W.Problem("reconcile_required", "先核对已登记轮次，才能继续委托", 409)
         if not value.get("activeVersion"):
             raise W.Problem("agreement_required", "请先核对并锁定约定", 409)
         if jid in _controllers or value["state"] in ACTIVE:
             raise W.Problem("active_run", "此委托仍在推进或需要核对", 409)
-        if value["state"] in {"unknown", "accepted", "returned", "agreement_changed"}:
+        if value["state"] in {"unknown", "accepted", "returned", "agreement_changed", "completed"}:
             raise W.Problem(
                 "agreement_required", "请先核对未知执行或确认新约定，不能自动重放", 409
             )
@@ -1033,21 +1009,23 @@ def start(ident, jid, sv, *, answer=None, answer_run_id=None):
 # 读回约定、运行与验收证据，附上可核对的待处理轮次。
 def view(ident, jid, sv):
     value = load(ident, jid)
+    mode = execution_mode(value)
+    value["executionMode"] = mode
     owned = jid in _controllers
-    if value["state"] in ACTIVE and not owned:
+    if mode == "native_l0" and value["state"] in ACTIVE and not owned:
         # A controller can persist its pause or finish between the read and
         # releasing ownership. Check the durable state before reporting a loss.
         with FileLock(directory(jid) / "delegation.lock", shared=True):
             value = load(ident, jid)
             owned = jid in _controllers
-    run_id = _reconcile_target(value)
+    run_id = _reconcile_target(value) if mode == "native_l0" else None
     if run_id and not owned:
         value["reconcileRunId"] = run_id
     if value.get("activeVersion"):
         value["budget"] = synchronize(value)
         value["evaluation"] = evaluate(ident, jid, sv)
         value["mandate"] = mandate_status(jid)
-    if value["state"] in ACTIVE and not owned:
+    if mode == "native_l0" and value["state"] in ACTIVE and not owned:
         value.update(
             state="unknown", reason="当前后端没有接管此持续控制器；保留记录，不自动重放"
         )
@@ -1061,60 +1039,7 @@ def view(ident, jid, sv):
     return value
 
 
-# 用评估时的约定和证据签名核对人工交付决定，确认前保留原评估状态。
-def decide(ident, jid, body, sv):
-    with FileLock(directory(jid) / "delegation.lock"):
-        value = load(ident, jid)
-        if not value.get("activeVersion") or value.get("pendingVersion"):
-            raise W.Problem(
-                "agreement_required", "先确认待定约定版本，再对交付作出决定", 409
-            )
-        if (
-            body.get("confirm") is not True
-            or body.get("decision") not in {"accept", "return"}
-            or not isinstance(body.get("reason"), str)
-            or not 1 <= len(body["reason"]) <= 2000
-        ):
-            raise W.Problem("confirmation", "请明确接受或退回并记录理由")
-        if (
-            value["state"] in ACTIVE
-            or RT.status(sv._resolve_sid(ident))["active"]
-            or _reconcile_target(value)
-            or synchronize(value)["unconfirmed"]
-        ):
-            raise W.Problem("active_run", "执行尚未确认结束，不能裁定", 409)
-        checked = evaluate(ident, jid, sv)
-        if (
-            body.get("expectedRevision") != value["revision"]
-            or body.get("evaluationSignature") != checked["signature"]
-        ):
-            raise W.Problem(
-                "target_changed", "约定、成果或检查证据已变化，请重新核对", 409
-            )
-        if not checked["allChecksMet"] and body.get("acknowledgeGaps") is not True:
-            raise W.Problem(
-                "acknowledgement", "仍有未核查或未完成要求，请明确知悉后决定"
-            )
-        value.update(
-            state="accepted" if body["decision"] == "accept" else "returned",
-            decision=dict(
-                actor="human",
-                decision=body["decision"],
-                reason=body["reason"],
-                version=value["activeVersion"],
-                evaluationSignature=checked["signature"],
-                at=time.time(),
-            ),
-            revision=value["revision"] + 1,
-        )
-        if len(value.get("decisions", [])) >= 20:
-            raise W.Problem("delegation_full", "已保留20次用户裁定，不能覆盖历史", 413)
-        value.setdefault("decisions", []).append(value["decision"])
-        save(value)
-        return value
-
-
-# 工作间会话入口承接约定的创建、锁定、续接、停止、核对和人工决定。
+# 会话入口承接约定的创建、确认、续接、停止和核对。
 def route(ident, parts, method, body, sv):
     thread = projects.conversation(ident)
     if thread.get("readonlyEvidence"):
@@ -1122,7 +1047,8 @@ def route(ident, parts, method, body, sv):
     if not parts:
         if method == "GET":
             jid = thread.get("activeDelegation")
-            return 200, dict(current=view(ident, jid, sv) if jid else None)
+            return 200, dict(current=view(ident, jid, sv) if jid else None,
+                             historyIds=[key for key in thread.get("delegationIds", []) if key != jid])
         if method == "POST":
             return 200, create(ident, body.get("spec"))
     jid = parts[0]
@@ -1146,7 +1072,8 @@ def route(ident, parts, method, body, sv):
         if parts[1] == "stop":
             return 200, stop(ident, jid)
         if parts[1] == "decide":
-            return 200, decide(ident, jid, body, sv)
+            require_writable(load(ident, jid))
+            raise W.Problem("decision_retired", "持续委托由 Agent 按确认的检查要求完成", 410)
     raise W.Problem("not_found", "没有此委托入口", 404)
 
 
@@ -1168,6 +1095,7 @@ def tool(root, operation, **body):
                 body["spec"],
                 body.get("expected_revision"),
                 actor="agent",
+                draft_run_id=source.get("runId"),
             )
         else:
             value = create(ident, body["spec"], actor="agent")
@@ -1177,14 +1105,22 @@ def tool(root, operation, **body):
             notice="仅待确认草案，不授予预算或权限，不能自锁约定",
         )
     if operation == "progress":
+        from .execution_policy import checkpoint_config
+
+        saved = checkpoint_config(W.P.data_root() / "runs" / ident, dict(run_id=source.get("runId")))
+        jid = body["job_id"]
+        if (source.get("role") != "executor" or saved.get("delegationId") != jid
+                or not saved.get("delegationVersion")):
+            raise W.Problem("wrong_source", "推进记录只接受当前委托的执行回执", 409)
         return record_progress(
             ident,
-            body["job_id"],
+            jid,
             body["criterion_id"],
             body["disposition"],
             body["note"],
             source,
             body.get("proof"),
+            agreement_version=saved["delegationVersion"],
         )
     raise W.Problem(
         "role_denied", "模型只能提案或登记推进主张，不能锁定、启动、接受或追加预算", 403

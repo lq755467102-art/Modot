@@ -40,7 +40,9 @@ function oldDisplay(){try{const value=JSON.parse(localStorage.getItem('harness.d
 
 
 // 为 `App.tsx` 提供设置弹窗，设置页面的离开条件与打开位置由同一控制器持有。
-export function ApplicationSettings({ children,conversationId }: { children: ReactNode;conversationId:string }) {
+export function ApplicationSettings({ children,conversationId,onConversationDeleted }: {
+  children: ReactNode;conversationId:string;onConversationDeleted:(id:string)=>void;
+}) {
   const [newExecution,setNewExecution]=useState<ExecutionConfig>(() => {
     const previous = loadJSON('new-conversation-execution', defaultExecution);
     return executorConfig(loadJSON('new-conversation-execution-v2', previous));
@@ -109,6 +111,7 @@ export function ApplicationSettings({ children,conversationId }: { children: Rea
   }
   const settingsPage = open && <div className={"settings-page legacy-conversation theme-" + theme} data-theme={theme} style={{ fontSize: preferences.fontSize }}>
       <Settings key={settingsVisit} initialTab={initialTab} conversationId={conversationId} workflowSettings={workflowSettings} defaults={newExecution} onDefaults={setNewExecution} display={display} onDisplay={setDisplay} preferences={preferences} zoom={zoom} onChange={setPreferences} onClose={()=>close()} canLeave={canLeave}
+        onConversationDeleted={onConversationDeleted}
         onOpenPlugins={()=>{if(close(false))setCatalogRequest(n=>n+1);}}
         onError={e => setError(e instanceof Error ? e.message : String(e))}
         onPolicy={setDefaultPolicy} />

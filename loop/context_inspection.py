@@ -222,7 +222,33 @@ def writeback_request():
         _writeback_request.reset(token)
 
 
-def capture(provider, body):
+def model_request_parameters(payload, *, protocol="chat_completions"):
+    """Copy only recognized wire settings. Prompt, media refs and headers stay private."""
+    result = {"protocol": protocol}
+    if protocol == "gemini_generate_content":
+        config = payload.get("generationConfig") or {}
+        thinking = config.get("thinkingConfig") or {}
+        level = thinking.get("thinkingLevel")
+        if level in ("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"):
+            result["thinkingLevel"] = level
+        budget = thinking.get("thinkingBudget")
+        if type(budget) is int and budget >= -1:
+            result["thinkingBudget"] = budget
+        limit = config.get("maxOutputTokens")
+    else:
+        effort = payload.get("reasoning_effort")
+        if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+            result["reasoningEffort"] = effort
+        mode = (payload.get("thinking") or {}).get("type")
+        if mode in ("enabled", "disabled"):
+            result["thinkingMode"] = mode
+        limit = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    if type(limit) is int and limit > 0:
+        result["maxOutputTokens"] = limit
+    return result
+
+
+def capture(provider, body, *, request_parameters=None):
     owner = active_request.get()
     if not owner:
         return
@@ -397,6 +423,8 @@ def capture(provider, body):
                     source=str(getattr(provider, "model_source", "unknown"))[:64],
                 ),
                 requestVersion=fingerprint(body),
+                requestParameters=request_parameters if request_parameters is not None
+                                  else model_request_parameters(body),
                 capacity=capacity,
                 checkpointId=getattr(session, "context_checkpoint_refs", {}).get(role + ":" + request_fingerprint(body)),
                 systemVersion=fingerprint(system),

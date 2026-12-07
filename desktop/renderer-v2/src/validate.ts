@@ -8,35 +8,44 @@ export function valid(name: string, value: unknown): boolean {
 }
 // 按生成契约检查必填字段、复合容器和允许的类型；对象新增字段按契约对附加字段的限制处理。
 function test(spec: any, value: any): boolean {
+  if (typeof spec === "boolean") return spec;
   if (!spec) return false;
   if (Object.keys(spec).length === 0) return true;
   if (spec.anyOf)
     return spec.anyOf.some((child: unknown) => test(child, value));
   if (spec.$ref) return test(schemas[spec.$ref.split("/").pop()], value);
+  if ("const" in spec) return spec.const === value;
   if (spec.enum) return spec.enum.includes(value);
-  const types = Array.isArray(spec.type) ? spec.type : [spec.type];
+  if (spec.oneOf && spec.oneOf.filter((child: unknown) => test(child, value)).length !== 1)
+    return false;
+  const effectiveType = spec.type ?? (spec.properties ? "object" : undefined);
+  const types = Array.isArray(effectiveType) ? effectiveType : [effectiveType];
   return types.some((type: string) => {
     if (type === "null") return value === null;
-    if (type === "array")
+    if (type === "integer") return typeof value === "number" && Number.isInteger(value) &&
+      (spec.minimum === undefined || value >= spec.minimum);
+    if (type === "array") {
       return (
         Array.isArray(value) && value.every((item) => test(spec.items, item))
       );
-    if (type === "object")
+    }
+    if (type === "object") {
       return (
         value !== null &&
         typeof value === "object" &&
         !Array.isArray(value) &&
-        (typeof spec.additionalProperties !== "object" ||
+        ((spec.additionalProperties !== false && typeof spec.additionalProperties !== "object") ||
           Object.entries(value).every(
             ([key, child]) =>
-              key in (spec.properties || {}) ||
+              Object.hasOwn(spec.properties || {}, key) ||
               test(spec.additionalProperties, child),
           )) &&
-        (spec.required || []).every((key: string) => key in value) &&
+        (spec.required || []).every((key: string) => Object.hasOwn(value, key)) &&
         Object.entries(spec.properties || {}).every(
-          ([key, child]) => !(key in value) || test(child, value[key]),
+          ([key, child]) => !Object.hasOwn(value, key) || test(child, value[key]),
         )
       );
+    }
     return typeof value === type;
   });
 }
@@ -48,6 +57,25 @@ export function validateReply(
   body: any,
 ): boolean {
   const route = path.split("?")[0];
+  if (method === "GET" && route === "/api/v2/skills")
+    return Array.isArray(body.skills) && body.skills.every((item: any) =>
+      ["name", "desc", "level", "dir"].every(key => typeof item?.[key] === "string") &&
+      (item.source === null || typeof item.source === "string"));
+  if (method === "GET" && /^\/api\/v2\/skills\/[^/]+$/.test(route))
+    return typeof body.body === "string" && Array.isArray(body.files) &&
+      body.files.every((name: unknown) => typeof name === "string");
+  if (method === "POST" && /^\/api\/v2\/skills\/(install|remove)$/.test(route))
+    return body.ok === true && typeof body.name === "string";
+  if (method === "GET" && route === "/api/v2/external-tools")
+    return typeof body.config === "string" && Array.isArray(body.servers) &&
+      body.servers.every((item: any) =>
+        ["name", "transport", "target", "approval"].every(key => typeof item?.[key] === "string") &&
+        typeof item.disabled === "boolean" && typeof item.budget === "number" &&
+        Array.isArray(item.allow) && Array.isArray(item.deny));
+  if (method === "GET" && /^\/api\/v2\/external-tools\/[^/]+\/probe$/.test(route))
+    return Array.isArray(body.tools) && body.tools.every((item: any) =>
+      typeof item?.name === "string" && typeof item.desc === "string" &&
+      typeof item.denied === "boolean" && typeof item.need_approval === "boolean");
   if (/^\/api\/v2\/projects\/imports\/identities\/[^/]+$/.test(route)) {
     if (!body || typeof body !== "object") return false;
     if (method === "GET") return body.issue === null ||
@@ -58,6 +86,10 @@ export function validateReply(
     return publicMetadata(body.identity) && typeof body.identity.publicKey === "string"
       && /^(ssh-|ecdsa-|sk-)[^\s]+ [A-Za-z0-9+/=]+$/.test(body.identity.publicKey);
   }
+  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas$/.test(route))
+    return valid("NativeAtlasPage", body);
+  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-source$/.test(route))
+    return valid("NativeAtlasSource", body);
   if(route==='/api/v2/workroom')return valid('WorkroomContext',body);
   if(route==='/api/v2/workroom/open')return valid('WorkroomOpened',body);
   if(route==='/api/v2/workroom/linked-file')return valid('LinkedWorkroomFile',body);

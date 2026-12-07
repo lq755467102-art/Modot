@@ -10,6 +10,21 @@ vm.runInNewContext(transformSync(source, { loader:'ts', format:'cjs' }).code,
 const { projectConversation: project } = moduleBox.exports;
 const { pendingQuestion } = moduleBox.exports;
 const { recordedNativeRuns } = moduleBox.exports;
+const videoLink = '[打开视频成果](retained-output:a/b)';
+const videoDuringStream = project([
+  {seq:1, run_id:'video', act:'agent_message_chunk', turn:3, text:'我继续核对'},
+  {seq:2, run_id:'video', act:'video_generation_result', text:videoLink},
+  {seq:3, run_id:'video', act:'agent_message_chunk', turn:3, text:'项目配置'},
+  {seq:4, run_id:'video', act:'say', turn:3, text:'我继续核对项目配置'},
+]);
+const streamedReply = videoDuringStream.filter(item => item.event.act !== 'video_generation_result');
+assert.equal(streamedReply.map(item => item.text).join(''), '我继续核对项目配置');
+assert.equal(streamedReply.at(-1).roleSummary, true);
+const publishedVideos = videoDuringStream.filter(item => item.event.act === 'video_generation_result');
+assert.equal(publishedVideos.length, 1);
+assert.equal(publishedVideos[0].text, videoLink);
+assert.equal(publishedVideos[0].kind, 'message');
+assert.equal(publishedVideos[0].roleSummary, undefined);
 const mixed = [
   {seq:1,run_id:'mixed',act:'user',text:'检查插件'},
   {seq:2,run_id:'mixed',act:'agent_message_chunk',role:'planner',turn:1,text:'先看目录'},
@@ -144,7 +159,11 @@ assert.deepEqual([...recordedNativeRuns([
   {act:'execution_config',run_id:'native',childId:'child',config:{crew:'l3'}},
   {act:'execution_config',run_id:'legacy',config:{crew:'l3',purpose:'execute'}},
   {act:'execution_config',run_id:'draft',config:{crew:'l0',purpose:'delegation_draft'}},
-],{runId:'outside-window',config:nativeConfig})],['outside-window','native']);
+  {act:'execution_config',run_id:'native-draft',entry:'native_l0',config:{crew:'l0',purpose:'delegation_draft'}},
+],{runId:'outside-window',config:nativeConfig})],['outside-window','native','native-draft']);
+assert.deepEqual([...recordedNativeRuns([], {
+  runId:'draft-outside-window',entry:'native_l0',config:{crew:'l0',purpose:'delegation_draft'},
+})],['draft-outside-window']);
 assert.equal(project([...chunks,{seq:4,run_id:'r',act:'paused'}])[0].streaming,false);
 assert.equal(project([{seq:1,act:'delta',text:'旧'}, {seq:2,act:'delta',text:'流'}])[0].text,'旧流');
 const repeatedTurn = project([...chunks,{seq:3,run_id:'r',act:'say',text:'阶段一'},
@@ -284,17 +303,20 @@ assert.deepEqual(Array.from(mixedGroups, group=>[group.batch,group.items[0].even
   [[false,undefined],[true,'text'],[false,'pic'],[true,'write']]);
 assert.equal(mixedImages.find(item=>item.event.action_id==='pic').event.imageQueued,true);
 console.log('Projection: action replacement, replay deduplication, stable identity, child isolation and explanation attachment passed.');
-const styleBox = {exports:{}};
-vm.runInNewContext(transformSync(fs.readFileSync(path.join(__dirname,
-  '../desktop/renderer-v2/legacyStyles.ts'),'utf8'), {loader:'ts',format:'cjs'}).code,
-  {module:styleBox,exports:styleBox.exports,require:id=>{
-    assert.equal(id,'postcss'); return require('../desktop/renderer-v2/node_modules/postcss');
-  }});
-const scoped = styleBox.exports.scopeConversationStyles(':root{--bg:white}body{margin:0}.bar,:is(.a,.b){padding:1px}@keyframes pulse{from{opacity:0}to{opacity:1}}');
-assert.ok(scoped.includes(':is(.bar,:is(.a,.b))'));
-assert.ok(scoped.includes('@keyframes pulse{from{opacity:0}to{opacity:1}}'));
-assert.ok(!scoped.includes('body{'));
-console.log('Existing conversation CSS is scoped without changing keyframes or selector lists.');
+const conversationCss = require('../desktop/renderer-v2/node_modules/postcss').parse(
+  fs.readFileSync(path.join(__dirname, '../desktop/renderer-v2/src/conversation-base.css'), 'utf8'));
+const selectors = [];
+conversationCss.walkRules(rule => {
+  for (let parent = rule.parent; parent; parent = parent.parent)
+    if (parent.type === 'atrule' && /keyframes$/i.test(parent.name)) return;
+  assert.match(rule.selector, /^:where\(\.legacy-conversation\):is\(/);
+  assert.ok(rule.selector.includes(', :where(.legacy-conversation) :is('));
+  selectors.push(rule.selector);
+});
+for (const selector of ['.shell', '#feed', '.composer']) {
+  assert.ok(selectors.some(value => value.includes(selector)));
+}
+console.log('React conversation base styles are scoped to chat and the Workroom dock.');
 const recoveryEvents=[
   {seq:1,run_id:'recovery',act:'agent_message_chunk',role:'executor',turn:1,text:'截断内容'},
   {seq:2,run_id:'recovery',act:'provider_stream_interrupted',role:'executor'},

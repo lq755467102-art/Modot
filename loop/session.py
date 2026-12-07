@@ -50,7 +50,8 @@ _SEQ_LOCK = threading.Lock()
 #     普通事件 flush 就够 —— 进程活着就一定写进去了，强杀/断电才会丢最后几条，
 #     而那几条恰恰不是判据。
 _FSYNC_ACTS = {"end", "error", "paused", "paused_mid_tools", "needs_human",
-               "ask_human", "snapshot_failed", "denied", "stuck", "model_output", "project_writeback"}
+               "ask_human", "snapshot_failed", "denied", "stuck", "model_output", "project_writeback",
+               "video_generation_result"}
 
 
 def new_id() -> str:
@@ -76,6 +77,23 @@ def new_id() -> str:
                       uuid.uuid4().hex[:8])
 
 
+def allocate_session_directory() -> Path:
+    """为新会话预留独立目录，初始化状态留给 Session。"""
+    base = new_id()
+    directory = SESSIONS / base
+    suffix = 2
+    while True:
+        try:
+            # 原子预留目录，两个进程碰到同一个编号也不会共用记录。
+            directory.mkdir(parents=True, exist_ok=False)
+            return directory
+        except FileExistsError:
+            if suffix > 50:
+                raise
+            directory = SESSIONS / ("%s-%d" % (base, suffix))
+            suffix += 1
+
+
 from .filelock import FileLock, atomic_json
 
 MAX_EVENT_LOG = 128 * 1024 * 1024
@@ -99,21 +117,7 @@ class Session:
             self.dir = Path(path) if path else (SESSIONS / ident)
             self.dir.mkdir(parents=True, exist_ok=True)
         else:
-            # 自动编号 ⇒ 绝不复用别人的目录。
-            # ★ 用 `exist_ok=False` 让"撞名"变成异常，而不是静默合流：
-            #   哪怕 new_id() 以后又被改回秒级，这里也挡住（两道防线）。
-            base = new_id()
-            self.dir = SESSIONS / base
-            n = 2
-            while True:
-                try:
-                    self.dir.mkdir(parents=True, exist_ok=False)
-                    break
-                except FileExistsError:
-                    if n > 50:
-                        raise
-                    self.dir = SESSIONS / ("%s-%d" % (base, n))
-                    n += 1
+            self.dir = allocate_session_directory()
         ensure_event_capacity(self.dir)
         self.events_path = self.dir / "events.jsonl"
         self.state_path = self.dir / "session.json"
@@ -242,7 +246,7 @@ class Session:
         except Exception:
             pass
         if act in {'user', 'say', 'ask_human', 'end', 'paused', 'paused_mid_tools', 'error',
-                   'provider_stream_interrupted', 'role_phase'}:
+                   'provider_stream_interrupted', 'role_phase', 'video_generation_result'}:
             try:
                 from .conversation_record import notify
                 notify(self.dir, row)

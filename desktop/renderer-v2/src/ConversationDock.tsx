@@ -1,5 +1,5 @@
 // 工作间借用主会话的时间线、输入和批准组件。切换挂载位置不控制 Agent 的运行。
-// `App.tsx` 提供当前会话，`WorkroomConversation.tsx` 登记容器，`LegacyPage.tsx` 移动时间线和输入栏，`PermissionReview.tsx` 在登记的容器里显示审批。
+// `App.tsx` 提供当前会话，`WorkroomConversation.tsx` 登记容器，`ConversationLayout.tsx` 移动时间线和输入栏，`PermissionReview.tsx` 在登记的容器里显示审批。
 import {createContext, useContext, useState, type Dispatch, type ReactNode, type SetStateAction} from 'react';
 
 export type GitHubPageReference = {id:string; version:number};

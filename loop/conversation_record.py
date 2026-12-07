@@ -233,7 +233,7 @@ class Dialogue:
                 self.items.append(entry)
             entry['parts'].append(text)
             return
-        if act not in {'user', 'say', 'ask_human'} or row.get('toolPreludeFallback'):
+        if act not in {'user', 'say', 'ask_human', 'video_generation_result'} or row.get('toolPreludeFallback'):
             return
         full_user = row.get('recordText') if act == 'user' else None
         text = full_user or row.get('text')

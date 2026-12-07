@@ -277,11 +277,9 @@ def automatic_result(ident, proof, target, sv):
         or arguments.get("resource_id") != target["id"]
     ):
         return "unknown"
-    # Certification needs a confirmed source and a check of the selected version.
     verification = impact.get('verification') or {}
     if (
-        process.get("revision") != target["revision"]
-        or impact.get("projectRevisionAfter") != target["revision"]
+        _delivery_check_revision(ident, fact, target) is None
         or verification.get("status") == "stale"
     ):
         return "stale"
@@ -311,11 +309,30 @@ def automatic_result(ident, proof, target, sv):
     return "unknown"
 
 
+def _delivery_check_revision(ident, fact, target):
+    impact = fact.get("impact") or {}
+    tested = (impact.get("process") or {}).get("revision")
+    if not tested or impact.get("projectRevisionAfter") != tested:
+        return None
+    if tested == target["revision"]:
+        return tested
+    verification = impact.get("verification") or {}
+    if verification.get("status") == "passed" and verification.get("revision") == tested:
+        from .project_task_view import published_check_matches
+
+        if published_check_matches(ident, fact, target):
+            return tested
+    return None
+
+
 def historical_check(ident, fact, target, task):
     """Allow only a persisted same-demand check in the still-selected checkout."""
     from . import code_service as C
 
     if target.get("kind") != "code":
+        return False
+    tested = _delivery_check_revision(ident, fact, target)
+    if tested is None:
         return False
     with C.database() as db:
         rows = db.execute("SELECT data FROM operations WHERE thread=? AND json_extract(data,'$.source.actionId')=?",
@@ -326,7 +343,7 @@ def historical_check(ident, fact, target, task):
         ws = W.registry()["workspaces"].get(op.get("workspaceId"), {})
         resource = next((r for r in projects.scope(ident)["resources"] if r["id"] == target["id"]), {})
         if (op.get("operation") == "check" and op.get("state") == "completed"
-                and op.get("resourceId") == target["id"] and op.get("beforeRevision") == target["revision"]
+                and op.get("resourceId") == target["id"] and op.get("beforeRevision") == tested
                 and source.get("runId") == fact.get("runId")
                 and source.get("logicalTaskId") == task.get("id") and source.get("demandRevision") == task.get("revision")
                 and resource.get("permission") == "read" and resource.get("execute")

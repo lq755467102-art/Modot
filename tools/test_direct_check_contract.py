@@ -1,5 +1,6 @@
 """Fixed regressions for actual check contracts; no model or network calls."""
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -7,7 +8,44 @@ from loop import check_material as M, code_service as C, projects, workbench as 
 from loop import execution_completion as E
 from loop.executor_core import ExecutorCore
 from loop.tools import default_registry
+from loop.windows_paths import io_path
+from tools.test_conversations import ConversationFixture
 from tools import test_l0_tool_slimming as slimming
+
+
+@unittest.skipUnless(os.name == "nt", "Windows extended-path boundary")
+class LongCheckMaterialTests(ConversationFixture, unittest.TestCase):
+    def target(self, scratch_length):
+        # The Windows directory boundary is reached by the isolated stage and
+        # scratch names, even though the configured data root itself is short.
+        padding = 150 - len(str(self.root).encode("utf-16-le")) // 2 - 1
+        self.assertGreater(padding, 0)
+        data_root = self.root / ("材" * padding)
+        target = data_root / "runs" / "workbench" / "project-write-stages" / ("a" * 32) / ("检" * scratch_length)
+        io_path(target).mkdir(parents=True)
+        return target
+
+    def test_writes_check_script_at_windows_directory_boundary(self):
+        script = "# 中文检查\r\nassert 2 + 2 == 4\r\n".encode("utf-8")
+        for scratch_length, expected_length in ((12, 247), (13, 248)):
+            with self.subTest(directory_length=expected_length):
+                target = self.target(scratch_length)
+                folder = target / M.DIRECTORY
+                self.assertEqual(len(str(folder).encode("utf-16-le")) // 2, expected_length)
+                M.stage(target, script)
+                self.assertEqual(io_path(folder / "input.py").read_bytes(), script)
+
+    def test_preserves_existing_reserved_directory_at_windows_boundary(self):
+        target = self.target(13)
+        folder = target / M.DIRECTORY
+        self.assertEqual(len(str(folder).encode("utf-16-le")) // 2, 248)
+        io_path(folder).mkdir()
+        original = io_path(folder / "input.py")
+        original.write_bytes(b"pre-existing data")
+        with self.assertRaises(W.Problem) as failure:
+            M.stage(target, b"must not replace")
+        self.assertEqual(failure.exception.code, "material_path_conflict")
+        self.assertEqual(original.read_bytes(), b"pre-existing data")
 
 
 class DirectCheckTests(slimming.ToolSlimmingTests):

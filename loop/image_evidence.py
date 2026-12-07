@@ -3,8 +3,12 @@
 # 主要引用方包括 `projects.py` 和 `evidence.py`。
 
 import base64
+from contextlib import nullcontext
 from io import BytesIO
+import json
 import os
+import subprocess
+import threading
 from pathlib import Path
 import re
 import tempfile
@@ -16,9 +20,11 @@ from .filelock import FileLock
 FORMATS = {".png": ("PNG", "image/png"), ".jpg": ("JPEG", "image/jpeg"),
            ".jpeg": ("JPEG", "image/jpeg"), ".webp": ("WEBP", "image/webp"),
            ".gif": ("GIF", "image/gif")}
+SUPPORTED_MIMES = frozenset(mime for _, mime in FORMATS.values())
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 TOOLS = {"read_project_resource", "inspect_code", "read_image", "read_artifact"}
+_streamed_slots = threading.BoundedSemaphore(2)
 
 
 def decode(data, expected, *, thumbnail=False):
@@ -43,13 +49,13 @@ def decode(data, expected, *, thumbnail=False):
             return result.getvalue()
 
 
-def read(path, *, limit, expected_hash=None, logical_path=None):
+def read(path, *, limit, expected_hash=None, logical_path=None, opened=None):
     path = Path(path)
     logical = logical_path or path
     format_info = FORMATS.get(logical.suffix.lower())
     if not format_info:
         raise W.Problem("image_invalid", "支持 PNG、JPEG、WebP 和静态 GIF 图片")
-    with path.open("rb") as stream:
+    with (path.open("rb") if opened is None else nullcontext(opened)) as stream:
         data = stream.read(min(limit, MAX_BYTES) + 1)
     if len(data) > min(limit, MAX_BYTES):
         raise W.Problem("image_limit", "图片超过允许的读取体积", 413)
@@ -65,6 +71,57 @@ def read(path, *, limit, expected_hash=None, logical_path=None):
         raise W.Problem("image_invalid", "图片损坏、格式不符或超出解码尺寸", 415) from error
     return dict(name=logical.name, path=str(logical), bytes=len(data), mime=mime, format=fmt,
                 width=width, height=height, hash=digest, data_url=data_url(data, mime))
+
+
+def _streamed_image(item, *, inspect=False, thumbnail=False):
+    from . import parser_process
+
+    format_info = FORMATS.get(Path(item["file"]).suffix.lower())
+    if format_info is None or format_info[1] != item["mime"]:
+        raise W.Problem("image_invalid", "图片容器与文件扩展名不符", 415)
+    if not _streamed_slots.acquire(timeout=8):
+        raise W.Problem("image_busy", "图片解析繁忙，请稍后重试", 429)
+    process = None
+    try:
+        request = dict(format=format_info[0], inspect=inspect, thumbnail=thumbnail)
+        with parser_process.open_attachment(item) as stream:
+            process = parser_process.start("image", request, readonly_input=stream)
+            raw, _ = process.communicate(timeout=8)
+        if process.returncode or len(raw) > 3 * 1024 * 1024:
+            raise W.Problem("image_invalid", "图片解码触及资源限制", 415)
+        result = json.loads(raw)
+        if not result.get("ok"):
+            raise W.Problem("image_invalid", "图片损坏、格式不符或超出解码尺寸", 415)
+        return result
+    except subprocess.TimeoutExpired as error:
+        raise W.Problem("image_timeout", "图片解析超过时间上限", 409) from error
+    except (OSError, ValueError) as error:
+        raise W.Problem("image_invalid", "无法读取图片原件或解码结果", 415) from error
+    finally:
+        try:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream:
+                        stream.close()
+        finally:
+            _streamed_slots.release()
+
+
+def streamed_image_metadata(item):
+    result = _streamed_image(item, inspect=True)
+    return {key: result[key] for key in ("width", "height", "mime")}
+
+
+def read_streamed(item, *, thumbnail=False):
+    result = _streamed_image(item, thumbnail=thumbnail)
+    data = base64.b64decode(result["data"], validate=True)
+    return dict(name=item["name"], bytes=len(data), mime=result["mime"], format=result["format"],
+                width=result["width"], height=result["height"], hash=W.digest(data),
+                data_url=data_url(data, result["mime"]),
+                source=dict(resourceId=item["id"], root=item["path"], originalHash=item["hash"]))
 
 
 def data_url(data, mime):
@@ -198,6 +255,9 @@ def confirm_model_images(emit, requested, messages, role, *, input_images=None):
                 emit("attachment_input", attachmentId=marker["id"], run_id=marker["run"], role=role, bytes=marker["bytes"])
             else:
                 emit("image", action_id=marker["id"], run_id=marker["run"], role=role, bytes=marker["bytes"])
+                if marker.get("video") and input_images is not None:
+                    emit("video_delivery", action_id=marker["id"], run_id=marker["run"],
+                         role=role, bytes=marker["bytes"], **marker["video"])
             confirmed.add(marker["id"])
     for message in messages:
         if (getattr(message, "image_action", None) or {}).get("id") in confirmed:
@@ -232,6 +292,10 @@ def authorize(ident, metadata):
                 and resource.get("hash") != source.get("originalHash", metadata.get("hash")))):
         raise W.Problem("resource_denied", "图片资料已不在当前读取范围", 403)
     subtasks.audit_child(ident, rid)
+    from . import attachment_references
+
+    if attachment_references.is_reference(resource) or resource.get("storage") == "streamed_copy":
+        attachment_references.verify(resource)
 
 
 # 工作间用会话与原动作 ID 读取图片。

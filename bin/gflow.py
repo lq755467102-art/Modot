@@ -22,11 +22,13 @@
     args = ["start", "修 subtotal"]
     args = ["sync"]
     args = ["finish", "--test", "python bin/accept.py"]     # 可选
+    args = ["finish", "--test-argv", "python", "bin/accept.py"]
     args = ["finish", "--push"]                            # 推自己的 agent 分支
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +37,8 @@ SHARED = {"main", "master", "develop", "dev", "release"}
 
 
 def _git(args, cwd, check=True):
-    p = subprocess.run(["git"] + list(args), cwd=str(cwd), capture_output=True,
+    git = os.environ.get("HARNESS_GIT") or "git"
+    p = subprocess.run([git, *args], cwd=str(cwd), capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
     out = ((p.stdout or "") + (p.stderr or "")).strip()
     if check and p.returncode != 0:
@@ -129,9 +132,17 @@ def cmd_finish(a) -> int:
     rc = _rebase_or_stop(cwd, a.base)
     if rc:
         return rc
-    if a.test:
-        print("跑测试：%s" % a.test, flush=True)
-        p = subprocess.run(a.test, cwd=str(cwd), shell=True)
+    use_shell = a.test_argv is None
+    command = a.test if use_shell else a.test_argv
+    if command:
+        print("跑测试：%s" % command, flush=True)
+        try:
+            p = subprocess.run(command, cwd=str(cwd), shell=use_shell)
+        except OSError as exc:
+            if use_shell:
+                raise
+            print("✗ 无法启动测试程序：%s" % exc, file=sys.stderr)
+            return 4
         if p.returncode != 0:
             print("✗ 测试没过（rc=%d）—— 不能推送/合并。" % p.returncode, file=sys.stderr)
             return 4
@@ -195,13 +206,25 @@ def main(argv=None) -> int:
     p2 = sub.add_parser("sync", help="把当前分支 rebase 到最新 main")
     p2.set_defaults(fn=cmd_sync)
     p3 = sub.add_parser("finish", help="收尾：rebase + 测试，可选推送")
-    p3.add_argument("--test", default="", help="收尾时要跑的测试命令")
+    tests = p3.add_mutually_exclusive_group()
+    tests.add_argument("--test", default="", help="收尾时交给 Shell 执行的测试命令")
+    tests.add_argument("--test-argv", nargs=argparse.REMAINDER,
+                       help="直接运行程序，后续参数原样传给该程序；gflow 选项须放在前面")
     p3.add_argument("--push", action="store_true", help="推送当前 agent 分支")
     p3.set_defaults(fn=cmd_finish)
     p4 = sub.add_parser("templates", help="把可配置的 CODEOWNERS / PR 模板写进 .github/")
     p4.add_argument("--force", action="store_true", help="覆盖已有文件")
     p4.set_defaults(fn=cmd_templates)
-    a = ap.parse_args(argv)
+    a, extra = ap.parse_known_args(argv)
+    test_argv = getattr(a, "test_argv", None)
+    # argparse 将独立的 -- 和后续内容留在 extra，它们属于测试程序。
+    if test_argv and extra and extra[0] == "--":
+        test_argv.extend(extra)
+        extra = []
+    if extra:
+        ap.error("unrecognized arguments: %s" % " ".join(extra))
+    if test_argv is not None and (not test_argv or not test_argv[0]):
+        p3.error("--test-argv 需要指定测试程序")
     try:
         return int(a.fn(a))
     except RuntimeError as e:

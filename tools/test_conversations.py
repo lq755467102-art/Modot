@@ -3,19 +3,49 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from loop import workbench as W
 from loop.windows_paths import io_path, resolve_path
 
 
+def cleanup_verification_leases(home):
+    from loop import sandbox_lifecycle, verification_workspace as pool
+
+    journal_root = home / "verification-leases"
+    with pool._lock:
+        owned = [lease for lease in pool._leases if lease["journal"].parent == journal_root]
+    for lease in owned:
+        if lease["busy"]:
+            raise AssertionError(f"Fixture still owns a running check: {lease['scope']}")
+        pool.discard(lease)
+
+    # Retirement removes a lease from the pool before the recycler closes its lock.
+    with pool._lock:
+        recycler = pool._cleanup_worker
+    if recycler is not None:
+        recycler.join(timeout=10)
+        if recycler.is_alive():
+            raise AssertionError(f"Verification reclamation still running for {home}")
+
+    # Background reclamation can leave a journal when another recycler holds
+    # the recovery mutex. Retry only this fixture's retired journals.
+    for journal in journal_root.glob("*.retired"):
+        outcome, _ = sandbox_lifecycle.reclaim_journal(journal, background=False)
+        if io_path(journal).exists():
+            raise AssertionError(f"Could not reclaim fixture journal {journal}: {outcome}")
+
+
 class ConversationFixture:
-    def setUp(self, *, defer_temp_cleanup=False):
+    def setUp(self, *, defer_temp_cleanup=False, cleanup_verification=False):
         # AppContainer supplies a writable TEMP even when the checkout is a volume root.
         # An extended root lets cleanup reach long descendants and retain
         # TemporaryDirectory's handling of read-only Git objects.
         temporary = io_path(tempfile.gettempdir(), tree=True)
+        defer_temp_cleanup = defer_temp_cleanup or cleanup_verification
         temp_options = {"delete": False} if defer_temp_cleanup else {}
         self.temp = tempfile.TemporaryDirectory(prefix="modot-test-", dir=temporary, **temp_options)
         if not defer_temp_cleanup:
@@ -59,6 +89,37 @@ class ConversationFixture:
                 return 200, {"text": text, "policy": kwargs["policy"]}
 
         self.sv = Server()
+        self._owns_verification_cleanup = cleanup_verification
+        if cleanup_verification:
+            self._defer_verification_cleanup()
+
+    def _defer_verification_cleanup(self):
+        home = W.home()
+        collectors = []
+
+        def create_thread(*args, **kwargs):
+            thread = threading.Thread(*args, **kwargs)
+            if thread.name == "workbench-process" and W.P.data_root() == self.root:
+                collectors.append(thread)
+            return thread
+
+        # An exit receipt can be visible before the collector finishes writing.
+        workbench_threads = SimpleNamespace(**dict(vars(threading), Thread=create_thread))
+        thread_patch = patch.object(W, "threading", workbench_threads)
+        thread_patch.start()
+        self.addCleanup(thread_patch.stop)
+        self.addCleanup(self._cleanup_verification_fixture, home, collectors)
+
+    def _cleanup_verification_fixture(self, home, collectors):
+        for collector in collectors:
+            if collector.ident is not None:
+                collector.join(timeout=10)
+                self.assertFalse(collector.is_alive(), f"Process collector still running for {home}")
+        cleanup_verification_leases(home)
+        journal_root = home / "verification-leases"
+        remaining = [*journal_root.glob("*.json"), *journal_root.glob("*.retired")]
+        self.assertFalse(remaining, f"Verification journals still present for {home}: {remaining}")
+        self.temp.cleanup()
 
     def call(self, method, suffix="", body=None):
         return W.handle(

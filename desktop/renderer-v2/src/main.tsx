@@ -5,11 +5,11 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import "./style.css";
-import "virtual:legacy-conversation.css";
+import "./conversation-base.css";
 import "./surface-navigation.css";
 import "./code-review.css";
 import "./settings.css";
-import "../../renderer/fonts.css";
+import "./application-fonts.css";
 const client = new QueryClient({
   defaultOptions: {
     queries: {

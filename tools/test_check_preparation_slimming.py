@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from tools.test_executor_protected_reuse import ExecutorReuse
 from loop import workbench as W
-from loop import directory_generation as DG
+from loop import directory_generation as DG, sandbox_lifecycle
 from loop import safe_executor as S,verification_workspace as pool
 from loop.tools import current_call,set_call,reset_call
 from loop.windows_paths import io_path
@@ -339,21 +339,48 @@ class CheckPreparation(ExecutorReuse):
         restored['busy']=False
         pool.discard(restored)
 
+    def _checkout_handoff_fixture(self, scope):
+        lease = pool.checkout(scope)
+        self.addCleanup(self._reclaim_handoff_fixture, lease)
+        return lease
+
+    def _reclaim_handoff_fixture(self, lease):
+        base, journal = lease['base'], lease['journal']
+        self.assertEqual(journal, W.home() / 'verification-leases' / (base.name + '.json'))
+        with pool._lock:
+            pooled = next((item for item in pool._leases if item['journal'] == journal), None)
+        if pooled is not None:
+            self.assertEqual(pooled['base'], base)
+            # These fixtures create handoff records without starting a process.
+            pooled['busy'] = False
+            pool.discard(pooled)
+        elif io_path(journal).is_file():
+            with sandbox_lifecycle.lease_lock(journal):
+                saved = json.loads(io_path(journal).read_text(encoding='utf8'))
+                self.assertEqual((saved['base'], saved['name']), (str(base), lease['name']))
+                self.assertEqual(tuple(saved['scope']), tuple(lease['scope']))
+                # Undo the simulated handoff/PIDs using the original fixture owner.
+                pool.record(dict(lease, busy=False, clean=False))
+            outcome, _ = sandbox_lifecycle.retire_owned(base)
+            self.assertEqual(outcome, 'removed')
+
+        self.assertFalse(io_path(journal).exists(), journal)
+        self.assertFalse(io_path(journal.with_suffix('.retired')).exists(), journal)
+        self.assertFalse(io_path(base).exists(), base)
+
     def test_retained_cache_tampering_does_not_gain_trust_with_restored_mtime(self):
         import os
         scope=(self.t['id'],'task:tamper',str(self.code))
-        lease=pool.checkout(scope);base=lease['base']
+        lease=self._checkout_handoff_fixture(scope);base=lease['base']
         (base/'workspace').mkdir();(base/'scratch').mkdir()
         file=base/'workspace/ready.txt';file.write_text('before')
         lease.update(busy=False,bytes=6);pool.cleanup()
         stamp=file.stat();file.write_text('edited');os.utime(file,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
         self.assertIsNone(pool.restore(scope),'changed cache content must not be trusted across controllers')
-        # Explicitly dispose only this test-owned retained directory.
-        lease['journal']=W.home()/'verification-leases'/(base.name+'.json');pool.discard(lease)
 
     def test_unknown_process_and_other_task_are_not_adopted(self):
         scope=(self.t['id'],'task:unknown',str(self.code))
-        lease=pool.checkout(scope);(lease['base']/'workspace').mkdir();(lease['base']/'scratch').mkdir()
+        lease=self._checkout_handoff_fixture(scope);(lease['base']/'workspace').mkdir();(lease['base']/'scratch').mkdir()
         self.assertIsNone(pool.restore(scope),'in-flight directory is not a clean handoff')
         lease['busy']=False;pool.cleanup()
         self.assertIsNone(pool.restore((self.t['id'],'task:other',str(self.code))))
@@ -365,7 +392,6 @@ class CheckPreparation(ExecutorReuse):
             pool._clean_unused([journal])
         self.assertTrue(journal.exists())
         self.assertTrue(lease["base"].is_dir())
-        pool.discard(dict(lease,journal=journal))
 
     def test_handoff_discards_old_process_notification_cursor(self):
         scope=(self.t['id'],'task:watch-cursor',str(self.code))

@@ -32,7 +32,7 @@ def saved_config(thread):
     previous=dict(thread.get("execution", defaults()))
     limit=previous.get('contextLimit',0)
     if type(limit) is int and 0<limit<MIN_CONTEXT_LIMIT:previous['contextLimit']=MIN_CONTEXT_LIMIT
-    return validate(dict(previous, crew="l0", purpose="execute", subtaskId=None))
+    return validate(dict(previous, crew="l0", purpose="execute", delegationId=None, subtaskId=None))
 
 
 # 按执行模式定义返回声明的角色组合，执行者始终存在。
@@ -88,15 +88,11 @@ def runner_config(value, root=None):
         ):
             raise W.Problem("invalid_child", "子任务配置不属于实际派发", 403)
     if value["crew"] == "l4":
-        if not value.get("delegationId") or root is None:
-            raise W.Problem(
-                "delegation_required",
-                "L4需要人锁约定和持续任务容器，不能作为普通run-task运行",
-                409,
-            )
+        raise W.Problem("delegation_retired", "旧约定只供查看，请确认新的 L0 约定", 409)
+    if value.get("delegationId"):
         from . import delegations
 
-        thread = binding(root)
+        thread = binding(root) if root else None
         if not thread:
             raise W.Problem("wrong_source", "持续委托不属于私有会话", 403)
         delegations.authorize_config(value, thread["id"])
@@ -133,6 +129,9 @@ def validate(value):
             and (
                 not isinstance(value["delegationId"], str)
                 or len(value["delegationId"]) != 32
+                or any(c not in "0123456789abcdef" for c in value["delegationId"])
+                or value["purpose"] != "execute"
+                or value.get("subtaskId") is not None
             )
         )
     ):
@@ -161,8 +160,6 @@ def validate(value):
     if 0<value['contextLimit']<MIN_CONTEXT_LIMIT:
         raise W.Problem('invalid_execution','手动上下文上限最低128K（131072 token）；0表示按模型自动')
     value.update(parallelRoles=False, backgroundPlanner=False)
-    if value['crew'] == 'l0':
-        value['delegationId'] = None
     return value
 
 
@@ -214,7 +211,15 @@ def for_send(ident, body):
     require_conversation_crew(body.get('crew', 'l0'))
     if body.get("max_turns") is not None:
         value = validate(dict(value, maxTurns=body["max_turns"]))
-    if body.get("purpose") == "delegation_draft":
+    purpose = body.get("purpose")
+    if purpose is None:
+        directory = W.P.data_root() / "runs" / ident
+        checkpoint = W.read(directory / "session.json")
+        if native_draft_checkpoint(checkpoint_config(directory, checkpoint)):
+            from .task_input import classify
+            if classify(str(body.get("text", "")), checkpoint) != "new":
+                purpose = "delegation_draft"
+    if purpose == "delegation_draft":
         value.update(
             crew="l0",
             purpose="delegation_draft",
@@ -222,7 +227,7 @@ def for_send(ident, body):
             modelCalls=min(value["modelCalls"], 6),
             delegationId=None,
         )
-    elif body.get("purpose") not in (None, "execute"):
+    elif purpose not in (None, "execute"):
         raise W.Problem("invalid_execution", "未知发送用途")
     return value
 
@@ -304,6 +309,10 @@ def checkpoint_config(directory, checkpoint):
             row = {}
         config = row.get('config') if isinstance(row, dict) and row.get('runId') == run_id else None
         if isinstance(config, dict) and config.get('crew'):
+            if row.get('entry') == 'native_l0':
+                config = dict(config, entry=row['entry'])
+                if row.get('delegationVersion'):
+                    config["delegationVersion"] = row["delegationVersion"]
             return config
     # Old unmanaged runs only recorded this mode marker. It can block replay, never authorize it.
     try:
@@ -314,17 +323,31 @@ def checkpoint_config(directory, checkpoint):
         return {}
 
 
+def delegation_draft(config):
+    return config.get('crew') == 'l0' and config.get('purpose') == 'delegation_draft'
+
+
+def native_draft_checkpoint(config):
+    return delegation_draft(config) and config.get('entry') == 'native_l0'
+
+
+def same_delegation(saved, jid, version):
+    return bool(jid and version and saved.get("entry") == "native_l0"
+                and saved.get("delegationId") == jid and saved.get("delegationVersion") == version)
+
+
 def legacy_checkpoint(config):
-    return config.get('crew') in ('l1', 'l2', 'l3', 'l4') or config.get('purpose') == 'delegation_draft'
+    return (config.get('crew') in ('l1', 'l2', 'l3', 'l4')
+            or delegation_draft(config) and not native_draft_checkpoint(config))
 
 
 def retired_checkpoint(config):
     crew = config.get("crew")
-    return crew in ("l1", "l2", "l3") or (crew == "l4" and not config.get("delegationId"))
+    return crew in ("l1", "l2", "l3", "l4")
 
 
 # 先由 `permissions.py` 冻结已绑定会话的执行权限，再持久化本轮预算与状态。
-def begin(session, config, root):
+def begin(session, config, root, *, entry=None):
     from . import permissions
     permissions.freeze(session.run_id, Path(session.dir).name)
     if not binding(root):
@@ -332,10 +355,11 @@ def begin(session, config, root):
     config = validate(config)
     from . import context_inspection
     context_inspection.begin(session, root, roles_for_crew(config['crew']))
+    delegation_version = None
     if config.get("delegationId"):
         from . import delegations
 
-        delegations.reserve_run(session, config)
+        delegation_version = delegations.reserve_run(session, config)
     row = dict(
         runId=session.run_id,
         config=config,
@@ -348,6 +372,11 @@ def begin(session, config, root):
         policy="resource_capabilities",
         charterEffective="off",
     )
+    if entry:
+        row['entry'] = entry
+    if delegation_version:
+        row.update(entry="native_l0", delegationVersion=delegation_version)
+        session.continuous_delegation = True
     target = path(session)
     # 同一运行的预算只创建一次；重启/恢复不能借重新 begin 清零已经消耗的调用额度。
     with FileLock(target.with_suffix(".lock")):
@@ -507,7 +536,7 @@ def view(ident, sv):
         routes=ROUTES,
         nextReviewerReserve=0,
         permissions=projects.scope(ident)["resources"],
-        budgetNotice="启用测试者时，从本轮总额度内预留复核调用，其他角色和子任务不能使用。预算为逻辑请求次数，并非金额上限；接口重试或备用模型可能另计费用。修改只作用下一轮。",
+        budgetNotice="预算按逻辑请求次数计算，接口重试或备用模型可能另计费用。下轮设置只作用于新运行，持续委托使用已确认的额度。",
         migration="新的普通任务使用默认 L0。执行方式不会扩大资料授权。",
     )
 

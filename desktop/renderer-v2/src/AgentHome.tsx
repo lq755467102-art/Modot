@@ -3,36 +3,46 @@
 
 import { useUiLanguage } from "./UiLanguage";
 import {createPortal} from "react-dom";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef, useImperativeHandle, type Ref } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef, useImperativeHandle, type Ref } from "react";
 import { UiIcon } from "./UiIcon";
-import { LegacyPage, useNarrowConversationSidebar } from "./LegacyPage";
-import { useConversationDock, type GitHubPageReference } from "./ConversationDock";
-import { nextRunLabel, ScheduledTasks, useScheduledPlans } from "./ScheduledTasks";
+import { ConversationLayout, useNarrowConversationSidebar } from "./ConversationLayout";
+import { useConversationDock } from "./ConversationDock";
+import { nextRunLabel, ScheduledTasks } from "./ScheduledTasks";
 import { RetainedDialog } from "./RetainedDialog";
 import { Dialog } from "./Dialog";
-import { LegacyContextButton, RuntimeModelBadge } from "./LegacyRunStatus";
+import { LegacyContextButton } from "./LegacyRunStatus";
 import { ComposerModel, useComposerModel } from "./ComposerModel";
 import {callResult,groupToolActivity,timelineToolCall} from "./toolActivityGroups";
 import { parentEvent, pendingQuestion, projectConversation, recordedNativeRuns, roleLabel } from "./conversationProjection";
-import { CodeReviewDrawer, type ReviewBookmark } from "./CodeReviewDrawer";
+import { CodeReviewDrawer } from "./CodeReviewDrawer";
 import { RunningChanges, useRunChanges } from "./RunChanges";
 import { BrowserPane } from "./BrowserPane";
 import { ConversationSidebar } from "./ConversationSidebar";
-import type { ReviewLocation } from "./InlineCodeChanges";
 import { ContextInspection } from "./ContextInspection";
-import { SubtaskPane } from "./SubtaskPane";
-import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, agentReadKey, emptySideState, sideLabels, useSubtaskOverview, type SearchSource, type SideState, type SideTab, type WebSource } from "./ConversationSideTabs";
-import { ConversationWorkspace, hasSelectedWorktree, prepareConversationWorktree, type WorktreeChoice } from "./ConversationWorkspace";
-import { IntegrationPane } from "./IntegrationPane";
+import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./ConversationWorkflowSettings";
+import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, agentReadKey, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
+import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, APIError, loadJSON, saveJSON, reconcileReceipts } from "./client";
 import { useThreadReader } from "./useThreadReader";
-import type { EventRow } from "./domain";
-import { ConversationTimeline, type PendingUserMessage } from "./ConversationTimeline";
+import { ConversationTimeline } from "./ConversationTimeline";
 import { useConversationScroll } from "./useConversationScroll";
 import {ForkOrigin} from "./ForkOrigin";
 import { HistoryControls } from "./HistoryControls";
-import {ConversationHistoryRail, roundRoute, type HistoryRound, type RoundPage} from "./ConversationHistoryRail";
+import { ConversationHistoryRail } from "./ConversationHistoryRail";
+import { useConversationHistoryNavigation } from "./useConversationHistoryNavigation";
+import { useConversationSideTabs } from "./useConversationSideTabs";
+import { useConversationReview } from "./useConversationReview";
+import { useWorkroomFileRequests } from "./useWorkroomFileRequests";
+import { useComposerDrafts } from "./useComposerDrafts";
+import { useConversationAttachments } from "./useConversationAttachments";
+import { useComposerRequests } from "./useComposerRequests";
+import { conversationsKey, useNewConversationCreation, useNewConversationSetup } from "./useNewConversationCreation";
+import { useConversationProjects } from "./useConversationProjects";
+import { useConversationNavigation } from "./useConversationNavigation";
+import { useConversationDiscussion } from "./useConversationDiscussion";
+import { useConversationScheduling } from "./useConversationScheduling";
+import { requestConversationDelegationDraft } from "./DelegationControl";
 import type {ChromeCommand} from "./App";
 import { ComposerApproval, permissionPath, usePermissionRequests } from "./PermissionReview";
 import { RepositoryImportHelp, repositoryImportIssue } from "./RepositoryImportHelp";
@@ -43,9 +53,6 @@ import "./conversation-composer.css";
 import { appendDraftText, type DraftTarget, type PendingHandoff, type WriteActiveDraft } from "./ToolHandoff";
 import type {
   Conversation,
-  Project,
-  ProjectDirectory,
-  Attachment,
   ConversationScope,
   RestorationPlan,
   EvidenceAction,
@@ -53,56 +60,31 @@ import type {
   ExecutionConfig,
   Delegation,
 } from "./generated";
-import { DelegationControl, initialAgreement } from "./DelegationControl";
-import { RestorationHistory } from "./RestorationControl";
-import { ProjectScope } from "./ProjectScope";
-import { chooseFolderProject } from "./projectFolder";
 import {NewFolderProject} from './NewFolderProject';
-import { NewConversationHome, newChatWorktreeRoots, type CreationAttempt, type SetupDraft } from "./NewConversationSetup";
+import { NewConversationHome } from "./NewConversationSetup";
 import { WorkroomChangeLinks, type WorkroomFileTarget } from "./WorkroomChangeLink";
 import {ResourceLinkOwner, type ResourceSidePage} from "./ResourceLinks";
 import { ProjectActivity } from "./ProjectActivity";
 import { ProjectWork } from "./ProjectWork";
 import { AttachmentPane } from "./AttachmentPane";
-import {attachmentImageKey,MessageAttachments} from "./ComposerInputs";
+import { attachmentNeedsReselection, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
-import { ArtifactPane } from "./ArtifactPane";
 import ImageArtifactTab from "./ImageArtifactTab";
-import { CodeActivity } from "./CodeActivity";
-import { DebugEvidence } from "./DebugEvidence";
 import { StageProgress } from "./StageProgress";
-import type { EvidenceGap } from "./checkEvidence";
 import { RoleHeartbeat } from "./RoleHeartbeat";
 import { ComposerPermissions, type PermissionMode } from "./ComposerPermissions";
 import { ComposerFeedback } from "./ComposerRunStatus";
 import { ConversationRecordStatus } from "./ConversationRecord";
 import { EvidenceInspector } from "./EvidenceInspector";
-import { CorrectionQueue } from "./Corrections";
-import { DeliveryReview } from "./DeliveryReview";
-import { ApplicationPane } from "./ApplicationPane";
-import {
-  DiscussionContext,
-  DiscussionDraftDialog,
-  type DiscussionDraft,
-} from "./DiscussionContext";
+import { DiscussionDraftDialog } from "./DiscussionContext";
+import { readAtlasActivity, type AtlasActivity } from "./workroomAtlasData";
 const base = "/api/v2/conversations";
-type NewChatRoute = { entry: string | null; returnTo: string };
-type PendingWorktree = WorktreeChoice & { reason?: string };
-const defaultNewChatRoute: NewChatRoute = { entry: null, returnTo: "" };
-const conversationsKey = ["conversations"] as const;
-const projectsKey = ["projects"] as const;
-const setupKey = (entry: string | null) => entry ? "project-draft:" + entry : "";
-
-function creationMayHaveCompleted(error: unknown) {
-  return !(error instanceof APIError) || ["unknown", "protocol", "client_version", "data_version"].includes(error.code) ||
-    error.status === 202 || error.status === 408 || error.status >= 500;
-}
 
 // 草稿、待确认操作和侧栏按所有者保存，异步回执归属于发起时的会话。
 const LinkedFileReview=lazy(()=>import("./LinkedFileReview"));
-export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, onSelection, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact }: {
+export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, selected, onSelection: select, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact, atlasWatchOwner, onAtlasActivity }: {
   onWorkbench: () => void; onOpenWorkroomFile: (file: WorkroomFileTarget) => void;
-  handoff?: PendingHandoff; onHandoffHandled: () => void; onSelection: (id: string) => void;
+  handoff?: PendingHandoff; onHandoffHandled: () => void; selected: string; onSelection: (id: string) => void;
   onNewChatBlockedReason: (reason: string) => void;
   onDraftTarget?: (target: DraftTarget | undefined) => void;
   draftWriter?: Ref<WriteActiveDraft>;
@@ -111,6 +93,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   linkPages: readonly ResourceSidePage[]; onCloseLinkPage: (id:string) => void;
   onOpenImageArtifact: (owner:string, artifactId:string, versionId:string, label:string) => string | undefined;
   onOpenWeb:(owner:string,url:URL)=>void;
+  atlasWatchOwner?: string;
+  onAtlasActivity?: (activity: AtlasActivity) => void;
 }) {
   const { t, locale } = useUiLanguage();
   const emptyDraftFeedback = t("输入内容后发送。");
@@ -118,64 +102,22 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const visible = chatActive && !settingsVisible;
   const narrowSidebar = useNarrowConversationSidebar();
   const sidebarDrawerOpen = visible && sidebarOpen && narrowSidebar;
-  const drawerActive = useRef(sidebarDrawerOpen);
-  drawerActive.current = sidebarDrawerOpen;
-  const readerHeading = useRef<HTMLHeadingElement>(null);
+  const { selectionRef, drawerActive, readerHeading, showConversation, closeSidebarDrawer, selectFromSidebar, focusReader } =
+    useConversationNavigation(selected, select, sidebarDrawerOpen, onHideSidebar,
+      () => closeSettings(false), () => historyNavigation.reset());
   const consumedHandoff = useRef(0);
   useEffect(()=>{if(needsExecutor(newExecution))setNewExecution(executorConfig(newExecution));},[newExecution,setNewExecution]);
-  const [selected, select] = useState("");
   const registeredDock = useConversationDock();
   const conversationDock = registeredDock?.owner === selected ? registeredDock : null;
-  const [scheduleRequest, setScheduleRequest] = useState<{ id: string }>();
   // 同一个会话视口可以挂在工作间右栏，跟随视口启用事件回读。
   const conversationVisible = !settingsVisible && (chatActive || conversationDock?.expanded === true);
-  // 请求跨 await 时用户可能切换会话；回写使用发起时的 owner，此引用用于决定是否跟随导航。
-  const selectionRef = useRef(selected);
   const composing = useRef(false);
-  selectionRef.current = selected;
-  const [drafts, updateDrafts] = useState<Record<string, string>>(() =>
-    loadJSON("conversation-drafts", {}),
-  );
-  const draftStore=useRef(drafts);
-  const [setupRoute, setSetupRoute] = useState(() => loadJSON("new-chat-route", defaultNewChatRoute));
-  const setupRouteRef = useRef(setupRoute);
-  const [setupDrafts, setSetupDrafts] = useState<Record<string, SetupDraft>>(() => loadJSON("new-chat-setup", {}));
-  const setupStore = useRef(setupDrafts);
-  const [worktreeChoices, setWorktreeChoices] = useState<Record<string, PendingWorktree>>(() =>
-    loadJSON("new-chat-worktree-choices", {}));
-  const worktreeStore = useRef(worktreeChoices);
-  function rememberWorktree(owner: string, value?: PendingWorktree) {
-    const next = { ...worktreeStore.current };
-    if (value) next[owner] = value;
-    else delete next[owner];
-    worktreeStore.current = next;
-    setWorktreeChoices(next);
-    saveJSON("new-chat-worktree-choices", next);
-  }
-  const [revealedChat, setRevealedChat] = useState<Conversation>();
-  const busyKeys=useRef(new Set<string>());
-  const inputOwner = selected || setupKey(setupRoute.entry);
-  const setup = setupDrafts[inputOwner] ?? { projectId: setupRoute.entry, title: "", workFolder: true };
-  function setDrafts(update:(old:Record<string,string>)=>Record<string,string>){
-    const next=update(draftStore.current);draftStore.current=next;
-    updateDrafts(next);
-  }
-  function saveSetup(owner: string, value?: SetupDraft) {
-    const next = { ...setupStore.current };
-    if (value) next[owner] = value;
-    else delete next[owner];
-    setupStore.current = next;
-    setSetupDrafts(next);
-    saveJSON("new-chat-setup", next);
-  }
-  // 首页草稿与已建档会话各有归属，回执只迁移发起创建的那一份。
-  const [busyOwners, setBusyOwners] = useState<Record<string, boolean>>({});
-  const busy = !!busyOwners[inputOwner];
-  // 按草稿或已建档会话的所有者记录在途发送，供界面与并发入口共同使用。
-  function setBusy(value: boolean, owner = inputOwner) {
-    if(value)busyKeys.current.add(owner);else busyKeys.current.delete(owner);
-    setBusyOwners((old) => old[owner]===value?old:({ ...old, [owner]: value }));
-  }
+  const destination = useNewConversationSetup(selected);
+  const { route: setupRoute, routeRef: setupRouteRef, inputOwner, setup } = destination;
+  const composerDrafts = useComposerDrafts(inputOwner);
+  const { drafts, draft, setDrafts, appendSavedDraft, busy, isSubmitting, setBusy,
+    pendingMessage, presentMessage, settleMessage } = composerDrafts;
+  const { sendComposerMessage, sendExistingReply } = useComposerRequests();
   const [executionOwners, setExecutionOwners] = useState<
     Record<string, boolean>
   >({});
@@ -185,22 +127,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     setExecutionOwners((old) => old[owner]===value?old:({ ...old, [owner]: value }));
   }
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [pendingMessages, setPendingMessages] = useState<Record<string, PendingUserMessage>>({});
-  const pendingMessage = pendingMessages[inputOwner];
-  const settleMessage = useCallback((owner: string, id: string, runId?: string) => {
-    setPendingMessages(previous => {
-      if (previous[owner]?.id !== id) return previous;
-      const next = {...previous};
-      if (runId) next[owner] = {...previous[owner],runId};
-      else delete next[owner];
-      return next;
-    });
-  }, []);
-  function presentMessage(owner: string, text: string, attachments?: PendingUserMessage["attachments"]) {
-    const message = {id:crypto.randomUUID(),text:text.trim(),submittedAt:Date.now(),attachments};
-    setPendingMessages(previous=>({...previous,[owner]:message}));
-    return message;
-  }
   const [globalError, setGlobalError] = useState("");
   const error = errors[inputOwner] || globalError;
   // 异步错误写入操作发起时的草稿或会话所有者。
@@ -210,31 +136,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const [seen, setSeen] = useState<Record<string, number>>(() =>
     loadJSON("conversation-seen-seq", {}),
   );
-  const [discussionDrafts, setDiscussionDrafts] = useState<
-    Record<string, DiscussionDraft>
-  >(() => loadJSON("discussion-drafts", {}));
-  const [discussionOwners, setDiscussionOwners] = useState<
-    Record<string, { draft: DiscussionDraft; busy: boolean; error?: string }>
-  >({});
-  const discussionDraft = discussionDrafts[selected];
-  useEffect(
-    () => saveJSON("discussion-drafts", discussionDrafts),
-    [discussionDrafts],
-  );
-  const [workflowPane, setWorkflowPane] = useState("materials");
+  const [workflowPane, setWorkflowPane] = useState<ConversationWorkflowPane>("materials");
   const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
   const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
-  const [evidenceOpen, setEvidenceOpen] = useState(false);
-  const [sideStates, setSideStates] = useState<Record<string, SideState>>(() => loadJSON("conversation-side-tabs", {}));
-  const openedLinkPages=useRef(new Set<string>());
-  const [reviews, setReviews] = useState<{owner:string;initial?:ReviewLocation;key:number}[]>([]);
-  const reviewSerial = useRef(0);
-  const reviewBookmarks = useRef(new Map<string,{navigation:number; position:ReviewBookmark}>());
+  const { sideStates, side, visibleTab, updateSide, showTab, closeSideTab, toggleCollapsed } =
+    useConversationSideTabs(selected, linkPages, onCloseLinkPage);
   const newTabButton = useRef<HTMLButtonElement>(null);
-  const reviewOpener = useRef<HTMLElement|null>(null);
-  const side = (selected ? sideStates[selected] : undefined) ?? emptySideState;
-  const visibleTab = side.collapsed ? undefined : side.active;
   const reviewOpen = visibleTab === "changes";
   const [webSources, setWebSources] = useState<Record<string, WebSource[]>>(() => loadJSON("conversation-web-sources", {}));
   const [seenSide, setSeenSide] = useState<Record<string, Record<string, string[]>>>(()=>loadJSON("side-read-content-v1",{}));
@@ -246,78 +154,29 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   },[]);
   const [sideChatRead, setSideChatRead] = useState<{tab:SideTab;owner:string;cursor:number}>();
   useEffect(()=>saveJSON("side-read-content-v1",seenSide),[seenSide]);
-  useEffect(() => {
-    saveJSON("conversation-side-tabs",Object.fromEntries(Object.entries(sideStates).map(([owner,state])=>{
-      const tabs=state.tabs.filter(tab=>!tab.startsWith("link:"));
-      return [owner,{...state,tabs,active:state.active?.startsWith("link:")?tabs.at(-1):state.active}];
-    })));
-  }, [sideStates]);
-  useLayoutEffect(()=>{
-    const added=linkPages.filter(page=>!openedLinkPages.current.has(page.id));
-    openedLinkPages.current=new Set(linkPages.map(page=>page.id));
-    if(!added.length)return;
-    setSideStates(old=>{
-      const next={...old};
-      for(const page of added){
-        const state=next[page.owner]??emptySideState;
-        const tab:SideTab=`link:${page.id}`;
-        next[page.owner]={tabs:[...state.tabs.filter(t=>t!=="start"&&t!==tab),tab],active:tab,collapsed:false};
-      }
-      return next;
-    });
-  },[linkPages]);
   useEffect(() => saveJSON("conversation-web-sources", webSources), [webSources]);
-  // 更新当前会话自己的侧栏状态，新会话沿用初始布局。
-  function updateSide(update: (state: SideState) => SideState) {
-    if (!selected) return;
-    setSideStates(old => ({...old, [selected]: update(old[selected] ?? emptySideState)}));
-  }
   function openConversationDetails() {
     if (!conversationDock) return;
     conversationDock.openConversation();
   }
+  function revealConversation() {
+    if (!closeSettings(false)) return false;
+    openConversationDetails();
+    return true;
+  }
   // 从设置进入侧栏时先还原会话视图。
   function openSideTab(tab: SideTab) {
-    if (!selected || !closeSettings(false)) return;
-    openConversationDetails();
-    updateSide(state => {
-      const tabs=tab==="start"?state.tabs:state.tabs.filter(t=>t!=="start");
-      return {tabs:tabs.includes(tab)?tabs:[...tabs,tab],active:tab,collapsed:false};
-    });
+    if (!selected || !revealConversation()) return;
+    showTab(tab);
   }
   function openAgent(id?: string, run?: string) {
     setAgentFocus(old => ({owner:selected,id,run,serial:(old?.serial ?? 0)+1}));
     openSideTab("agents");
   }
-  // 关闭当前会话的一项，若它正被选中则回到最后保留的页签。
-  function closeSideTab(tab: SideTab) {
-    if(tab.startsWith("link:"))onCloseLinkPage(tab.slice(5));
-    updateSide(state => {
-      const tabs = state.tabs.filter(item => item !== tab);
-      if(!tabs.length && tab!=="start")return {tabs:["start"],active:"start",collapsed:false};
-      return {...state, tabs, active: state.active === tab ? tabs.at(-1) : state.active};
-    });
-  }
-  // 绑定本会话与 `ReviewLocation` 的变更读取位置，重复定位同一结果也会触发抽屉导航。
-  function openCodeReview(initial?:ReviewLocation) {
-    if (!selected) return;
-    reviewOpener.current=document.activeElement as HTMLElement;
-    if (initial) {
-      const key = ++reviewSerial.current;
-      setReviews(old => [...old.filter(review => review.owner !== selected), {owner:selected, initial, key}]);
-    }
-    openSideTab("changes");
-  }
-  // 关闭审查后将焦点还给原触发控件，便于继续之前的阅读。
-  function closeCodeReview() {
-    closeSideTab("changes");
-    const opener=reviewOpener.current;
-    (opener?.isConnected?opener:document.querySelector<HTMLElement>('.conversation-header [aria-label="查看代码改动"]'))?.focus();
-  }
   // Empty sidebars open the navigation page without implying that a worker ran.
   function toggleSide() {
     if (!side.active) {openSideTab("start"); return;}
-    updateSide(state => ({...state, collapsed: !state.collapsed}));
+    toggleCollapsed();
   }
   // 网页选择成为当前草稿及来源记录，发送前用户仍可编辑。
   function quoteWeb(owner: string, text: string, source: WebSource) {
@@ -331,52 +190,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       ...(old[owner] ?? []).filter(item => item.url !== source.url),
     ].slice(0, 50)}));
   }
-  // 原动作可能来自另一个会话，审查目标独立保留 owner/run/action，切会话时关闭旧审查。
-  const [evidenceAction, setEvidenceAction] = useState<string | null>(null);
-  const [evidenceRun, setEvidenceRun] = useState("");
-  const [evidenceOwner, setEvidenceOwner] = useState("");
-  const [evidenceRequest, setEvidenceRequest] = useState(0);
-  const [evidenceGap, setEvidenceGap] = useState<EvidenceGap>();
-  useEffect(() => {
-    setEvidenceOpen(false);
-    setEvidenceAction(null);
-    setEvidenceRun("");
-    setEvidenceOwner("");
-    setEvidenceGap(undefined);
-  }, [selected]);
-  // 将原动作、轮次、归属会话和缺项引用传给证据视图。
-  const inspectEvidence = (id: string | null, run = "", owner = "", gap?: EvidenceGap) => {
-    if(!closeSettings(false))return;
-    openConversationDetails();
-    setEvidenceOwner(owner);
-    setEvidenceAction(id);
-    setEvidenceRequest(request => request + 1);
-    setEvidenceRun(run);
-    setEvidenceGap(gap);
-    setEvidenceOpen(true);
-  };
-  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
-  const [attachmentDrafts,setAttachmentDrafts]=useState(()=>loadJSON<Record<string,{id:string;imported:boolean}[]>>("composer-attachments-v1",{}));
-  const [removingAttachments,setRemovingAttachments]=useState<Record<string,boolean>>({});
-  const selectedAttachmentIds = attachmentDrafts[selected]?.map(item=>item.id) ?? [];
-  useEffect(()=>saveJSON("composer-attachments-v1",attachmentDrafts),[attachmentDrafts]);
-  const [projectOwners, setProjectOwners] = useState<Record<string, boolean>>(
-    {},
-  );
-  const [attachmentOwners, setAttachmentOwners] = useState<
-    Record<string, boolean>
-  >({});
-  const projectBusy = !!projectOwners[selected],
-    attachmentBusy = !!attachmentOwners[selected] || !!removingAttachments[selected];
-  // 资料范围和项目创建使用会话独立的忙碌键，避免更新时挡住无关会话。
-  function setProjectBusy(value: boolean, owner = selected) {
-    setProjectOwners((old) => old[owner]===value?old:({ ...old, [owner]: value }));
-  }
-  // `AttachmentPane.tsx` 报告导入或撤销仍在处理时，按对应会话标记忙碌。
-  function setAttachmentBusy(value: boolean, owner = selected) {
-    setAttachmentOwners((old) => old[owner]===value?old:({ ...old, [owner]: value }));
-  }
-  const scopeBusy = projectBusy || attachmentBusy || executionBusy;
+  const {
+    review, reviewNavigation, reviewBookmark, rememberReview, openCodeReview, closeCodeReview,
+    evidence, inspectEvidence, inspectReviewEvidence, selectEvidence, closeEvidence, reviewFromEvidence,
+  } = useConversationReview(selected, revealConversation, openSideTab, closeSideTab);
+  const {
+    projects, destinationError: setupDestinationError, projectBusy, setProjectBusy, folderOpening,
+    projectCreation, openProjectCreation, closeProjectCreation, newFolderProject, adoptFolderProject,
+    projectRemoval, setProjectRemoval, removingProject, projectRemovalError,
+    openProjectRemoval, confirmProjectRemoval, changeProjectVisibility,
+  } = useConversationProjects(selected, selectionRef, destination, getNewChatBlockedReason, showNewChatSetup, closeSidebarDrawer);
   // 归一异步异常消息并交给发起操作的会话显示。
   const fail = (e: unknown, owner = selected) =>
     setError(e instanceof Error ? e.message : String(e), owner);
@@ -403,14 +226,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       throw Error("当前会话已切换或草稿不可编辑，请重新选择。");
     }
     if (source && !/^https?:\/\//i.test(source.url)) throw Error("无法核对网页来源。");
-    const next = {...draftStore.current, [owner]:appendDraftText(draftStore.current[owner], text)};
-    if (!saveJSON("conversation-drafts", next, true)) throw Error("草稿未能保存，请检查本机存储后重试。");
-    setDrafts(() => next);
+    appendSavedDraft(owner, text);
     if (source) recordWebSource(owner,source);
   }
   useImperativeHandle(draftWriter, () => appendActiveDraft);
-  const schedules = useScheduledPlans(conversationVisible && !!thread?.scheduledPlanId);
-  const scheduledPlan = schedules.data?.plans.find(plan => plan.id === thread?.scheduledPlanId);
+  const { discussion, openDiscussion, closeDiscussion } = useConversationDiscussion(
+    selected, thread, selectionRef, select, openConversationDetails, conversations.refetch,
+  );
   const agents = useSubtaskOverview(thread?.subtaskOf ? "" : selected);
   useEffect(()=>{
     if(!selected||!agents.isSuccess||agents.error||agents.data.tasks.length||!side.tabs.includes("agents"))return;
@@ -424,38 +246,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   useEffect(() => {
     if (thread?.subtaskOf) select(thread.subtaskOf.parentId);
   }, [thread?.subtaskOf]);
-  // 切换会话前保留尚未登记的草稿或其在途写入归属，再切换当前选择。
-  function showConversation(id: string) {
-    if(!closeSettings(false))return;
-    if(id!==selected){setHistoryMenuOwner("");setRoundJump(undefined);latestRequested.current=false;}
-    selectionRef.current=id;select(id);
-  }
-  function closeSidebarDrawer() {
-    if (!drawerActive.current) return false;
-    onHideSidebar();
-    return true;
-  }
-  function openScheduledPage(planId?: string) {
-    setHistoryMenuOwner("");
-    if (planId) setScheduleRequest({ id: planId });
-    onOpenSchedules();
-    closeSidebarDrawer();
-  }
-  function closeScheduledPage() {
-    onOpenChat();
-    requestAnimationFrame(() => readerHeading.current?.focus({ preventScroll: true }));
-  }
-  function selectFromSidebar(id: string, focusReader = false) {
-    showConversation(id);
-    if (closeSidebarDrawer() || focusReader) requestAnimationFrame(() => {
-      if (selectionRef.current === id && !drawerActive.current) readerHeading.current?.focus({ preventScroll: true });
-    });
-  }
   function showNewChatSetup(projectId: string | null) {
-    const route = { entry: projectId, returnTo: selectionRef.current || setupRouteRef.current.returnTo };
-    setupRouteRef.current = route;
-    setSetupRoute(route);
-    saveJSON("new-chat-route", route);
+    const route = destination.enter(projectId, selectionRef.current);
     showConversation("");
     closeSidebarDrawer();
     requestAnimationFrame(() => {
@@ -476,37 +268,24 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     refetchInterval: 3000,
     refetchIntervalInBackground: !!selected,
   });
-  const chosenWorktree = worktreeChoices[selected];
-  const worktreePending = chosenWorktree && (currentScope.error || !hasSelectedWorktree(currentScope.data, chosenWorktree));
-  useEffect(() => {
-    if (chosenWorktree && !worktreePending) rememberWorktree(selected);
-  }, [selected, chosenWorktree, worktreePending]);
+  const {
+    attachments, attachmentsOpen, setAttachmentsOpen, scopeBusy, selectedAttachmentIds, pendingCancellation,
+    setAttachmentBusy, incomingFiles, consumeIncomingFiles, importFiles, addAttachmentSelection,
+    discardAttachmentSelection, attachmentRemoved, removeComposerAttachment,
+  } = useConversationAttachments(selected, busy, projectBusy || executionBusy, isSubmitting, currentScope.refetch, fail);
   const messageElement = useRef<HTMLElement>(null);
-  const historyState = useThreadReader(base, selected, !!thread?.runtime?.active, messageElement, conversationVisible);
+  const watchingAtlas = !settingsVisible && !!selected && atlasWatchOwner === selected;
+  const historyState = useThreadReader(base, selected, !!thread?.runtime?.active, messageElement, conversationVisible || watchingAtlas);
   const { history, visibleHistory, historyBefore } = historyState;
-  const canOpenWorkroom = useRef(conversationVisible);
-  canOpenWorkroom.current = conversationVisible;
-  const lastFileRequest = useRef("");
-  const workroomOpen = history.data?.events.filter(event =>
-    event.act === "workroom_open_requested" && parentEvent(event)).at(-1)?.workroomOpen as
-    { id: string; expiresAt: number } | undefined;
-  const openRequestId = workroomOpen?.id;
-  const openRequestExpiry = workroomOpen?.expiresAt;
   useEffect(() => {
-    if (!selected || !conversationVisible || !openRequestId || !openRequestExpiry ||
-        Date.now() >= openRequestExpiry * 1000 || lastFileRequest.current === openRequestId) return;
-    lastFileRequest.current = openRequestId;
-    const route = "/api/v2/workroom/file-open-response";
-    const request = { conversationId: selected, id: openRequestId };
-    void api<WorkroomFileTarget>(route, { ...request, state: "claimed" }).then(target => {
-      if (selectionRef.current === selected && canOpenWorkroom.current &&
-          target.conversationId === selected && Date.now() < openRequestExpiry * 1000) {
-        onOpenWorkroomFile({ ...target, agentRequestId: openRequestId });
-      } else {
-        return api(route, { ...request, state: "failed" });
-      }
-    }).catch(() => { /* Late and revoked requests never navigate the workroom. */ });
-  }, [selected, conversationVisible, openRequestId, openRequestExpiry, onOpenWorkroomFile]);
+    if (watchingAtlas && history.data && !history.error) {
+      onAtlasActivity?.(readAtlasActivity(selected, history.data.generation, history.data.events));
+    }
+  }, [watchingAtlas, selected, history.data, history.error, onAtlasActivity]);
+
+  const openConversationRecord = useWorkroomFileRequests(
+    selected, selectionRef, conversationVisible, history.data?.events, onOpenWorkroomFile,
+  );
   const currentRunId = thread?.runtime?.run_id;
   const lastGitHubRequest = useRef("");
   const githubRequest = history.data?.events.filter(event =>
@@ -538,52 +317,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const lastVisible = visibleHistory?.events.at(-1);
   const scroll = useConversationScroll(messageElement, selected,
     `${visibleHistory?.generation}:${lastVisible?.sourceOffset}:${lastVisible?.seq}:${pendingMessage?.id??""}`, settingsVisible, historyBefore === 0);
-  const [roundJump, setRoundJump] = useState<{owner:string; id:string; round?:HistoryRound; instant?:boolean}>();
-  const [historyMenuOwner, setHistoryMenuOwner] = useState("");
-  const landedResult = useRef<{node:HTMLElement; timer:number}|undefined>(undefined);
-  useEffect(()=>()=>{
-    if(landedResult.current){clearTimeout(landedResult.current.timer);delete landedResult.current.node.dataset.historyLanded;landedResult.current=undefined;}
-  },[selected]);
-  const latestRequested = useRef(false);
-  useLayoutEffect(()=>{if(!historyBefore&&latestRequested.current){latestRequested.current=false;scroll.toLatest();}},[historyBefore]);
-  // 轮次定位先切到对应历史页，等内容挂载后再滚动；过期会话的跳转请求不参与当前定位。
-  const jumpRequest = roundJump?.owner===selected ? roundJump : undefined;
-  const lookup = useQuery({queryKey:["history-round",selected,jumpRequest?.id],
-    queryFn:()=>api<RoundPage>(roundRoute(selected)+"?run="+encodeURIComponent(jumpRequest!.id)),
-    enabled:!!jumpRequest&&!jumpRequest.round,retry:(count,error)=>"status" in error&&error.status===425&&count<4});
-  const jumpRound = jumpRequest?.round ?? lookup.data?.rounds[0];
-  useEffect(()=>{
-    if(!jumpRequest || !jumpRound || !history.data || !visibleHistory) return;
-    const node=messageElement.current;
-    if(!node) return;
-    const round=jumpRound;
-    const matches=(event:EventRow)=>event.run_id===round.id&&(round.active||event.sourceOffset===round.offset);
-    if(historyBefore&&(round.active||(!visibleHistory.events.some(matches)&&historyState.liveWindow?.events.some(matches)))){
-      setRoundJump({...jumpRequest,instant:true});historyState.setHistoryBefore(0);return;
-    }
-    if(!visibleHistory.events.some(matches)&&round.before&&historyBefore!==round.before){
-      setRoundJump({...jumpRequest,instant:true});historyState.setHistoryBefore(round.before);return;
-    }
-    const frame=requestAnimationFrame(()=>{
-      const items=[...node.querySelectorAll<HTMLElement>(`[data-history-run="${CSS.escape(round.id)}"]`)].filter(item=>item.getClientRects().length);
-      const anchor=round.active?items.at(-1):items.find(item=>item.dataset.historyOffset===String(round.offset))??items.at(-1);
-      if(anchor){
-        const distance=anchor.getBoundingClientRect().top-node.getBoundingClientRect().top-22;
-        const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
-        scroll.jumpTo(node.scrollTop+distance,!reduced&&!jumpRequest.instant&&Math.abs(distance)<node.clientHeight);
-        if(landedResult.current){clearTimeout(landedResult.current.timer);delete landedResult.current.node.dataset.historyLanded;}
-        if(!reduced){
-          anchor.dataset.historyLanded="true";
-          landedResult.current={node:anchor,timer:window.setTimeout(()=>{delete anchor.dataset.historyLanded;landedResult.current=undefined;},700)};
-        }
-      }
-      else setError("此轮没有可定位的正文，原始记录可能已移除。");
-      setRoundJump(undefined);
+  const historyNavigation = useConversationHistoryNavigation(selected, messageElement, historyState, scroll, setError);
+  const { scheduleRequest, scheduledPlan, openScheduledPage, closeScheduledPage, openScheduledConversation } =
+    useConversationScheduling(thread?.scheduledPlanId, conversationVisible, {
+      onOpenSchedules, onOpenChat, closeSidebarDrawer, selectFromSidebar, focusReader,
+      closeHistoryMenu: historyNavigation.closeMenu, jumpToRound: historyNavigation.jumpToRound,
+      refreshConversations: conversations.refetch,
     });
-    return()=>cancelAnimationFrame(frame);
-  },[jumpRequest,jumpRound,history.data,visibleHistory,historyBefore]);
-  useEffect(()=>{if(jumpRequest&&lookup.error){setError(lookup.error.message);setRoundJump(undefined);}},[jumpRequest,lookup.error]);
-  useEffect(()=>{if(jumpRequest&&jumpRound?.before===historyBefore&&historyState.past.error){setError(historyState.past.error.message);setRoundJump(undefined);}},[jumpRequest,jumpRound,historyBefore,historyState.past.error]);
   // 只有最新历史成功读取后才更新已读游标；浏览旧页不将旧位置写作最新已读位置。
   useEffect(() => {
     if (selected && conversationVisible && !historyBefore && history.data && !history.error) {
@@ -597,16 +337,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     }
   }, [selected, conversationVisible, historyBefore, history.data, history.error]);
   useEffect(() => saveJSON("conversation-seen-seq", seen), [seen]);
-  const draft = drafts[inputOwner] || "";
-  // 附件取消可能尚待核对；保留本地标记，重新打开附件流程并暂停发送。
-  const pendingCancellation = selected
-    ? loadJSON<string>("attachment-cancel-" + selected, "")
-    : "";
-  useEffect(() => {
-    setAttachmentsOpen(!!(selected && loadJSON<string>("attachment-cancel-" + selected, "")));
-  }, [selected]);
-  useEffect(() => saveJSON("conversation-drafts", drafts), [drafts]);
-  useEffect(() => onSelection(selected), [selected, onSelection]);
   useEffect(() => {
     if (!handoff || consumedHandoff.current === handoff.id) return;
     // The owner was captured at the human handoff. A delayed render must not
@@ -616,7 +346,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (owner) showConversation(owner);
     else {
       showNewChatSetup(null);
-      if (setupStore.current[""]?.attempt) owner = "local-draft:" + crypto.randomUUID();
+      if (destination.read("")?.attempt) owner = "local-draft:" + crypto.randomUUID();
     }
     setDrafts(old => ({ ...old, [owner]: appendDraftText(old[owner], handoff.text) }));
     onHandoffHandled();
@@ -642,15 +372,21 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       window.removeEventListener("workbench-storage-error", warn);
     };
   }, []);
-  const modelUnavailable = modelControl.saving ? t("正在保存默认模型…")
-    : models.isPending ? t("正在读取模型设置…")
-    : models.error || models.data?.error ? t("模型设置读取失败，请在模型入口核对。") : "";
+  const modelUnavailable = modelControl.pendingMessage || (models.isPending ? t("正在读取模型设置…")
+    : models.error || models.data?.error ? t("模型设置读取失败，请在模型入口核对。") : "");
   const firstSendBlocked = modelUnavailable || (!models.data?.effective?.main?.model ? t("请先选择可用模型。") : "");
+  const { creatingChat, revealedChat, chosenWorktree, worktreePending, rememberWorktree, confirmNewChat, retryNewWorktree } =
+    useNewConversationCreation({
+      selected, selectionRef, currentScope, destination, composer: composerDrafts, defaultExecution: newExecution, sendComposerMessage,
+      getBlockedReason: getNewChatBlockedReason, destinationError: setupDestinationError, firstSendBlocked,
+      setError, fail, refreshConversations: conversations.refetch, showConversation,
+      focusNewConversation: focusReader,
+    });
   // 统一核对会话是否可发送、运行收尾和资料范围。
   function sendReason(text:string){
     if(thread?.archived)return t('此对话已归档，草稿保留。');
     if(thread?.subtaskOf)return t('请返回主会话继续输入。');
-    if(busy||busyKeys.current.has(inputOwner))return t('正在提交，草稿仍可继续编辑。');
+    if(busy||isSubmitting(inputOwner))return t('正在提交，草稿仍可继续编辑。');
     if(nativeEnd&&thread?.runtime?.active)return t('正在同步本轮结束状态…');
     if(scopeBusy)return t('正在导入资料或保存设置，请稍候。');
     if(pendingCancellation)return t('附件取消结果待核对，请打开资料处理。');
@@ -661,28 +397,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(awaitingQuestion&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
     return text.trim() ? "" : emptyDraftFeedback;
   }
-  // 将当前应用默认执行偏好作为新会话首份设置写入，续接已知建档身份。
-  async function initializeDraftConversation(id:string){
-    return api<ExecutionView>(base+'/threads/'+encodeURIComponent(id)+'/execution',executorBody({...newExecution,revision:1}));
-  }
-  async function sendComposerMessage(owner: string, text: string, next: ExecutionConfig,
-    scopeRevision?: string, operationId?: string, attachmentIds?: readonly string[],
-    githubPage?: GitHubPageReference|null,
-  ) {
-    const path = base + "/threads/" + encodeURIComponent(owner) + "/send";
-    const result = await api<{ runId?: string; queued?: boolean; request_id?: string; messageText?: string }>(
-      path, {
-        text, crew: "l0", expectedExecutionRevision: next.revision, expectedScopeRevision: scopeRevision,
-        ...(attachmentIds?.length?{attachmentIds}:{}),
-        ...(githubPage?{githubPage}:{}),
-      }, false, operationId,
-    );
-    if (result.queued && result.request_id) {
-      const key = ["followup-receipt", owner, result.request_id];
-      queryClient.setQueryData(key, old => old ?? {id: result.request_id, path, state: "queued", response: result});
-    }
-    return result;
-  }
   // 发送前要求资料/配置读取成功且附件取消已核对；修订号交给后端检查期间发生的并发变化。
   async function send(replyText = draft) {
     if(!selected||sendReason(replyText))return;
@@ -691,33 +405,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const attachmentsForSend = selectedAttachmentIds;
     const outgoing = presentMessage(id,text,attachmentsForSend.flatMap(attachmentId =>
       attachments.data?.attachments.find(item=>item.id===attachmentId && item.permission==="read")??[]));
-    if (historyBefore) {
-      latestRequested.current = true;
-      historyState.setHistoryBefore(0);
-    } else scroll.toLatest();
+    historyNavigation.toLatest();
     setBusy(true,id);
     setError('',id);
     try {
-      const route = base + "/threads/" + encodeURIComponent(id);
-      // The question may arrive before the execution poll catches up. Pin
-      // this answer to its actual run before selecting a write endpoint.
-      const settings = !answerRunId && thread?.runtime?.active ? execution.data : await api<ExecutionView>(route + '/execution');
-      const answerRun = settings?.current;
-      if (answerRunId && (answerRun?.runId !== answerRunId || !answerRun.config && answerRun.state !== 'retired'))
-        throw new Error('待答轮次已变化或无法核对，请刷新后重试。');
-      const answerConfig = answerRunId ? answerRun?.config : undefined;
-      if (answerConfig?.crew === 'l4') {
-        if(attachmentsForSend.length)throw Error(t("请先移除附件，再答复持续委托。"));
-        if (!answerConfig.delegationId) throw new Error('待答轮次的委托身份无法核对。');
-        await api(route + '/delegations/' + encodeURIComponent(answerConfig.delegationId) + '/start', {
-          confirm: true, answer: text, answerRunId,
-        });
-        settleMessage(id,outgoing.id);
-      } else {
-        const next = settings?.next ?? newExecution;
-        const queued = await sendComposerMessage(id, text, next, currentScope.data?.revision, outgoing.id, attachmentsForSend,await githubPage);
-        settleMessage(id,outgoing.id,queued.runId);
-      }
+      const runId = await sendExistingReply({
+        owner: id, text, operationId: outgoing.id, scopeRevision: currentScope.data?.revision,
+        attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
+        execution: execution.data, fallback: newExecution,
+      });
+      settleMessage(id, outgoing.id, runId);
       setWebSources(old => old[id] ? {...old,[id]:old[id].map(item =>
         text.includes("地址：" + item.url + "\n") ? {...item,sent:true} : item)} : old);
       // 成功发送只清空原文，等待期间已被用户改写的草稿继续保留。
@@ -732,29 +429,21 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setBusy(false,id);
     }
   }
-  function openScope(attachments = false, show = true) {
-    if (!selected || busy || scopeBusy || busyKeys.current.has(inputOwner)) return;
+  function openScope(attachments = false) {
+    if (!selected || busy || scopeBusy || isSubmitting(inputOwner)) return;
     if (attachments) {
-      if(show)setAttachmentsOpen(true);
+      setAttachmentsOpen(true);
     } else {
       setWorkflowPane("materials");
       openSettingsAt("resources");
     }
     return selected;
   }
-  const folderOpening=useRef(false);
-  const creatingChat = useRef(false);
-  const [projectCreation, setProjectCreation] = useState<{
-    selection: string; route: NewChatRoute; trigger: HTMLElement | null;
-  }>();
-  const [projectRemoval, setProjectRemoval] = useState<Project>();
-  const [removingProject, setRemovingProject] = useState(false);
-  const [projectRemovalError, setProjectRemovalError] = useState("");
   // 所有新建入口共用草稿与创建检查，避免同时登记同一个编辑起点。
   function getNewChatBlockedReason() {
     if (creatingChat.current) return t("正在创建会话，请稍候。");
     if (folderOpening.current) return t("正在准备项目，请稍候。");
-    if (busyKeys.current.has(inputOwner)) return t("正在提交，请稍候。");
+    if (isSubmitting(inputOwner)) return t("正在提交，请稍候。");
     if (scopeBusy) return t("正在处理资料或设置，请稍候。");
     return "";
   }
@@ -764,300 +453,19 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   function startNewChat(projectId: string | null = null) {
     if (!getNewChatBlockedReason()) showNewChatSetup(projectId);
   }
-  // 使用确认时选择的项目或独立目录建档，回执只迁移发起时的草稿。
-  async function confirmNewChat(sendFirst: boolean) {
-    if (selectionRef.current || getNewChatBlockedReason() || setupDestinationError || (sendFirst && firstSendBlocked)) return;
-    const route = setupRouteRef.current;
-    const owner = setupKey(route.entry);
-    const requested = setupStore.current[owner] ?? setup;
-    const firstText = draftStore.current[owner] || "";
-    const attempt: CreationAttempt = requested.attempt ?? {
-      id: crypto.randomUUID(),
-      body: {
-        title: Array.from(firstText.trim().split(/\r?\n/, 1)[0]).slice(0, 60).join("") || requested.title.trim() || t("新对话"),
-        projectId: requested.projectId,
-        workFolder: !requested.projectId,
-        ...(requested.permissionMode && {permissionMode: requested.permissionMode, confirmFullAccess: requested.permissionMode === "full"}),
-      },
-      worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
-      firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
-    };
-    const outgoing = attempt.firstMessage ? presentMessage(owner,attempt.firstMessage) : undefined;
-    let pendingOwner = owner;
-    creatingChat.current = true;
-    setBusy(true, owner);
-    setError("", owner);
-    if (!requested.attempt) saveSetup(owner, { ...requested, attempt });
-    let created: Conversation | undefined;
-    try {
-      const record = await api<Conversation>(base + "/threads", attempt.body, false, attempt.id);
-      if (!record.id || record.projectId !== attempt.body.projectId) {
-        throw new APIError(502, "protocol", "创建回执中的会话归属待核对，已保留草稿。");
-      }
-      created = record;
-      setBusy(true, record.id);
-      const threadRoute = base + "/threads/" + encodeURIComponent(record.id);
-      const choice = record.projectId && attempt.worktreeResourceId ?
-        { projectId: record.projectId, resourceId: attempt.worktreeResourceId } : undefined;
-      if (choice) rememberWorktree(record.id, choice);
-      let scope: ConversationScope | undefined;
-      let next: ExecutionConfig | undefined;
-      try {
-        next = (await initializeDraftConversation(record.id)).next;
-      } catch (failure) {
-        setError("会话已创建，运行偏好未保存。" + (failure instanceof Error ? failure.message : String(failure)), record.id);
-      }
-      if (choice) {
-        try {
-          scope = await prepareConversationWorktree(record.id, choice);
-          queryClient.setQueryData(["scope", record.id], scope);
-          rememberWorktree(record.id);
-        } catch (failure) {
-          rememberWorktree(record.id, { ...choice, reason: failure instanceof Error ? failure.message : String(failure) });
-        }
-      }
-      setDrafts(old => {
-        const text = [...new Set([old[record.id], old[owner]].filter(Boolean))].join("\n\n");
-        const drafts = { ...old, [record.id]: text };
-        delete drafts[owner];
-        return drafts;
-      });
-      saveJSON("conversation-drafts", draftStore.current);
-      saveSetup(owner);
-      queryClient.setQueryData<{ threads: Conversation[] }>(conversationsKey, old => ({
-        threads: [record, ...(old?.threads.filter(thread => thread.id !== record.id) ?? [])],
-      }));
-      if (outgoing) {
-        pendingOwner = record.id;
-        setPendingMessages(previous=>{
-          if (previous[owner]?.id !== outgoing.id) return previous;
-          const next = {...previous,[record.id]:previous[owner]};
-          delete next[owner];
-          return next;
-        });
-      }
-      if (!selectionRef.current && setupRouteRef.current === route) {
-        showConversation(record.id);
-        setRevealedChat(record);
-        requestAnimationFrame(() => {
-          if (selectionRef.current === record.id) readerHeading.current?.focus({ preventScroll: true });
-        });
-      }
-      if (next && attempt.firstMessage && outgoing && (!choice || scope)) {
-        try {
-          scope ??= await api<ConversationScope>(threadRoute + "/scope");
-          if (scope.projectId !== record.projectId ||
-              attempt.body.workFolder && !scope.resources.some(resource => resource.kind === "code" && resource.permission === "read" && resource.write))
-            throw Error("会话工作目录待核对，消息已保存在草稿。");
-          const result = await sendComposerMessage(record.id, attempt.firstMessage, next, scope.revision, attempt.id + "-first-message");
-          settleMessage(record.id,outgoing.id,result.runId);
-          setDrafts(old => old[record.id] === attempt.firstMessage ? {...old, [record.id]: ""} : old);
-          saveJSON("conversation-drafts", draftStore.current);
-        } catch (failure) {
-          settleMessage(record.id,outgoing.id);
-          fail(failure, record.id);
-        }
-      } else if (outgoing) settleMessage(record.id,outgoing.id);
-      void conversations.refetch();
-    } catch (failure) {
-      if (outgoing) settleMessage(pendingOwner,outgoing.id);
-      const receiptStorageUnavailable = requested.attempt && failure instanceof APIError && failure.code.startsWith("receipt_");
-      if (!creationMayHaveCompleted(failure) && !receiptStorageUnavailable)
-        saveSetup(owner, { ...requested, attempt: undefined });
-      fail(failure, owner);
-    } finally {
-      creatingChat.current = false;
-      setBusy(false, owner);
-      if (created) setBusy(false, created.id);
-    }
-  }
-  async function retryNewWorktree() {
-    const owner = selected;
-    if (!chosenWorktree || busyKeys.current.has(owner)) return;
-    setBusy(true, owner);
-    try {
-      const scope = await prepareConversationWorktree(owner, chosenWorktree);
-      queryClient.setQueryData(["scope", owner], scope);
-      rememberWorktree(owner);
-    } catch (failure) {
-      rememberWorktree(owner, { ...chosenWorktree, reason: failure instanceof Error ? failure.message : String(failure) });
-      await currentScope.refetch();
-    } finally {
-      setBusy(false, owner);
-    }
-  }
-  function openProjectCreation() {
-    if (getNewChatBlockedReason()) return;
-    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setProjectCreation({ selection: selectionRef.current, route: setupRouteRef.current, trigger });
-    closeSidebarDrawer();
-  }
-
-  function closeProjectCreation() {
-    const trigger = projectCreation?.trigger;
-    setProjectCreation(undefined);
-    if (trigger) requestAnimationFrame(() => {
-      if (!trigger.closest("[hidden],[inert]") && trigger.getClientRects().length &&
-          !document.querySelector('[aria-modal="true"]')) trigger.focus({ preventScroll: true });
-    });
-  }
-
-  async function updateProjectDirectory(project: Project) {
-    await queryClient.cancelQueries({ queryKey: projectsKey });
-    queryClient.setQueryData<ProjectDirectory>(projectsKey, current => {
-      const projects = (current?.projects ?? []).filter(item => item.id !== project.id);
-      const removedProjects = (current?.removedProjects ?? []).filter(item => item.id !== project.id);
-      (project.removed ? removedProjects : projects).push(project);
-      return { projects, removedProjects };
-    });
-    void queryClient.invalidateQueries({ queryKey: projectsKey });
-  }
-
-  async function adoptFolderProject(project: Project) {
-    const origin = projectCreation;
-    await updateProjectDirectory(project);
-    if (!origin || selectionRef.current !== origin.selection || setupRouteRef.current !== origin.route) return;
-    if (origin.selection) {
-      showNewChatSetup(project.id);
-      return;
-    }
-    const owner = setupKey(origin.route.entry);
-    const current = setupStore.current[owner] ?? { projectId: origin.route.entry, title: "", workFolder: true };
-    if (!current.attempt) saveSetup(owner, { ...current, projectId: project.id, worktreeResourceId: undefined });
-  }
-
-  async function newFolderProject(name?: string) {
-    if (!projectCreation || getNewChatBlockedReason()) return false;
-    const owner = projectCreation.selection;
-    folderOpening.current = true;
-    setProjectBusy(true, owner);
-    try {
-      const project = name === undefined ? await chooseFolderProject()
-        : await api<Project>("/api/v2/projects", { name, createFolder: true });
-      if (!project) return false;
-      await adoptFolderProject(project);
-      return true;
-    } finally {
-      folderOpening.current = false;
-      setProjectBusy(false, owner);
-    }
-  }
-
-  async function changeProjectVisibility(project: Project, removed: boolean) {
-    try {
-      const updated = await api<Project>("/api/v2/projects/" + encodeURIComponent(project.id) + "/visibility", {
-        removed, expectedRevision: project.visibilityRevision ?? 1, confirm: true,
-      });
-      await updateProjectDirectory(updated);
-    } catch (cause) {
-      if (cause instanceof APIError && cause.code === "project_active")
-        throw Error(t("请先结束项目中的活动会话，再移除项目。"));
-      if (cause instanceof APIError && cause.code === "project_visibility_changed") {
-        void projects.refetch();
-        throw Error(t("项目列表已变化，请刷新后重试。"));
-      }
-      throw Error(t(removed ? "无法移除项目，请稍后重试。" : "无法恢复项目，请稍后重试。"));
-    }
-  }
-
-  async function confirmProjectRemoval() {
-    if (!projectRemoval || removingProject) return;
-    setProjectRemovalError("");
-    setRemovingProject(true);
-    try {
-      await changeProjectVisibility(projectRemoval, true);
-      setProjectRemoval(undefined);
-    } catch (cause) {
-      setProjectRemovalError((cause as Error).message);
-    } finally {
-      setRemovingProject(false);
-    }
-  }
   const chromeHandled=useRef(0);
   useEffect(()=>{
     if(!chromeCommand||chromeCommand.serial===chromeHandled.current)return;
     chromeHandled.current=chromeCommand.serial;
     if(chromeCommand.action==="right-sidebar"&&selected&&!thread?.subtaskOf){toggleSide();}
-    if(chromeCommand.action==="history"&&selected){setHistoryMenuOwner(selected);}
+    if(chromeCommand.action==="history"&&selected){historyNavigation.openMenu();}
     if(chromeCommand.action==="new-chat")startNewChat();
     if(chromeCommand.action==="new-project")openProjectCreation();
   },[chromeCommand]);
-  // 将原会话的选中片段与项目快照冻结为讨论草稿，正式创建由后端决定背景范围。
-  function openDiscussion(text: string) {
-    if (!selected) return;
-    openConversationDetails();
-    setDiscussionDrafts((old) => ({
-      ...old,
-      [selected]: {
-        sourceId: selected,
-        projectId: thread?.projectId ?? null,
-        title: "讨论：" + (thread?.title || "当前事项").slice(0, 50),
-        background: text.slice(0, 10000),
-        excerpted: text.length > 10000,
-        associateProject: false,
-      },
-    }));
-  }
-  // 讨论使用打开草稿时的项目快照；回包只删除同一份草稿，保留用户随后编辑的新版本。
-  async function createDiscussion() {
-    const value = discussionDraft;
-    if (!value || discussionOwners[value.sourceId]?.busy) return;
-    const owner = value.sourceId;
-    let failure = "";
-    setDiscussionOwners((old) => ({ ...old, [owner]: { draft: value, busy: true } }));
-    try {
-      if (value.associateProject && value.projectId === undefined)
-        throw Error("旧草稿缺少项目关联快照，请重新打开背景后核对。");
-      const child = await api<Conversation>(
-        base + "/threads/" + owner + "/discussions",
-        {
-          title: value.title,
-          background: value.background,
-          associateProject: value.associateProject,
-          expectedProjectId: value.projectId,
-        },
-      );
-      setDiscussionDrafts((old) => {
-        if (old[owner] !== value) return old;
-        const next = { ...old };
-        delete next[owner];
-        return next;
-      });
-      await conversations.refetch();
-      if (selectionRef.current === owner) select(child.id);
-    } catch (e) {
-      failure = e instanceof Error ? e.message : String(e);
-    } finally {
-      setDiscussionOwners((old) => {
-        const next = { ...old };
-        if (failure) next[owner] = { draft: value, busy: false, error: failure };
-        else delete next[owner];
-        return next;
-      });
-    }
-  }
-  // 用 l0 轮次请求委托草案；草案仍需用户确认，此处仅请求起草，不启动委托。
   async function requestDraft(job: Delegation) {
     setWorkflowPane("task");
-    if(!settingsVisible)openSettingsAt("resources");
-    const v = job.versions.find(
-      (v) => v.id === (job.pendingVersion || job.activeVersion),
-    )!;
-    const scope = await api<ConversationScope>(
-      base + "/threads/" + job.conversationId + "/scope",
-    );
-    await api(base + "/threads/" + job.conversationId + "/send", {
-      text:
-        "只起草持续委托约定，不执行代码修改。用propose_delegation提交待用户确认的新版本，不能自锁、启动或验收。job_id=" +
-        job.id +
-        "，expected_revision=" +
-        job.revision +
-        "；已有草案：" +
-        JSON.stringify(v.spec),
-      crew: "l0",
-      purpose: "delegation_draft",
-      expectedScopeRevision: scope.revision,
-    });
+    if (!settingsVisible) openSettingsAt("resources");
+    await requestConversationDelegationDraft(job);
     await conversations.refetch();
   }
   // 恢复绑定已预览的计划和原证据版本；先排队纠正，仅在确认原会话不活跃且非 unknown 时唤起。
@@ -1108,10 +516,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }
 
   const [contextOpen,setContextOpen]=useState(false);
-  const [incomingFiles,setIncomingFiles]=useState<{owner:string;files:File[];id:string}>();
-  const consumeIncomingFiles=useCallback((id:string)=>{
-    setIncomingFiles(batch=>batch?.id===id ? undefined : batch);
-  },[]);
   const filePick=useRef<HTMLInputElement>(null);
   const composerInput=useRef<HTMLTextAreaElement>(null);
   function pickComposerFiles(accept: string) {
@@ -1129,15 +533,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       field.setSelectionRange(field.value.length,field.value.length);
     });
   }
-  const projects=useQuery<ProjectDirectory>({queryKey:projectsKey,queryFn:()=>api("/api/v2/projects"),refetchInterval:4000});
-  const setupProject = projects.data?.projects.find(project => project.id === setup.projectId);
-  const setupDestinationError = setup.attempt || !setup.projectId ? ""
-    : projects.error ? t("暂时无法核对项目，请稍后重试或选择普通会话。")
-    : projects.isPending ? t("正在读取项目…")
-    : !setupProject ? t("该项目已不可用，请重新选择归属。")
-    : setup.worktreeResourceId && !newChatWorktreeRoots(setupProject).some(root => root.id === setup.worktreeResourceId)
-      ? t("所选工作树来源已不可用，请重新选择工作位置。") : "";
-  const attachments=useQuery<{attachments:Attachment[]}>({queryKey:["attachments",selected],queryFn:()=>api(`${base}/threads/${selected}/attachments`),enabled:!!selected,refetchInterval:3000});
   const approvals = usePermissionRequests(true, selected);
   const savedPermission = approvals.isError ? undefined : approvals.data;
   const permissionMode = (!selected && setup.permissionMode) || savedPermission?.mode;
@@ -1169,7 +564,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const draftOwner = inputOwner;
     if (!savedPermission || (value === "full" && !window.confirm(t("为这条会话开启完全访问权限？本机文件和联网免常规审批，项目改动按文件暂存。系统关键位置禁止写入。")))) return;
     if (!owner) {
-      saveSetup(draftOwner, {...setup, permissionMode: value});
+      destination.save(draftOwner, {...setup, permissionMode: value});
       return;
     }
     try {
@@ -1183,48 +578,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       ]);
     }
   }
-  // 先确定会话资料所有者，再由 AttachmentPane 导入。
-  function importFiles(files:File[]){
-    if(!files.length)return;
-    if(busy||scopeBusy){fail(Error("当前仍在导入或核对资料，本次文件未导入；请等待输入区加号可用后再添加。"));return;}
-    const id=openScope(true,false);
-    if(id)setIncomingFiles({owner:id,files,id:crypto.randomUUID()});
-  }
-  function addAttachmentSelection(owner:string,id:string,imported:boolean) {
-    setAttachmentDrafts(old=>old[owner]?.some(item=>item.id===id)?old:{...old,[owner]:[...old[owner]??[],{id,imported}]});
-  }
-  function discardAttachmentSelection(owner:string,ids:readonly string[]) {
-    setAttachmentDrafts(old=>{
-      const remaining=old[owner]?.filter(item=>!ids.includes(item.id));
-      if(!remaining||remaining.length===old[owner].length)return old;
-      const next={...old};
-      if(remaining.length)next[owner]=remaining;else delete next[owner];
-      return next;
-    });
-  }
-  function attachmentRemoved(owner:string,id:string) {
-    discardAttachmentSelection(owner,[id]);
-    void queryClient.invalidateQueries({queryKey:attachmentImageKey(owner)});
-  }
-  async function removeComposerAttachment(id:string) {
-    const owner=selected;
-    if(!owner||busy||scopeBusy)return;
-    // Removing a reused image from the draft leaves its older message available.
-    if(!attachmentDrafts[owner]?.find(item=>item.id===id)?.imported){
-      discardAttachmentSelection(owner,[id]);
-      return;
-    }
-    setRemovingAttachments(old=>({...old,[owner]:true}));
-    try{
-      await api(base+"/threads/"+encodeURIComponent(owner)+"/attachments",{remove:id});
-      attachmentRemoved(owner,id);
-      await Promise.all([attachments.refetch(),currentScope.refetch()]);
-    }catch(error){fail(error,owner);}
-    finally{setRemovingAttachments(old=>({...old,[owner]:false}));}
-  }
   const sidebar=<ConversationSidebar projects={projects.data?.projects} removedProjects={projects.data?.removedProjects}
     threads={sidebarThreads} selected={selected}
-    onRemoveProject={project=>{closeSidebarDrawer();setProjectRemovalError("");setProjectRemoval(project);}}
+    onRemoveProject={openProjectRemoval}
     onRestoreProject={project=>changeProjectVisibility(project, false)}
     onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
     conversationActive={chatActive}
@@ -1243,7 +599,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <button type="button" onClick={()=>openScheduledPage(thread.scheduledPlanId)}>{t("计划设置")}</button>
     </div>}
     {thread?.projectId&&!thread.readonlyEvidence&&<ProjectActivity key={selected + thread.projectId} conversationId={selected}
-      onSelect={(owner,id)=>{showConversation(owner);setRoundJump({owner,id});}}/>}
+      onSelect={(owner,id)=>{showConversation(owner);historyNavigation.jumpToRound(owner,id);}}/>}
     {thread&&!thread.readonlyEvidence&&(thread.projectId||currentScope.data?.resources.some(resource=>resource.kind==="code"))&&
       <ProjectWork key={selected} conversationId={selected}/>}
   </> : null;
@@ -1368,8 +724,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         else openCodeReview();
       }}/>
   </>;
-  const delegationReply = currentConfig?.crew === 'l4' && !!currentConfig.delegationId;
-  const question = delegationReply || currentConfig?.crew === 'l0' && currentConfig.purpose !== 'delegation_draft'
+  const delegationReply = currentConfig?.crew === 'l0' && !!currentConfig.delegationId;
+  const question = currentConfig?.crew === 'l0' && currentConfig.purpose !== 'delegation_draft'
     ? awaitingQuestion : undefined;
   const [outputHandoff,setOutputHandoff]=useState<{role:string;runId?:string}>();
   const onHandoffPresentation=useCallback((role:string|undefined,runId?:string)=>{
@@ -1437,7 +793,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     </section>}
     {recoverDrafts}
     {selected&&<MessageAttachments key={selected} conversationId={selected}
-      items={selectedAttachmentIds.flatMap(id=>attachments.data?.attachments.find(a=>a.id===id&&a.permission==="read")??[])}
+      items={selectedAttachmentIds.flatMap(id=>attachments.data?.attachments.find(a=>a.id===id&&
+        (a.permission==="read" || attachmentNeedsReselection(a)))??[])}
       busy={busy||scopeBusy} onRemove={id=>void removeComposerAttachment(id)}/>}
     {selected&&<div id="composer-attachment-manager" className="composer-attachment-manager" hidden={!attachmentsOpen}>
       <header><strong>{t("管理附件")}</strong><button type="button" onClick={()=>setAttachmentsOpen(false)}>{t("关闭")}</button></header>
@@ -1461,14 +818,20 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
           disabled={!draftOwner || busy || currentScope.isPending} attachmentsBusy={scopeBusy} scopeRevision={availableScope?.revision}
           existingAttachments={attachments.error ? [] : (attachments.data?.attachments ?? []).filter(item=>
-            item.permission==="read" && item.status==="ready" && !selectedAttachmentIds.includes(item.id))}
+            item.permission==="read" && item.status==="ready" && !attachmentNeedsReselection(item) &&
+            !selectedAttachmentIds.includes(item.id))}
           onPickFiles={pickComposerFiles} onAttach={id=>addAttachmentSelection(selected,id,false)} onAppend={appendComposerDraft}/>
         {draftOwner && (attachmentsOpen || !!attachments.data?.attachments.length) &&
           <button type="button" aria-label={t("管理附件")} title={t("管理附件")} aria-expanded={attachmentsOpen}
             aria-controls="composer-attachment-manager" onClick={()=>setAttachmentsOpen(value=>!value)}><UiIcon name="document"/></button>}
         {permissionControl}
         <span className="cspacer"/>
-        <ComposerModel key={"composer-model:" + selected} control={modelControl} onSettings={openSettings}/>
+        <ComposerModel key={"composer-model:" + selected} control={modelControl} onSettings={openSettings}
+          sessionBudget={execution.data && !execution.error ? chosen.contextLimit ?? 0 : undefined}
+          onRequestDetails={() => {
+            openConversationDetails();
+            setContextOpen(true);
+          }}/>
         <LegacyContextButton key={selected} id={selected} runId={thread?.runtime?.run_id} limit={chosen.contextLimit||0}
           disabled={scopeBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
           onLimitChange={saveContextLimit} onDetails={()=>{
@@ -1484,10 +847,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         sendFeedback={sendFeedback} idleHint={sendFeedback === emptyDraftFeedback}
         error={error || history.error?.message}
         notice={history.data?.historyNotice || (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)}
-        onLatest={historyBefore ? ()=>{latestRequested.current=true;historyState.setHistoryBefore(0);} : scroll.hasNew ? scroll.toLatest : undefined}>
+        onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? scroll.toLatest : undefined}>
         {selected && thread && !thread.projectId && !thread.subtaskOf && !thread.readonlyEvidence && !thread.archived &&
           <ConversationRecordStatus conversationId={selected} visible={conversationVisible}
-            onOpen={file => { if (file.conversationId === selectionRef.current) onOpenWorkroomFile(file); }}/>}
+            onOpen={openConversationRecord}/>}
       </ComposerFeedback>
       {chosenWorktree && worktreePending && <div className="conversation-worktree-choice">
         {chosenWorktree.reason && <span role="status">{chosenWorktree.reason}</span>}
@@ -1498,34 +861,30 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           onClick={()=>rememberWorktree(selected)}>使用当前工作范围</button>
       </div>}
     </form></>;
-  const review = reviews.find(item => item.owner === selected);
-  const reviewNavigation = review?.key ?? 0;
-  const savedReview = reviewBookmarks.current.get(selected);
   // 关联会话按当前列表解析标题，其他页签用 `ConversationSideTabs.tsx` 的固定名称。
   const sideLabel = (tab: SideTab) => tab.startsWith("link:")
     ? linkPages.find(page=>page.id===tab.slice(5))?.label || "资源"
     : tab.startsWith("chat:")
     ? related.find(chat => chat.id === tab.slice(5))?.title || "侧边聊天"
     : t(sideLabels[tab as keyof typeof sideLabels]);
-  return <WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><LegacyPage sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} chatSetup={!selected}
+  return <WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} chatSetup={!selected}
     conversationDock={conversationDock} onFeedMoved={scroll.viewportMoved}
     history={selected&&<ConversationHistoryRail key={selected} conversation={selected} feed={messageElement} revision={`${historyBefore}:${lastVisible?.seq}:${visibleHistory?.generation}`} running={!!thread?.runtime?.active}
-      menuOpen={historyMenuOwner===selected} onCloseMenu={()=>setHistoryMenuOwner("")}
+      menuOpen={historyNavigation.menuOpen} onCloseMenu={historyNavigation.closeMenu}
       progress={close=><>
         <RoleHeartbeat conversationId={selected} runtime={runtime} summaryRole={summaryRole}
           summaryRunId={summaryRole ? outputHandoff?.runId : undefined} awaitingApproval={!!pendingApproval} nativeEnd={nativeEnd}/>
         {progress(close)}
-      </>} onJump={round=>setRoundJump({owner:selected,id:round.id,round})} onLatest={()=>{setRoundJump(undefined);if(historyBefore){latestRequested.current=true;historyState.setHistoryBefore(0);}else scroll.toLatest();}}/>}
+      </>} onJump={round => historyNavigation.jumpToRound(selected, round.id, round)} onLatest={() => historyNavigation.toLatest(true)}/>}
     slots={{bar:selected ? bar : null,sidebar,caption,composer:selected ? composer : null,
     feed:!selected ? <NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
             blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
-            onNewProject={openProjectCreation} sendBlocked={firstSendBlocked} permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings}/>}
-            onChange={value=>{if (!setupStore.current[inputOwner]?.attempt) saveSetup(inputOwner, value);}}
+            onNewProject={openProjectCreation} sendBlocked={firstSendBlocked} permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} sessionBudget={newExecution.contextLimit ?? 0}/>}
+            onChange={destination.update}
             onText={text=>setDrafts(old=>({...old,[inputOwner]:text}))} onConfirm={sendFirst=>void confirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
-              const previous = setupRoute.returnTo;
-              showConversation(previous);
-              requestAnimationFrame(()=>{if(selectionRef.current===previous)readerHeading.current?.focus({preventScroll:true});});
+              showConversation(setupRoute.returnTo);
+              focusReader(setupRoute.returnTo);
             } : undefined}>{recoverDrafts}</NewConversationHome> : <div className={`conversation-reading think-${look.think} output-${look.output}`}>
             {thread?.forkOf && <ForkOrigin key={"origin:"+selected} chat={thread} onOpen={showConversation}/>}
             <HistoryControls state={historyState}/>
@@ -1578,14 +937,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             onClose={() => {closeSideTab("browser");newTabButton.current?.focus();}} onQuote={(text, source) => quoteWeb(owner,text,source)}/>
         </div>)}
       {side.tabs.includes("changes") && <div className="side-tab-body" hidden={!reviewOpen}>
-        <CodeReviewDrawer key={`${selected}:${review?.key ?? 0}`} activation={reviewOpen ? review?.key ?? 0 : undefined}
+        <CodeReviewDrawer key={`${selected}:${reviewNavigation}`} activation={reviewOpen ? reviewNavigation : undefined}
           conversationId={review?.initial?.conversationId || selected} runId={runIdForOverview}
-          bookmark={savedReview?.navigation===reviewNavigation ? savedReview.position : undefined}
-          onRemember={position=>reviewBookmarks.current.set(selected,{navigation:reviewNavigation,position})}
+          bookmark={reviewBookmark} onRemember={rememberReview}
           running={!!thread?.runtime?.active} initial={review?.initial} onClose={closeCodeReview}
           onDisplayedFrames={rememberDisplayedChanges}
           allowCorrections={!thread?.readonlyEvidence&&!thread?.subtaskOf&&(!review?.initial||review.initial.conversationId===selected)}
-          onEvidence={(owner,action,run)=>inspectEvidence(action,run,owner===selected?"":owner)}
+          onEvidence={inspectReviewEvidence}
           onFeedback={text=>setDrafts(old=>({...old,[selected]:(old[selected]||"")+"\n"+text}))}/>
       </div>}
       {side.tabs.includes("agents") && <div className="side-tab-body" hidden={visibleTab !== "agents"}>
@@ -1633,163 +991,54 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         </footer>
       </Dialog>
     </div>}
-    {selected&&createPortal(<>
-      <nav className="workflow-nav" aria-label={t("会话资料与任务")}>
-        {([["materials","资料与成果"],["task","任务与验收"],["records","运行记录"]] as const).map(([id,title]) =>
-          <button key={id} data-workflow-target={id} aria-pressed={workflowPane===id}
-            onClick={()=>setWorkflowPane(id)}>{t(title)}</button>)}
-      </nav>
-      <section className="workflow-options" data-workflow-pane="materials" hidden={workflowPane!=="materials"}>
-          {selected && (
-            <div className="settings-card" data-setting-item="project-scope">
-            <ProjectScope
-              key={"scope:" + selected}
-              conversationId={selected}
-              onChange={() => conversations.refetch()}
-              onError={fail}
-              onBusyChange={setProjectBusy}
-            />
-            </div>
-          )}
-          {selected && (
-            <ArtifactPane
-              key={"artifacts:" + selected}
-              conversationId={selected}
-              focus={artifactFocus?.owner === selected ? artifactFocus : undefined}
-              onError={fail}
-              onAsk={(reference) =>
-                setDrafts((old) => ({
-                  ...old,
-                  [selected]: (old[selected] || "") + "\n" + reference,
-                }))
-              }
-            />
-          )}
-      </section>
-      <section className="workflow-options" data-workflow-pane="task" hidden={workflowPane!=="task"}>
-          {selected && !thread?.subtaskOf && (
-            <IntegrationPane
-              key={"integrations:" + selected}
-              conversationId={selected}
-              onSelect={showConversation}
-              onDelegate={(text) =>
-                setDrafts((old) => ({
-                  ...old,
-                  [selected]: (old[selected] || "") + "\n" + text,
-                }))
-              }
-            />
-          )}
-          {selected && !thread?.readonlyEvidence && !thread?.subtaskOf && (
-            <DelegationControl
-              key={"delegation:" + selected}
-              conversationId={selected}
-              visible={settingsVisible && workflowPane === 'task'}
-              runActive={!!thread?.runtime?.active}
-              onDraft={requestDraft}
-              onInspect={(id) => inspectEvidence(id)}
-            />
-          )}
-          {selected && !thread?.readonlyEvidence && !thread?.subtaskOf && (
-            <CorrectionQueue
-              key={"corrections:" + selected}
-              conversationId={selected}
-              active={!!thread?.runtime?.active}
-              onInspect={(id) => inspectEvidence(id)}
-              onResume={async () => {
-                await api(base + "/threads/" + selected + "/send", {
-                  text: "请处理尚未应用的纠正意见，遵守其目标版本与现有授权。",
-                  crew: "l0",
-                  expectedScopeRevision: currentScope.data?.revision,
-                });
-                await conversations.refetch();
-              }}
-            />
-          )}
-          {selected && !thread?.readonlyEvidence && !thread?.subtaskOf && (
-            <DeliveryReview
-              key={"delivery:" + selected}
-              conversationId={selected}
-              scope={currentScope.data}
-              onInspect={(id) => inspectEvidence(id)}
-            />
-          )}
-          {selected && !thread?.readonlyEvidence && !thread?.subtaskOf && (
-            <RestorationHistory
-              key={"restore-history:" + selected}
-              conversationId={selected}
-              onDelegate={delegateRestoration}
-            />
-          )}
-      {selected&&<SubtaskPane key={selected} conversationId={selected} thread={thread} onSelect={showConversation} onOpenTask={()=>openSideTab("agents")} onDelegate={text=>setDrafts(old=>({...old,[selected]:(old[selected]||'')+'\n'+text}))} />}
-      </section>
-      <section className="workflow-options" data-workflow-pane="records" hidden={workflowPane!=="records"}>
-        <RuntimeModelBadge id={selected} runId={thread?.runtime?.run_id}/>
-          {thread?.discussionOf && (
-            <DiscussionContext
-              key={"context:" + selected}
-              conversationId={selected}
-              onParent={showConversation}
-            />
-          )}
-          {!models.isPending && (!models.data?.effective?.main?.model || models.error) && (
-            <div role="status">
-              请检查模型配置后开始对话。
-              <button onClick={() => openSettings()}>配置模型</button>
-            </div>
-          )}
-          {execution.error && (
-            <p role="alert">执行设置无法核对：{execution.error.message}</p>
-          )}
-          {selected && (
-            <>
-              <CodeActivity
-                key={"code:" + selected}
-                conversationId={selected}
-              />
-              <DebugEvidence
-                key={"debug:" + selected}
-                conversationId={selected}
-                onWorkbench={onWorkbench}
-              />
-            </>
-          )}
-          {selected && (
-            <ApplicationPane
-              key={"applications:" + selected}
-              conversationId={selected}
-              onError={fail}
-              onFeedback={(text) =>
-                setDrafts((old) => ({
-                  ...old,
-                  [selected]: (old[selected] || "") + "\n" + text,
-                }))
-              }
-            />
-          )}
-
-      </section>
-    </>,workflowSettings)}
+    {selected&&createPortal(<ConversationWorkflowSettings
+      conversationId={selected}
+      thread={thread}
+      scope={currentScope.data}
+      pane={workflowPane}
+      settingsVisible={settingsVisible}
+      artifactFocus={artifactFocus?.owner === selected ? artifactFocus : undefined}
+      modelsUnavailable={!models.isPending && (!models.data?.effective?.main?.model || !!models.error)}
+      executionError={execution.error}
+      onPane={setWorkflowPane}
+      onScopeChanged={() => conversations.refetch()}
+      onScopeBusy={setProjectBusy}
+      onError={fail}
+      onAppendDraft={text => setDrafts(old => ({...old, [selected]: (old[selected] || "") + "\n" + text}))}
+      onSelectConversation={showConversation}
+      onDraftDelegation={requestDraft}
+      onInspect={id => inspectEvidence(id)}
+      onResumeCorrections={async () => {
+        await api(base + "/threads/" + selected + "/send", {
+          text: "请处理尚未应用的纠正意见，遵守其目标版本与现有授权。",
+          crew: "l0",
+          expectedScopeRevision: currentScope.data?.revision,
+        });
+        await conversations.refetch();
+      }}
+      onDelegateRestoration={delegateRestoration}
+      onOpenAgents={() => openSideTab("agents")}
+      onOpenSettings={() => openSettings()}
+      onWorkbench={onWorkbench}
+    />,workflowSettings)}
     <RetainedDialog open={contextOpen} label="上下文详细记录" onClose={()=>setContextOpen(false)}>
       {selected&&<ContextInspection key={selected} conversationId={selected} forceOpen={contextOpen}/>}
     </RetainedDialog>
-    {discussionDraft&&<RetainedDialog open={true} compact label={t("用这段回复开新会话")} onClose={()=>setDiscussionDrafts(old=>{const next={...old};delete next[selected];return next;})}>
-      <DiscussionDraftDialog value={discussionDraft} busy={!!discussionOwners[selected]?.busy}
-        error={discussionOwners[selected]?.draft === discussionDraft ? discussionOwners[selected]?.error : undefined}
-        onChange={v=>setDiscussionDrafts(old=>({...old,[v.sourceId]:v}))} onCreate={createDiscussion}/>
+    {discussion&&<RetainedDialog open={true} compact label={t("用这段回复开新会话")} onClose={closeDiscussion}>
+      <DiscussionDraftDialog {...discussion}/>
     </RetainedDialog>}
-      {selected && evidenceOpen && (
+      {selected && evidence && (
         <EvidenceInspector
-          key={evidenceRequest}
-          conversationId={evidenceOwner || selected}
-          selected={evidenceAction}
-          initialRun={evidenceRun}
-          initialGap={evidenceGap}
-          onSelect={setEvidenceAction}
-          onClose={() => setEvidenceOpen(false)}
-          onReview={location => {setEvidenceOpen(false);openCodeReview(location);}}
-          allowCorrections={!thread?.readonlyEvidence && !thread?.subtaskOf && !evidenceOwner}
-          onRestore={thread?.readonlyEvidence || thread?.subtaskOf || evidenceOwner ? undefined : delegateRestoration}
+          key={evidence.request}
+          conversationId={evidence.owner || selected}
+          selected={evidence.action}
+          initialRun={evidence.run}
+          initialGap={evidence.gap}
+          onSelect={selectEvidence}
+          onClose={closeEvidence}
+          onReview={reviewFromEvidence}
+          allowCorrections={!thread?.readonlyEvidence && !thread?.subtaskOf && !evidence.owner}
+          onRestore={thread?.readonlyEvidence || thread?.subtaskOf || evidence.owner ? undefined : delegateRestoration}
           onQuestion={
             thread?.readonlyEvidence
               ? undefined
@@ -1803,17 +1052,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           }
         />
       )}
-  </LegacyPage></div>
+  </ConversationLayout></div>
     <div className="application-surface scheduled-page" data-surface="schedules" hidden={!schedulesActive} inert={settingsVisible}>
       <ScheduledTasks active={schedulesActive&&!settingsVisible} planRequest={scheduleRequest}
         projects={projects.data?.projects ?? []} projectsUnavailable={projects.isError}
         conversations={sidebarThreads} conversationsUnavailable={conversations.isError}
         returnLabel={t(selected ? "返回会话" : "返回新聊天")} onReturn={closeScheduledPage}
-        onOpenConversation={(id, runId)=>{
-          onOpenChat();
-          selectFromSidebar(id,true);
-          if(runId) setRoundJump({owner:id,id:runId});
-          void conversations.refetch();
-        }}/>
+        onOpenConversation={openScheduledConversation}/>
     </div></WorkroomChangeLinks>;
 }

@@ -329,7 +329,7 @@ class ToolSlimmingTests(ConversationFixture, unittest.TestCase):
 
     def test_native_tool_surface_is_fixed_and_keeps_engineering_capabilities(self):
         from loop import plugins
-        from loop.legacy_entry import draft_registry
+        from loop.native_entry import draft_registry
 
         self.session.task_input=dict(id='task',revision=1)
         registry=default_registry(self.execution_root)
@@ -346,7 +346,7 @@ class ToolSlimmingTests(ConversationFixture, unittest.TestCase):
         # Default L0 excludes continuous delegation tools. The draft entry still offers proposals.
         for name in ('propose_delegation', 'record_delegation_progress'):
             self.assertIsNone(registry.get(name), name)
-        draft = draft_registry(self.execution_root, drafts=True)
+        draft = draft_registry(self.execution_root)
         self.assertIn('propose_delegation', draft.names())
         self.assertIsNone(draft.get('record_delegation_progress'))
         self.assertLess(len(schema.encode('utf8')),before)

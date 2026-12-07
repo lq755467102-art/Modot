@@ -1,5 +1,7 @@
 """Engineering entity contract, used to generate JSON Schema and renderer types."""
-# 主要引用方包括 `generate_workbench_protocol.py`。
+
+import json
+from pathlib import Path
 
 SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -59,7 +61,8 @@ obj('ContextCheckpoint','id runId role at strategy before after actionReferences
 obj('ContextDelivery','status',status={'enum':['confirmed','unconfirmed']},evidence={'enum':['provider_response']})
 obj('ContextEvidenceSource','runId role',runId=S,role=S,checkpointId=S,messageIndex=N,contentField=NULL_S,snapshotId=S,actionId=S)
 obj('ContextEvidencePage','kind source text nextOffset hasMore version',kind={'enum':['checkpoint_message','tool_result']},source=ref('ContextEvidenceSource'),text=S,nextOffset=N,hasMore=B,version=S)
-obj('ContextSnapshot','id runId role at state model requestVersion systemVersion messageCount sources results preferences',id=S,runId=S,role=S,at=N,state=S,model=ref('ContextModel'),requestVersion=S,systemVersion=S,messageCount=N,sources=array(ref('ContextSource')),results=array(ref('ContextSource')),preferences=ref('ContextPreferences'),notice=S,resourceScope={'type':'object'},toolNames=array(S),omittedResults=N,capacity=ref('ContextCapacity'),checkpointId=NULL_S,delivery=ref('ContextDelivery'))
+obj('ContextRequestParameters','protocol',protocol=S,reasoningEffort=S,thinkingMode=S,thinkingLevel=S,thinkingBudget=N,maxOutputTokens=N)
+obj('ContextSnapshot','id runId role at state model requestVersion systemVersion messageCount sources results preferences',id=S,runId=S,role=S,at=N,state=S,model=ref('ContextModel'),requestVersion=S,systemVersion=S,messageCount=N,sources=array(ref('ContextSource')),results=array(ref('ContextSource')),preferences=ref('ContextPreferences'),notice=S,resourceScope={'type':'object'},toolNames=array(S),omittedResults=N,capacity=ref('ContextCapacity'),checkpointId=NULL_S,delivery=ref('ContextDelivery'),requestParameters=ref('ContextRequestParameters'))
 obj('ContextView','snapshot snapshots preferences authority managementNotice offset hasMore totalSnapshots',snapshot={'anyOf':[ref('ContextSnapshot'),{'type':'null'}]},snapshots=array(ref('ContextChoice')),preferences=ref('ContextPreferences'),authority={'type':'object'},managementNotice=S,offset=N,hasMore=B,totalSnapshots=N,preferenceChanges=array({"type":"object"}),checkpoints=array(ref('ContextCheckpoint')),checkpointOffset=N,checkpointsHasMore=B,totalCheckpoints=N)
 obj('ExecutionConfig','revision crew maxTurns modelCalls charter', revision=N,crew={'enum':['l0','l4']},maxTurns=N,modelCalls=N,charter={'enum':['legacy','off']},contextLimit=N,parallelRoles={'type':'boolean'},backgroundPlanner={'type':'boolean'},workerContinuation={'enum':['parent-run','manual','wake']},purpose={'enum':['execute','delegation_draft']},delegationId=NULL_S,subtaskId=NULL_S)
 obj('SubtaskOrigin','parentId taskId runId',parentId=S,taskId=S,runId=S)
@@ -74,18 +77,18 @@ obj('IntegrationPlan','id parentId taskId resourceId sourceRevision targetRevisi
 obj('IntegrationSummary','id taskId state planHash fileCount appliedCount',id=S,taskId=S,resourceId=S,state=S,planHash=S,conflicts=N,created=N,targetStale=B,position=N,fileCount=N,appliedCount=N)
 obj('IntegrationPage','plans hasMore nextBefore',plans=array(ref('IntegrationSummary')),hasMore=B,nextBefore={'type':['number','null']})
 obj('IntegrationFilePage','planId planHash path view text next totalChars notice',planId=S,planHash=S,path=S,view=S,text=S,next={'type':['number','null']},totalChars=N,notice=S)
-obj('ExecutionRun','state',state=S,runId=S,config=ref('ExecutionConfig'),usedCalls=N,byRole={'type':'object','additionalProperties':N},reviewerReserve=N,exhaustedRole=S,reason=S,charterEffective=S)
+obj('ExecutionRun','state',state=S,runId=S,config=ref('ExecutionConfig'),usedCalls=N,byRole={'type':'object','additionalProperties':N},reviewerReserve=N,exhaustedRole=S,reason=S,charterEffective=S,entry=S,delegationVersion=S)
 obj('ExecutionRoute','id name planner reviewer mechanism',id=S,name=S,planner={'type':'boolean'},reviewer={'type':'boolean'},mechanism=S)
 obj('ExecutionView','next current routes permissions budgetNotice migration',next=ref('ExecutionConfig'),current={'anyOf':[ref('ExecutionRun'),{'type':'null'}]},routes=array(ref('ExecutionRoute')),permissions=array({'type':'object'}),nextReviewerReserve=N,budgetNotice=S,migration=S)
-obj('DelegationCriterion','id text kind',id=S,text=S,kind={'enum':['manual','code_check','artifact_contains']},resourceId=S,argv=array(S),contains=S)
+obj('DelegationCriterion','id text kind',id=S,text=S,kind={'enum':['manual','agent_check','code_check','artifact_contains']},resourceId=S,argv=array(S),contains=S)
 obj('DelegationSpec','goal boundaries criteria maxRounds modelCalls',goal=S,boundaries=S,criteria=array(ref('DelegationCriterion')),maxRounds=N,modelCalls=N)
 obj('DelegationVersion','id spec actor at',id=S,spec=ref('DelegationSpec'),actor=S,at=N)
 obj('DelegationBudget','chargedCalls remainingCalls remainingRounds unconfirmed',chargedCalls=N,remainingCalls=N,remainingRounds=N,unconfirmed=B)
-obj('DelegationRound','runId state allocatedCalls version',runId=S,state=S,allocatedCalls=N,version=S,observedCalls=N,chargedCalls=N)
+obj('DelegationRound','runId state allocatedCalls version',runId=S,state=S,allocatedCalls=N,version=S,observedCalls=N,chargedCalls=N,roleStates={'type':'object','additionalProperties':S})
 obj('DelegationEvaluationItem','criterion claim result',criterion=ref('DelegationCriterion'),claim={'type':['object','null']},result=S,reason=S,weakCheck=B,target={'type':'object'})
 obj('DelegationEvaluation','criteria allChecksMet signature',criteria=array(ref('DelegationEvaluationItem')),allChecksMet=B,signature=NULL_S,notice=S)
-obj('Delegation','id conversationId revision state versions pendingVersion activeVersion rounds progress decision',id=S,conversationId=S,revision=N,state=S,reason=S,versions=array(ref('DelegationVersion')),pendingVersion=NULL_S,activeVersion=NULL_S,rounds=array(ref('DelegationRound')),progress=array({'type':'object'}),decision={'type':['object','null']},decisionStale=B,budget=ref('DelegationBudget'),evaluation=ref('DelegationEvaluation'),mandate={'type':'object'},reconcileRunId=S)
-obj('DelegationCurrent','current',current={'anyOf':[ref('Delegation'),{'type':'null'}]})
+obj('Delegation','id conversationId revision state versions pendingVersion activeVersion rounds progress decision',id=S,conversationId=S,revision=N,state=S,reason=S,versions=array(ref('DelegationVersion')),pendingVersion=NULL_S,activeVersion=NULL_S,rounds=array(ref('DelegationRound')),progress=array({'type':'object'}),decision={'type':['object','null']},decisions=array({'type':'object'}),decisionStale=B,budget=ref('DelegationBudget'),evaluation=ref('DelegationEvaluation'),mandate={'type':'object'},reconcileRunId=S,executionMode={'enum':['native_l0','legacy_readonly','draft']})
+obj('DelegationCurrent','current',current={'anyOf':[ref('Delegation'),{'type':'null'}]},historyIds=array(S))
 _git_head_fields = dict(available=B, reason=S, branch=S, head=NULL_S, protected=B)
 obj("GitHead", "available", **_git_head_fields)
 obj("GitFile", "path status", path=S, status=S, oldPath=NULL_S)
@@ -317,6 +320,9 @@ obj(
     height=N,
     lastReadAt=N,
     document=ref("DocumentParse"),
+    copiedFrom=S,
+    storage={"enum": ["local_reference"]},
+    availability={"enum": ["available", "moved", "changed"]},
 )
 obj(
     "MessageAttachment",
@@ -327,6 +333,9 @@ obj(
     bytes=N,
     width=N,
     height=N,
+    copiedFrom=S,
+    storage={"enum": ["local_reference"]},
+    availability={"enum": ["available", "moved", "changed"]},
 )
 obj(
     "DocumentParse",
@@ -442,6 +451,8 @@ obj(
     totalChars=N,
     offset=N,
     nextOffset={"type": ["number", "null"]},
+    byteOffset=N,
+    nextByteOffset={"type": ["number", "null"]},
 )
 obj(
     "ArtifactPublished",
@@ -897,3 +908,41 @@ obj('ConversationRecord', 'status resourceId relativePath historyRevision synced
     errorCode=NULL_S, hasHistoricalTruncation=B, sizeBytes={'type': ['number', 'null']})
 obj('ConversationRecordPage', 'text revision nextOffset hasMore sizeBytes',
     text=S, revision=S, nextOffset=N, hasMore=B, sizeBytes=N)
+
+
+def _atlas_ref_name(name):
+    return "NativeAtlas" + name[0].upper() + name[1:]
+
+
+def _atlas_schema_value(value):
+    if isinstance(value, list):
+        return [_atlas_schema_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: "#/$defs/" + _atlas_ref_name(item.rsplit("/", 1)[-1])
+                if key == "$ref" else _atlas_schema_value(item) for key, item in value.items()}
+    return value
+
+
+# Workbench adds the session-bound transport envelope. The graph document uses
+# the same schema as standalone Atlas; rename its references to avoid clashes.
+_atlas_schema_path = (Path(__file__).resolve().parents[1] / "atlas-core" / "atlas_core" /
+                      "schemas" / "atlas.schema.json")
+_atlas_schema = json.loads(_atlas_schema_path.read_text(encoding="utf-8"))
+for _name, _schema in _atlas_schema["$defs"].items():
+    SCHEMA["$defs"][_atlas_ref_name(_name)] = _atlas_schema_value(_schema)
+SCHEMA["$defs"]["NativeAtlasDocument"] = _atlas_schema_value({
+    key: _atlas_schema[key] for key in ("type", "properties", "required", "additionalProperties")
+})
+
+obj("NativeAtlasFrame", "id label document", id=S, label=S, document=ref("NativeAtlasDocument"))
+obj("NativeAtlasRange", "id revision paths", id=S, revision=S, paths=array(S))
+obj("NativeAtlasView", "revision frames activeId coverage notice", revision=S,
+    frames=array(ref("NativeAtlasFrame")), activeId=S, coverage=S, notice=S, range=ref("NativeAtlasRange"))
+obj("NativeAtlasPage", "pageRevision offset nextOffset chunk",
+    pageRevision=ref("NativeAtlasSha256"), offset={"type": "integer", "minimum": 0},
+    nextOffset={"type": ["integer", "null"], "minimum": 1}, chunk=S)
+obj("NativeAtlasSource", "path startLine endLine text",
+    path=ref("NativeAtlasProjectPath"), startLine={"type": "integer", "minimum": 1},
+    endLine={"type": "integer", "minimum": 1}, text=S)
+for _name in ("NativeAtlasFrame", "NativeAtlasRange", "NativeAtlasView", "NativeAtlasPage", "NativeAtlasSource"):
+    SCHEMA["$defs"][_name]["additionalProperties"] = False

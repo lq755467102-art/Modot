@@ -1,14 +1,13 @@
 """Real check API: source reuse, external invalidation and explicit writable copies."""
 import os
 import sys
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from tools import test_light_file_editing as fixtures
 from tools.test_conversations import ConversationFixture
-from loop import workbench as W, code_service as C, directory_generation as D, safe_executor as S, verification_workspace as pool
+from loop import workbench as W, code_service as C, directory_generation as D, safe_executor as S
 
 
 class ExecutorReuse(ConversationFixture, unittest.TestCase):
@@ -17,22 +16,12 @@ class ExecutorReuse(ConversationFixture, unittest.TestCase):
     actor=fixtures.LightFileTests.actor
 
     def setUp(self):
-        super().setUp()
+        super().setUp(cleanup_verification=True)
         self.code=self.setup_code()
         W.git(self.ws,['switch','-c','agent/reuse'])
         env=patch.dict(os.environ,HARNESS_SANDBOX_PYTHON_ROOT=str(Path(sys.executable).parent))
         env.start();self.addCleanup(env.stop)
         self.n=0
-        self.addCleanup(self.release_retained_leases)
-
-    def release_retained_leases(self):
-        for lease in list(pool._leases):
-            if lease["scope"][0] != self.t["id"]:
-                continue
-            deadline = time.monotonic() + 5
-            while lease["busy"] and time.monotonic() < deadline:
-                time.sleep(.01)
-            pool.discard(lease)
 
     def check(self,script,**kw):
         self.n+=1

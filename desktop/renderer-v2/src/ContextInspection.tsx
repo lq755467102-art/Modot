@@ -7,6 +7,7 @@ import { canReadContextResult, ContextResultEvidence } from "./ContextResultEvid
 import { roleLabel } from "./conversationProjection";
 import { InputBudgetDetails } from "./InputBudgetDetails";
 import type { ContextCheckpoint, ContextPreferences, ContextSnapshot, ContextSource, ContextView, ResourceSnapshot } from "./generated";
+import { useUiLanguage } from "./UiLanguage";
 import { valid } from "./validate";
 import "./context-inspection.css";
 
@@ -132,9 +133,35 @@ function SnapshotConfiguration({ snapshot }: { snapshot: ContextSnapshot }) {
   </details>;
 }
 
+function RequestParameters({ snapshot }: { snapshot: ContextSnapshot }) {
+  const { t, locale } = useUiLanguage();
+  const parameters = snapshot.requestParameters;
+  if (!parameters) return <p>{t("此快照没有实际请求参数记录。")}</p>;
+
+  const nativeGemini = parameters.protocol === "gemini_generate_content";
+  const value = (input?: string | number) => typeof input === "number"
+    ? input.toLocaleString(locale) : input ?? t("未发送该字段");
+  return <section aria-label={t("实际请求参数")} data-request-parameters>
+    <h4>{t("实际请求参数")}</h4>
+    <dl className="context-inspection-identity">
+      <dt>{t("请求协议")}</dt><dd data-request-param="protocol"><code>{parameters.protocol}</code></dd>
+      {!nativeGemini && <><dt>{t("思考档")}</dt>
+        <dd data-request-param="reasoningEffort">{value(parameters.reasoningEffort)}</dd></>}
+      {parameters.thinkingMode !== undefined && <><dt>{t("思考模式")}</dt>
+        <dd data-request-param="thinkingMode">{parameters.thinkingMode}</dd></>}
+      {(parameters.thinkingLevel !== undefined || nativeGemini && parameters.thinkingBudget === undefined) &&
+        <><dt>{t("思考档位")}</dt><dd data-request-param="thinkingLevel">{value(parameters.thinkingLevel)}</dd></>}
+      {parameters.thinkingBudget !== undefined && <><dt>{t("思考 Token 预算")}</dt>
+        <dd data-request-param="thinkingBudget">{value(parameters.thinkingBudget)}</dd></>}
+      <dt>{t("请求最大输出")}</dt><dd data-request-param="maxOutputTokens">{value(parameters.maxOutputTokens)}</dd>
+    </dl>
+  </section>;
+}
+
 // `snapshot` 由后端 `context_inspection.py` 保存，身份与版本绑定此次请求。
 // `prepared` 只能证明请求已构建，输出证据通过独立入口核对。
 function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapshot; conversationId: string }) {
+  const { t } = useUiLanguage();
   const capacity = snapshot.capacity;
   const [checkpointOpen, setCheckpointOpen] = useState(false);
   const checkpointSummaryId = useId();
@@ -142,8 +169,10 @@ function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapsh
     <h3>实际请求 · {roleLabel(snapshot.role)}</h3>
     <p>{snapshot.state === "prepared" ? "已构建请求。" : <>
       请求构建状态无法核对{snapshot.state && <> · <code>{snapshot.state}</code></>}。
-    </>}发送和送达暂无可核对记录。</p>
+    </>}{snapshot.delivery?.status === "confirmed"
+      ? t("收到模型端点回复。") : t("送达暂无可核对记录。")}</p>
     <p>{snapshot.model.name} · {snapshot.messageCount} 条请求消息</p>
+    <RequestParameters snapshot={snapshot}/>
     {capacity?.budget ? <InputBudgetDetails budget={capacity.budget}/> : capacity && <p>
       请求容量{capacity.estimated ? "估算" : "计数"} {capacity.estimatedTotal.toLocaleString()} / {capacity.capacity?.toLocaleString() || "窗口未知"} token
       {" · "}输出预留 {capacity.outputReservationKnown ? capacity.reservedOutput.toLocaleString() : "未知"}

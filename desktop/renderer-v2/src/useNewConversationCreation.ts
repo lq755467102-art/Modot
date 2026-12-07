@@ -1,0 +1,231 @@
+// 新会话建档只迁移发起时的草稿，首条消息须等实际工作范围确认。
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { APIError, api, loadJSON, saveJSON } from "./client";
+import { hasSelectedWorktree, prepareConversationWorktree, type WorktreeChoice } from "./ConversationWorkspace";
+import { executorBody } from "./executorEntry";
+import { useUiLanguage } from "./UiLanguage";
+import type { Conversation, ConversationScope, ExecutionConfig, ExecutionView } from "./generated";
+import type { CreationAttempt, SetupDraft } from "./NewConversationSetup";
+import type { useComposerDrafts } from "./useComposerDrafts";
+import type { useComposerRequests } from "./useComposerRequests";
+
+const threadsPath = "/api/v2/conversations/threads";
+export const conversationsKey = ["conversations"] as const;
+type NewChatRoute = { entry: string | null; returnTo: string };
+type PendingWorktree = WorktreeChoice & { reason?: string };
+const defaultRoute: NewChatRoute = { entry: null, returnTo: "" };
+const setupKey = (entry: string | null) => entry ? "project-draft:" + entry : "";
+
+export function useNewConversationSetup(selected: string) {
+  const [route, setRoute] = useState(() => loadJSON("new-chat-route", defaultRoute));
+  const routeRef = useRef(route);
+  const [drafts, setDrafts] = useState<Record<string, SetupDraft>>(() => loadJSON("new-chat-setup", {}));
+  const draftStore = useRef(drafts);
+  const inputOwner = selected || setupKey(route.entry);
+  const setup = drafts[inputOwner] ?? { projectId: route.entry, title: "", workFolder: true };
+
+  function enter(projectId: string | null, previous: string) {
+    const next = { entry: projectId, returnTo: previous || routeRef.current.returnTo };
+    routeRef.current = next;
+    setRoute(next);
+    saveJSON("new-chat-route", next);
+    return next;
+  }
+
+  function save(owner: string, value?: SetupDraft) {
+    const next = { ...draftStore.current };
+    if (value) next[owner] = value;
+    else delete next[owner];
+    draftStore.current = next;
+    setDrafts(next);
+    saveJSON("new-chat-setup", next);
+  }
+
+  function read(owner: string): SetupDraft | undefined {
+    return draftStore.current[owner];
+  }
+
+  function update(value: SetupDraft) {
+    if (!read(inputOwner)?.attempt) save(inputOwner, value);
+  }
+
+  function adoptProject(origin: NewChatRoute, projectId: string) {
+    const owner = setupKey(origin.entry);
+    const current = read(owner) ?? { projectId: origin.entry, title: "", workFolder: true };
+    if (!current.attempt) save(owner, { ...current, projectId, worktreeResourceId: undefined });
+  }
+
+  return { route, routeRef, inputOwner, setup, enter, save, read, update, adoptProject };
+}
+
+function creationMayHaveCompleted(error: unknown) {
+  return !(error instanceof APIError) || ["unknown", "protocol", "client_version", "data_version"].includes(error.code) ||
+    error.status === 202 || error.status === 408 || error.status >= 500;
+}
+
+type CreationOptions = {
+  selected: string;
+  selectionRef: RefObject<string>;
+  destination: ReturnType<typeof useNewConversationSetup>;
+  composer: Pick<ReturnType<typeof useComposerDrafts>,
+    "isSubmitting" | "movePendingMessage" | "persistDrafts" | "presentMessage" | "readDraft" |
+    "setBusy" | "setDrafts" | "settleMessage">;
+  currentScope: Pick<UseQueryResult<ConversationScope>, "data" | "error" | "refetch">;
+  defaultExecution: ExecutionConfig;
+  sendComposerMessage: ReturnType<typeof useComposerRequests>["sendComposerMessage"];
+  getBlockedReason: () => string;
+  destinationError: string;
+  firstSendBlocked: string;
+  setError: (message: string, owner: string) => void;
+  fail: (error: unknown, owner: string) => void;
+  refreshConversations: () => Promise<unknown>;
+  showConversation: (id: string) => void;
+  focusNewConversation: (id: string) => void;
+};
+
+export function useNewConversationCreation({
+  selected, selectionRef, destination, composer, currentScope, defaultExecution, sendComposerMessage,
+  getBlockedReason, destinationError, firstSendBlocked, setError, fail, refreshConversations,
+  showConversation, focusNewConversation,
+}: CreationOptions) {
+  const { t } = useUiLanguage();
+  const queryClient = useQueryClient();
+  const creatingChat = useRef(false);
+  const [revealedChat, setRevealedChat] = useState<Conversation>();
+  const [worktreeChoices, setWorktreeChoices] = useState<Record<string, PendingWorktree>>(() =>
+    loadJSON("new-chat-worktree-choices", {}));
+  const worktreeStore = useRef(worktreeChoices);
+  const chosenWorktree = worktreeChoices[selected];
+  const worktreePending = chosenWorktree && (currentScope.error || !hasSelectedWorktree(currentScope.data, chosenWorktree));
+  const { isSubmitting, movePendingMessage, persistDrafts, presentMessage, readDraft, setBusy, setDrafts, settleMessage } = composer;
+  useEffect(() => {
+    if (chosenWorktree && !worktreePending) rememberWorktree(selected);
+  }, [selected, chosenWorktree, worktreePending]);
+
+  function rememberWorktree(owner: string, value?: PendingWorktree) {
+    const next = { ...worktreeStore.current };
+    if (value) next[owner] = value;
+    else delete next[owner];
+    worktreeStore.current = next;
+    setWorktreeChoices(next);
+    saveJSON("new-chat-worktree-choices", next);
+  }
+
+  async function confirmNewChat(sendFirst: boolean) {
+    if (selectionRef.current || getBlockedReason() || destinationError || (sendFirst && firstSendBlocked)) return;
+    const route = destination.routeRef.current;
+    const owner = setupKey(route.entry);
+    const requested = destination.read(owner) ?? destination.setup;
+    const firstText = readDraft(owner);
+    const attempt: CreationAttempt = requested.attempt ?? {
+      id: crypto.randomUUID(),
+      body: {
+        title: Array.from(firstText.trim().split(/\r?\n/, 1)[0]).slice(0, 60).join("") || requested.title.trim() || t("新对话"),
+        projectId: requested.projectId,
+        workFolder: !requested.projectId,
+        ...(requested.permissionMode && { permissionMode: requested.permissionMode, confirmFullAccess: requested.permissionMode === "full" }),
+      },
+      worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
+      firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
+    };
+    const outgoing = attempt.firstMessage ? presentMessage(owner, attempt.firstMessage) : undefined;
+    let pendingOwner = owner;
+    creatingChat.current = true;
+    setBusy(true, owner);
+    setError("", owner);
+    if (!requested.attempt) destination.save(owner, { ...requested, attempt });
+    let created: Conversation | undefined;
+    try {
+      const record = await api<Conversation>(threadsPath, attempt.body, false, attempt.id);
+      if (!record.id || record.projectId !== attempt.body.projectId)
+        throw new APIError(502, "protocol", "创建回执中的会话归属待核对，已保留草稿。");
+      created = record;
+      setBusy(true, record.id);
+      const threadRoute = threadsPath + "/" + encodeURIComponent(record.id);
+      const choice = record.projectId && attempt.worktreeResourceId
+        ? { projectId: record.projectId, resourceId: attempt.worktreeResourceId } : undefined;
+      if (choice) rememberWorktree(record.id, choice);
+      let scope: ConversationScope | undefined;
+      let next: ExecutionConfig | undefined;
+      try {
+        next = (await api<ExecutionView>(threadRoute + "/execution", executorBody({ ...defaultExecution, revision: 1 }))).next;
+      } catch (failure) {
+        setError("会话已创建，运行偏好未保存。" + (failure instanceof Error ? failure.message : String(failure)), record.id);
+      }
+      if (choice) {
+        try {
+          scope = await prepareConversationWorktree(record.id, choice);
+          queryClient.setQueryData(["scope", record.id], scope);
+          rememberWorktree(record.id);
+        } catch (failure) {
+          rememberWorktree(record.id, { ...choice, reason: failure instanceof Error ? failure.message : String(failure) });
+        }
+      }
+      setDrafts(old => {
+        const text = [...new Set([old[record.id], old[owner]].filter(Boolean))].join("\n\n");
+        const drafts = { ...old, [record.id]: text };
+        delete drafts[owner];
+        return drafts;
+      });
+      persistDrafts();
+      destination.save(owner);
+      queryClient.setQueryData<{ threads: Conversation[] }>(conversationsKey, old => ({
+        threads: [record, ...(old?.threads.filter(thread => thread.id !== record.id) ?? [])],
+      }));
+      if (outgoing) {
+        pendingOwner = record.id;
+        movePendingMessage(owner, record.id, outgoing.id);
+      }
+      if (!selectionRef.current && destination.routeRef.current === route) {
+        showConversation(record.id);
+        setRevealedChat(record);
+        focusNewConversation(record.id);
+      }
+      if (next && attempt.firstMessage && outgoing && (!choice || scope)) {
+        try {
+          scope ??= await api<ConversationScope>(threadRoute + "/scope");
+          if (scope.projectId !== record.projectId ||
+              attempt.body.workFolder && !scope.resources.some(resource => resource.kind === "code" && resource.permission === "read" && resource.write))
+            throw Error("会话工作目录待核对，消息已保存在草稿。");
+          const result = await sendComposerMessage(record.id, attempt.firstMessage, next, scope.revision, attempt.id + "-first-message");
+          settleMessage(record.id, outgoing.id, result.runId);
+          setDrafts(old => old[record.id] === attempt.firstMessage ? { ...old, [record.id]: "" } : old);
+          persistDrafts();
+        } catch (failure) {
+          settleMessage(record.id, outgoing.id);
+          fail(failure, record.id);
+        }
+      } else if (outgoing) settleMessage(record.id, outgoing.id);
+      void refreshConversations();
+    } catch (failure) {
+      if (outgoing) settleMessage(pendingOwner, outgoing.id);
+      const receiptStorageUnavailable = requested.attempt && failure instanceof APIError && failure.code.startsWith("receipt_");
+      if (!creationMayHaveCompleted(failure) && !receiptStorageUnavailable)
+        destination.save(owner, { ...requested, attempt: undefined });
+      fail(failure, owner);
+    } finally {
+      creatingChat.current = false;
+      setBusy(false, owner);
+      if (created) setBusy(false, created.id);
+    }
+  }
+
+  async function retryNewWorktree() {
+    const owner = selected;
+    if (!chosenWorktree || isSubmitting(owner)) return;
+    setBusy(true, owner);
+    try {
+      const scope = await prepareConversationWorktree(owner, chosenWorktree);
+      queryClient.setQueryData(["scope", owner], scope);
+      rememberWorktree(owner);
+    } catch (failure) {
+      rememberWorktree(owner, { ...chosenWorktree, reason: failure instanceof Error ? failure.message : String(failure) });
+      await currentScope.refetch();
+    } finally {
+      setBusy(false, owner);
+    }
+  }
+
+  return { creatingChat, revealedChat, chosenWorktree, worktreePending, rememberWorktree, confirmNewChat, retryNewWorktree };
+}

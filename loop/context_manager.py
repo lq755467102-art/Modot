@@ -403,11 +403,11 @@ def observed_input(provider,body,identity=None):
     return dict(tokens=previous['tokens'],source='provider_usage',exact=len(messages)==len(previous['messages']))
 
 
-def adopt(session, role, working, requested=None):
-    """Use the durable working candidate while retaining the original archive.
+def adopt(session, role, working, requested=None, *, origins=None):
+    """Write the verified compacted request back to its canonical working list.
 
-    Temporary request-only instructions are not added to the session. An index
-    and object identity check prevent replacing another role's message list.
+    Keep host-only history and use original message identities for projected
+    rows, so temporary instructions and media never become saved user input.
     """
     pending=getattr(session,'context_adoptions',{}).pop(role,None)
     if not pending:return False
@@ -422,22 +422,36 @@ def adopt(session, role, working, requested=None):
     expected=[previous_receipts.get(i, source[i]) for i in persistent]
     if fingerprint([m.to_dict() for m in requested])!=fingerprint(expected):
         raise ContextBlocked('context_blocked: 活动消息已变化，保留原会话且不采纳候选')
-    by_index=dict(zip(persistent,requested))
-    owners={id(m) for m in working};candidate=pending['candidate']['messages'];indices=pending['handoff']['sourceIndices']
+    by_index = dict(zip(persistent, requested))
+    origins = origins or {}
+    positions = {id(message): position for position, message in enumerate(working)}
+    visible = {id(origins.get(id(message), message)) for message in requested}
+    replacement = [(position, message) for position, message in enumerate(working) if id(message) not in visible]
     from .provider import Msg
-    replacement=[]
-    for value,index in zip(candidate,indices):
-        previous=by_index.get(index)
-        if previous is None or id(previous) not in owners:
+
+    for value, index in zip(pending["candidate"]["messages"], pending["handoff"]["sourceIndices"]):
+        projected = by_index.get(index)
+        if projected is None:
             continue
-        parts=previous.context_parts if value.get("content")==source[index].get("content") else ()
-        if (not parts and runtime_update_name(source[index], previous.context_parts) == 'executor-work'
-                and str(value.get('content','')).startswith('[context-update:executor-work:')):
-            parts=(("runtimeUpdate",value['content']),)
+        previous = origins.get(id(projected), projected)
+        position = positions.get(id(previous))
+        if position is None:
+            continue
+        if value == projected.to_dict() and (previous.context_parts or not is_history_reference(value)):
+            replacement.append((position, previous))
+            continue
+        same_content = value.get("content") == source[index].get("content")
+        if same_content and previous is not projected:
+            value = dict(value, content=previous.to_dict()["content"])
+        parts = previous.context_parts if same_content else ()
+        if (not parts and runtime_update_name(source[index], previous.context_parts) == "executor-work"
+                and str(value.get("content", "")).startswith("[context-update:executor-work:")):
+            parts = (("runtimeUpdate", value["content"]),)
         if not parts and is_history_reference(value):
-            parts=(("compactedHistory", value["content"]),)
-        replacement.append(Msg.load(dict(value, reasoning=value.get('reasoning_content',''),
-                                         context_parts=parts, image_action=getattr(previous, "image_action", None))))
+            parts = (("compactedHistory", value["content"]),)
+        replacement.append((position, Msg.load(dict(value, reasoning=value.get("reasoning_content", ""),
+            context_parts=parts, image_action=getattr(previous, "image_action", None)))))
+    replacement = [message for _, message in sorted(replacement, key=lambda row: row[0])]
     # No original user/system message can disappear or change through adoption.
     fixed=lambda rows:[m.to_dict() for m in rows if m.role in {'user','system','developer'}
                        and runtime_update_name(m.to_dict(),m.context_parts) is None]
@@ -749,6 +763,8 @@ def is_history_reference(message):
 
 def assess(body, capacity=0, *, groups=None):
     """Account for the actual serialized input, tools, and output reservation."""
+    from . import video_inputs
+
     if type(capacity) is not int or capacity < 0:
         raise ValueError("context capacity must be a non-negative integer")
     messages = body.get("messages", [])
@@ -767,9 +783,9 @@ def assess(body, capacity=0, *, groups=None):
     # separate shadow used only for diagnostics. This is not vendor counting.
     shadow = []
     media_by_message = []
-    image_tokens = image_count = 0
+    image_tokens = image_count = video_tokens = video_count = 0
     for message in messages:
-        before_media = image_tokens
+        before_media = image_tokens + video_tokens
         content = message.get("content")
         if not isinstance(content, list):
             shadow.append(message)
@@ -783,11 +799,15 @@ def assess(body, capacity=0, *, groups=None):
                 url = url.get("url", "") if isinstance(url, dict) else str(url)
                 image_tokens += max(8192, math.ceil(len(url) / 32))
                 parts.append(dict(type="image_url", image_url="<media reserve>"))
+            elif (video := video_inputs.marker(part)) is not None:
+                video_count += 1
+                video_tokens += video_inputs.estimated_tokens(video)
+                parts.append(dict(type="modot_video", modot_video="<media reserve>"))
             else:
                 parts.append(part)
         shadow.append(dict(message, content=parts))
-        media_by_message.append(image_tokens - before_media)
-    message_tokens = estimate(shadow) + image_tokens
+        media_by_message.append(image_tokens + video_tokens - before_media)
+    message_tokens = estimate(shadow) + image_tokens + video_tokens
     system_messages = [msg for msg in shadow if msg.get("role") in {"system", "developer"}]
     system_tokens = estimate(system_messages) if system_messages else 0
     tool_tokens = estimate(tools) if tools else 0
@@ -834,7 +854,7 @@ def assess(body, capacity=0, *, groups=None):
         breakdown[kind] = (accounted + count + 1) // 2 - (accounted + 1) // 2
         accounted += count
     breakdown["protocol"] += protocol
-    breakdown.update(toolDefinitions=tool_tokens, attachments=image_tokens,
+    breakdown.update(toolDefinitions=tool_tokens, attachments=image_tokens + video_tokens,
                      reservedOutput=output, safetyReserve=safety)
     result = dict(version=1, estimated=True, method="utf8_bytes_div_2_with_media_reserve",
                 inputTokens=message_tokens, systemTokens=system_tokens, toolTokens=tool_tokens,
@@ -844,6 +864,8 @@ def assess(body, capacity=0, *, groups=None):
                 estimatedTotal=total, capacity=capacity or None, breakdown=breakdown,
                 state="unknown" if not capacity or not reserve_known else
                 "pressure" if total >= capacity else "within_estimate")
+    if video_count:
+        result.update(videoTokens=video_tokens, videoCount=video_count)
     if groups is not None:
         result["inputGroups"] = {}
         seen = 0

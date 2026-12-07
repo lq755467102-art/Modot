@@ -1,8 +1,16 @@
 """Shared task material. Reading saved text does not activate a role."""
-# 主要引用方包括 `legacy_entry.py` 和 `native_entry.py`。
+# 主要引用方包括 `native_entry.py` 和 `bin/run-task.py`。
 import json
 from pathlib import Path
 from .provider import Msg
+
+# Shared reads, questions and checks for planning and agreement drafting.
+SCOPED_TASK_TOOLS = frozenset({
+    "ask_human", "read_project_resource", "read_project_activity", "inspect_code",
+    "search_project_code", "read_check_output", "read_action_evidence",
+    "read_context_history", "read_conversation_dialogue", "read_memory_tree",
+    "read_code_history", "run_project_check",
+})
 
 def agreement_context(cdir: str, *, planner_notes=False) -> str:
     """把契约里的 `intent` 和规划者试跑时留的话，拼成一段给**执行者**看的说明。
@@ -70,40 +78,6 @@ def _interrupt_context(intr: dict) -> str:
                  "**整合成一段完整的话** —— 重新组织语言，"
                  "不要分两段叙述，也不要把两段原文简单拼接。")
     return "\n".join(lines)
-
-
-def _remember_round_plan(sess_dir, text: str, round_no: int = 0) -> None:
-    """把**人这一轮追加的要求**记进 memo，供续跑的测试者对照。
-
-    ★ 为什么不能只留首轮 plan（2026-10-30 千行工程实测）：
-      首轮规划者说「只做最小竖切」，人续跑要求「把全部接口补齐」；
-      测试者仍读首轮 plan，于是把补齐功能判成「做了计划外的活」。
-      续跑不重新跑规划者是对的（否则方向反复漂），但计划**必须换靶**。
-    """
-    t = str(text or "").strip()
-    if not t or sess_dir is None:
-        return
-    try:
-        p = Path(sess_dir) / "memo.json"
-        m = {}
-        try:
-            if p.exists():
-                m = json.loads(p.read_text(encoding="utf-8")) or {}
-        except Exception:
-            m = {}
-        prev = m.get("round_plans")
-        if not isinstance(prev, list):
-            prev = []
-        entry = {"round": int(round_no or 0), "text": t[:4000]}
-        # 连点/重发同一句话不重复记；不同要求按顺序保留最近 10 条。
-        if not prev or str(prev[-1].get("text") or "") != entry["text"]:
-            prev.append(entry)
-        m["round_plans"] = prev[-10:]
-        m["round_plan"] = entry
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
 
 
 def resume_requirements(session, task_input, system, fragments, messages):

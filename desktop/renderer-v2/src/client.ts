@@ -12,7 +12,7 @@ declare global {
       closeBehavior:(value?:"background"|"quit")=>Promise<"background"|"quit">;
       edit:(command:"undo"|"redo"|"cut"|"copy"|"paste"|"selectAll")=>Promise<void>;
       reconnect: () => Promise<{ connected: boolean; restarted: boolean }>;
-      request: (r: unknown) => Promise<{ status: number; body: any }>;
+      request: (r: unknown, attachmentFile?: File) => Promise<{ status: number; body: any }>;
       displayLanguage: (value?: import("./UiLanguage").LanguageChoice) => Promise<import("./UiLanguage").LanguageSetting>;
       language: (command: Record<string,unknown>) => Promise<unknown>;
       onLanguageChanged: (callback: (state: import('./workroomLanguage').LanguageStatus) => void) => () => void;
@@ -20,7 +20,6 @@ declare global {
       chooseProject: (purpose?:'work-root'|'project') => Promise<string | null>;
       chooseEditor: () => Promise<{cancelled?:boolean;name?:string}>;
       openOAuth: (url:string) => Promise<void>;
-      management: (command:Record<string,unknown>)=>Promise<any>;
       browser: (command: Record<string, unknown>) => Promise<any>;
       openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;
       linkedFileAction: (selection: Pick<LinkedWorkroomFile, "conversationId" | "resourceId" | "scopeRevision" | "path" | "absolutePath"> & {
@@ -37,6 +36,11 @@ declare global {
         versionId?: string;
         attachmentId?: string;
       }) => Promise<{ cancelled?: boolean; path?: string; backup?: string }>;
+      artifactVideo: (selection: {
+        conversationId: string;
+        artifactId: string;
+        versionId: string;
+      }) => Promise<ArrayBuffer>;
     };
   }
 }
@@ -133,6 +137,7 @@ export async function api<T = any>(
   independent = false,
   operationId?: string,
   acceptsReceipt?: (body: unknown) => boolean,
+  attachmentFile?: File,
 ): Promise<T> {
   const method = body === undefined ? "GET" : "POST";
   let requestId: string | undefined;
@@ -194,7 +199,7 @@ export async function api<T = any>(
   if (!result) {
     if (requestId) inFlight.add(requestId);
     try {
-      result = await window.workbench.request({ path, method, body, requestId });
+      result = await window.workbench.request({ path, method, body, requestId }, attachmentFile);
     // 网络失败不能证明写操作未发生；保留 unknown 回执，让再次提交核对原操作而非盲目重发。
     } catch {
       if (key) {

@@ -1863,12 +1863,8 @@ def _wait_for_launch(directory, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    gate = FileLock(directory / "launch.lock", timeout=remaining, create_parent=False)
-    try:
-        admitted = gate.acquire()
-    except FileNotFoundError:
-        return False
-    if not admitted:
+    gate = FileLock(directory / "launch.lock", timeout=remaining)
+    if not gate.acquire():
         return False
     gate.release()
     return True
@@ -1880,12 +1876,8 @@ def launch_admission(directory, *, wait_for_launch):
     deadline = None
     while True:
         with _lock:
-            gate = FileLock(directory / "launch.lock", timeout=0, create_parent=False)
-            try:
-                admitted = gate.acquire()
-            except FileNotFoundError as error:
-                raise Problem("not_found", "对话不存在", 404) from error
-            if admitted:
+            gate = FileLock(directory / "launch.lock", timeout=0)
+            if gate.acquire():
                 try:
                     yield True
                 finally:
@@ -1942,6 +1934,12 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/applications/code-workroom/languages/(?:cpp|rust|typescript|python)", path))
         or path.endswith(("/git", "/pull-request"))
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/delete", path))
+        # Saving a local attachment copies bytes outside the lock, then rechecks the source on publication.
+        or (
+            method == "POST"
+            and "saveCopy" in body
+            and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/attachments", path)
+        )
         or (
             method == "POST"
             and re.fullmatch(
@@ -2055,6 +2053,58 @@ def _create_thread(w, title, kind, sv, *, binding=None):
     return 200, item
 
 
+# Each page is bounded below the Electron bridge limit after JSON escaping.
+_ATLAS_PAGE_CHARS = 256 * 1024
+
+
+def _conversation_atlas_route(method, tail, query, conversation_id):
+    if method != "GET" or tail not in (["atlas"], ["atlas-source"]):
+        raise Problem("not_found", "没有这个项目图谱接口", 404)
+    from . import native_atlas
+
+    common = {"resourceId", "scopeRevision"}
+    source = tail == ["atlas-source"]
+    required = common | ({"revision", "frameId", "symbolId"} if source else {"scope"})
+    optional = set() if source else {"runId", "offset", "pageRevision"}
+    if (not required <= query.keys() <= required | optional
+            or any(len(values) != 1 or not values[0] for values in query.values())):
+        raise Problem("atlas_arguments", "项目图谱请求缺少参数、参数重复或包含未知字段")
+    args = {key: values[0] for key, values in query.items()}
+    identity = (conversation_id, args["resourceId"], args["scopeRevision"])
+
+    if source:
+        location = native_atlas.source(*identity, args["revision"], args["frameId"], args["symbolId"])
+        return 200, location
+
+    scope, run_id = args["scope"], args.get("runId")
+    if scope not in {"workspace", "run", "task"} or (scope == "run") != bool(run_id):
+        raise Problem("atlas_scope", "请选择工作区、本轮或任务图谱，本轮图谱需要运行标识")
+    offset_text, previous = args.get("offset"), args.get("pageRevision")
+    if (offset_text is None) != (previous is None):
+        raise Problem("atlas_cursor", "请使用同一图谱版本返回的续读位置")
+    offset = 0
+    if offset_text is not None:
+        if (not re.fullmatch(r"[1-9][0-9]{0,11}", offset_text)
+                or not re.fullmatch(r"[0-9a-f]{64}", previous)):
+            raise Problem("atlas_cursor", "图谱续读位置无效")
+        offset = int(offset_text)
+
+    atlas = native_atlas.view(*identity, scope=scope, run_id=run_id)
+    serialized = json.dumps(atlas, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    version_scope = json.dumps((*identity, scope, run_id), ensure_ascii=False, separators=(",", ":"))
+    page_revision = digest((version_scope + "\n" + serialized).encode("utf-8"))
+    # Recheck permission after constructing the page and before publishing any cached contents.
+    native_atlas.authority(*identity)
+    if previous is not None and previous != page_revision:
+        raise Problem("atlas_changed", "续读期间图谱已更新，请重新打开此图谱", 409)
+    if offset >= len(serialized):
+        raise Problem("atlas_cursor", "图谱续读位置已超出当前图谱")
+    end = offset + _ATLAS_PAGE_CHARS
+    return 200, dict(pageRevision=page_revision, offset=offset,
+                     nextOffset=end if end < len(serialized) else None,
+                     chunk=serialized[offset:end])
+
+
 def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, managed_child=False, fork_origin=None):
     """Projectless public view; private execution directories never grant resources."""
     if len(parts) < 2 or parts[1] != "threads":
@@ -2092,14 +2142,15 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         )
 
     if len(parts) >= 4:
-        ident = parts[2]
         if parts[3:] == ["delete"] and method == "POST":
             from . import archived_conversations
 
-            return archived_conversations.delete(ident, b)
+            return archived_conversations.delete(parts[2], b)
         from . import projects
 
         question = projects.conversation(parts[2])
+        if parts[3] in {"atlas", "atlas-source"}:
+            return _conversation_atlas_route(method, parts[3:], q, question["id"])
         if parts[3:] == ["fork"]:
             from . import shared_conversations as shared
             return shared.route(parts[2], method, q, sv)
@@ -2344,8 +2395,6 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
     thread = registry()["threads"].get(parts[2])
     if not thread or not thread.get("projectless"):
         raise Problem("not_found", "对话不存在", 404)
-    if thread.get("deletionPending"):
-        raise Problem("archive_cleanup_pending", "会话正在删除", 409)
     if len(parts) == 4 and parts[3] in {"local-environment", "worktree-session"}:
         from . import conversation_worktrees
 
@@ -2365,7 +2414,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
     if parts[-1] == "attachments":
         from . import attachments
 
-        return attachments.route(thread["id"], method, b)
+        return attachments.route(thread["id"], method, b, query=q)
     if parts[-1] == "scope":
         from . import projects
 
@@ -2419,50 +2468,181 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
     )
 
 
-# 工作间入口按动作分派工作区、文件、Git、进程与证据请求，资源 ID 必须指向实际登记。
-def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False):
-    parts = path.removeprefix("/api/v2/").split("/")
+# Git 写操作在工作区锁内核对版本、执行命令并读取结果。
+def _workspace_git_route(w, method, get, b):
+    if method == "GET":
+        if get("view") == "head":
+            return 200, git_head(w)
+        if get("view") == "changes":
+            try:
+                after = int(get("after", "0"))
+            except ValueError:
+                after = -1
+            if after < 0:
+                raise Problem("invalid_page", "变更列表位置无效")
+            return 200, git_changes_page(w, after, get("snapshot"))
+        return 200, git_status(w)
+    with FileLock(home() / (w["id"] + ".git.lock")):
+        check_revision(w, b.get("expectedRevision"))
+        cmd = b["action"]
+        paths = b.get("paths") or []
+        for p in paths:
+            file_path(w, p)
+        if cmd in {"stage", "unstage"}:
+            if not paths:
+                raise Problem("invalid_path", "请选择文件")
+            git(
+                w,
+                (["add", "--"] if cmd == "stage" else ["reset", "HEAD", "--"])
+                + paths,
+            )
+        elif cmd == "stagePatch":
+            patch = str(b["patch"]).encode()
+            git(w, ["apply", "--cached", "--check", "-"], patch)
+            git(w, ["apply", "--cached", "-"], patch)
+        elif cmd == "branch":
+            branch = str(b.get("branch", ""))
+            if (
+                not branch.startswith("agent/")
+                or git(
+                    w, ["check-ref-format", "--branch", branch], check=False
+                ).returncode
+            ):
+                raise Problem("invalid_branch", "请输入 agent/ 开头的新分支")
+            git(w, ["switch", "-c", branch])
+        elif cmd == "revert":
+            if b.get("confirm") is not True or not paths:
+                raise Problem("confirmation", "请确认撤回选中文件")
+            # Refuse deletion of untracked files. Back up every target before
+            # restoring any tracked path, including unstaged human edits.
+            archive = home() / "revert-backups" / uuid.uuid4().hex
+            archive.mkdir(parents=True)
+            for name in paths:
+                if git(
+                    w, ["ls-files", "--error-unmatch", "--", name], check=False
+                ).returncode:
+                    raise Problem("untracked", "未跟踪文件不能自动撤回", 409)
+                p = file_path(w, name)
+                if p.is_file():
+                    target = archive / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, target)
+            atomic_json(
+                archive / "manifest.json",
+                {"workspace": w, "paths": paths, "revision": b["expectedRevision"]},
+            )
+            git(w, ["restore", "--worktree", "--", *paths])
+        elif cmd == "applyCommit":
+            if git_status(w)["files"]:
+                raise Problem("dirty_target", "目标工作区必须先处理未提交改动", 409)
+            if git_status(w)["protected"]:
+                raise Problem("protected_branch", "请先选择功能分支", 403)
+            source = workspace(b.get("sourceWorkspaceId"))
+            if source.get("parent") != w["id"]:
+                raise Problem(
+                    "wrong_source", "来源必须是当前工作区创建的 worktree", 403
+                )
+            if git_status(source)["files"]:
+                raise Problem("dirty_source", "请先提交来源工作区的改动", 409)
+            commit = git(source, ["rev-parse", "HEAD"]).stdout.decode().strip()
+            if commit != b.get("sourceCommit"):
+                raise Problem("revision_conflict", "来源提交已经变化", 409)
+            baseline = (
+                source.get("baseCommit")
+                or git(w, ["merge-base", "HEAD", commit]).stdout.decode().strip()
+            )
+            if git(
+                source, ["rev-list", "--merges", baseline + ".." + commit]
+            ).stdout.strip():
+                raise Problem(
+                    "merge_history", "含合并提交，请在外部 Git 工具审查引入", 409
+                )
+            commits = (
+                git(source, ["rev-list", "--reverse", baseline + ".." + commit])
+                .stdout.decode()
+                .split()
+            )
+            if not commits:
+                raise Problem("empty_change", "没有可引入的提交", 409)
+            change_registry(
+                lambda data: data["workspaces"][w["id"]].update(
+                    pendingIntegration={"source": source["id"], "commit": commit}
+                )
+            )
+            git(w, ["cherry-pick", *commits])
+
+            def delivered(data):
+                data["workspaces"][source["id"]]["deliveredCommit"] = commit
+                data["workspaces"][w["id"]].pop("pendingIntegration", None)
+
+            change_registry(delivered)
+        elif cmd in {"continueIntegration", "abortIntegration"}:
+            if git_status(w)["protected"]:
+                raise Problem("protected_branch", "请在功能分支处理引入", 403)
+            pending = w.get("pendingIntegration")
+            if not pending:
+                raise Problem("not_found", "没有工作台引入中的操作", 404)
+            git(
+                w,
+                ["-c", "core.editor=true", "cherry-pick", "--continue"]
+                if cmd == "continueIntegration"
+                else ["cherry-pick", "--abort"],
+            )
+
+            def finish(data):
+                if cmd == "continueIntegration":
+                    data["workspaces"][pending["source"]]["deliveredCommit"] = (
+                        pending["commit"]
+                    )
+                data["workspaces"][w["id"]].pop("pendingIntegration", None)
+
+            change_registry(finish)
+        elif cmd == "commit":
+            if git_status(w)["protected"]:
+                raise Problem("protected_branch", "请在功能分支提交", 403)
+            if not str(b.get("message", "")).strip():
+                raise Problem("invalid_command", "提交说明不能为空")
+            git(w, ["commit", "-m", b["message"]])
+        elif cmd == "push":
+            if git_status(w)["protected"]:
+                raise Problem("protected_branch", "禁止直接推送保护分支", 403)
+            if b.get("confirm") is not True:
+                raise Problem("confirmation", "请确认目标远端", 400)
+            git(w, ["push", "-u", "origin", "HEAD"])
+        else:
+            raise Problem("invalid_command", "不支持的 Git 操作")
+        return 200, git_status(w)
+
+
+# 在已解析的工作区内分派文件浏览、内容搜索与差异读取。
+def _workspace_file_read_route(w, op, method, get):
+    if op == "files" and method == "GET":
+        return 200, {"entries": files(w, get("path"))}
+    if op == "file" and method == "GET":
+        view = get("view")
+        if view in {"page", "preview", "bytes"}:
+            return 200, workspace_file_page(
+                w, get("path"), get("revision", None), get("after", "0"), view
+            )
+        return 200, file_read(w, get("path"), editor=True)
+    if op == "search":
+        return 200, {"matches": search(w, get("q"), get("content") == "1")}
+    if op == "diff":
+        path = get("path") or None
+        preview = get("view") == "preview"
+        if preview and not path:
+            raise Problem("invalid_path", "请选择要查看的文件")
+        return 200, git_diff(w, path, get("staged") == "1", include_revision=not preview)
+    return None
+
+
+# 分派工作间宿主的初始化信息、存储概览和退出请求。
+def _host_lifecycle_route(method, parts, q, b, sv):
     action = parts[0]
     if parts == ["local-storage"] and method == "GET":
         from . import local_storage
 
         return local_storage.route()
-    if action == "permissions":
-        from . import permissions
-        return permissions.route(method, parts[1:], b)
-    if action == "memory":
-        from . import memory_service
-        return memory_service.route(method, parts[1:], q, b)
-    if action == "human-actions" and method == "GET":
-        from . import human_actions
-
-        return 200, human_actions.listing(q)
-    if action == "migration":
-        from . import legacy_migration
-
-        return legacy_migration.route(parts, method, b, q, sv)
-    if action == "workroom":
-        from . import project_workroom
-
-        return project_workroom.route(method, parts[1:], q, b)
-    if action == "github-workroom":
-        from . import github_workroom
-
-        return github_workroom.route(method, parts[1:], q, b)
-    if action == "projects":
-        from . import projects
-
-        return projects.route(method, parts, b, sv)
-    if action == "scheduled-tasks":
-        from . import scheduled_tasks
-
-        return scheduled_tasks.route(method, parts[1:], q, b, sv)
-    get = lambda key, default="": (q.get(key) or [default])[0]
-    if action == "conversations":
-        return conversation_route(method, parts, q, b, sv)
-    if action=='plugins':
-        from . import plugin_runtime
-        return plugin_runtime.route(parts[1:],method,q,b)
     if action == "bootstrap":
         from . import permissions
 
@@ -2515,85 +2695,17 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         for d in list(_debuggers.values()):
             d.close()
         return 200, {"stopRequested": True}
-    if action == "workspaces" and method == "POST" and len(parts) == 1:
-        return 200, capability(register(b["path"]))
-    if action == "debug":
-        d = _debuggers.get(parts[1]) if len(parts) > 1 else None
-        if not d:
-            raise Problem("not_found", "调试器不存在", 404)
-        if method == "GET":
-            after = max(0, int(get("after", "0")))
-            with d.lock:
-                start = max(after, d.first)
-                rows = []
-                size = 0
-                for message in d.messages[start - d.first :]:
-                    length = len(json.dumps(message).encode())
-                    if rows and (size + length > LIMIT or len(rows) >= 200):
-                        break
-                    rows.append(message)
-                    size += length
-                cursor = start + len(rows)
-                from .evidence_redaction import redact
+    return None
 
-                return 200, {
-                    "messages": redact(rows),
-                    "next": cursor,
-                    "hasMore": cursor < d.first + len(d.messages),
-                    "gap": after < d.first,
-                    "phase": d.phase,
-                    "stoppedThread": d.stoppedThread,
-                    "alive": d.p.poll() is None,
-                }
-        if b["command"] == "disconnect":
-            d.close()
-            return 200, dict(
-                ok=True,
-                id=d.id,
-                seq=d.seq,
-                state="interrupted",
-                familyTerminationConfirmed=True,
-            )
-        return 200, d.send(b["command"], b.get("arguments") or {})
-    if action == "processes":
-        ident = parts[1]
-        if method == "GET":
-            return 200, process_output(ident, int(get("after", "0")))
-        p = _processes.get(ident)
-        r = process_record(ident)
-        if parts[-1] == "stop":
-            return 200, stop_process(ident)
-        if not p or r["kind"] != "terminal":
-            raise Problem("not_found", "交互终端已结束", 409)
-        if parts[-1] == "input":
-            p.write(str(b.get("text", ""))[:16384])
-            return 200, {"ok": True}
-        if parts[-1] == "resize":
-            p.setwinsize(max(2, min(200, b["rows"])), max(10, min(400, b["cols"])))
-            return 200, {"ok": True}
-    if action != "workspaces" or len(parts) < 2:
-        raise Problem("not_found", "没有这个工作台接口", 404)
-    w = workspace(parts[1])
-    if w.get("kind") == "conversation" and not _conversation:
-        raise Problem("private_scope", "内部对话目录不提供工程操作", 403)
-    op = parts[2] if len(parts) > 2 else ""
+
+# 在已登记的工作区查看能力、旧任务和待处理事项，或关联只读历史会话。
+def _workspace_registry_route(w, op, method, b, sv):
     if not op:
         return 200, capability(w)
     if op == "jobs":
         if method != "GET":
             raise Problem("execution_retired", "旧任务仅供查看，请在会话中建立持续委托", 410)
-        return 200, {
-            "jobs": [
-                j for j in sv._jobs_index().get("jobs", [])
-                if Path((sv._job_overview(j["id"]).get("job") or {}).get("cwd") or "").resolve()
-                == Path(w["path"]).resolve()
-            ]
-        }
-    if op == "pull-request":
-        if method == "GET":
-            return pull_request(w, method, b)
-        with FileLock(home() / (w["id"] + ".git.lock")):
-            return pull_request(w, method, b)
+        return 200, sv._jobs_index(workspace=w["path"])
     if op == "inbox":
         items = []
         for t in registry()["threads"].values():
@@ -2656,443 +2768,299 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         }
         change_registry(lambda data: data["threads"].__setitem__(ident, item))
         return 200, item
-    if op == "threads":
-        items = [
-            r for r in registry()["threads"].values() if r["workspaceId"] == w["id"]
-        ]
-        if method == "GET" and len(parts) == 3:
-            for item in items:
-                d = sv._resolve_sid(item["id"])
-                item["runtime"] = (
-                    RT.status(d) if d else {"state": "unknown", "active": False}
-                )
-            return 200, {"threads": items}
-        if len(parts) == 3:
-            kind = b.get("kind", "implementation")
-            if kind not in {"implementation", "question", "discussion", "review"}:
-                raise Problem("invalid_thread", "未知会话类型")
-            return _create_thread(w, b.get("title"), kind, sv)
-        thread = registry()["threads"].get(parts[3])
-        d = sv._resolve_sid(parts[3])
-        if not thread or thread["workspaceId"] != w["id"] or d is None:
-            raise Problem("not_found", "会话不属于当前工作区", 404)
-        if thread.get("deletionPending"):
-            raise Problem("archive_cleanup_pending", "会话正在删除", 409)
-        if method == "GET":
-            if parts[-1] == "events":
-                limit = max(1, min(500, int(get("limit", "200"))))
-                before = get("before")
-                rows, total, history_meta = EI.page(
-                    d / "events.jsonl",
-                    after=max(0, int(get("after", "0"))),
-                    limit=limit + 1,
-                    tail=get("tail") == "1",
-                    before=int(before) if before else None,
-                    after_position=int(get("after_offset"))
-                    if get("after_offset")
-                    else None,
-                    before_position=int(get("before_offset"))
-                    if get("before_offset")
-                    else None,
-                )
-                if (
-                    get("generation")
-                    and get("generation") != history_meta["generation"]
-                ):
-                    raise Problem(
-                        "history_changed",
-                        "原始日志已重建，旧历史游标不能继续使用，请返回当前记录",
-                        409,
-                    )
-                more = len(rows) > limit or bool(history_meta.get("pageClipped"))
-                if more:
-                    rows = rows[-limit:] if get("tail") == "1" else rows[:limit]
-                from .conversation_record import timeline_events
-                from .evidence_redaction import redact
+    return None
 
-                rows = timeline_events(d / "events.jsonl", rows, history_meta)
-                if thread.get("projectless"):
-                    from .action_review import timeline_event
 
-                    rows = [timeline_event(row) for row in rows]
-                return 200, {
-                    **history_meta,
-                    "next_offset": max(
-                        (r["sourceOffset"] for r in rows),
-                        default=int(get("after_offset", "-1")),
-                    ),
-                    "events": redact(rows),
-                    "total": total,
-                    "has_more": more,
-                    "next_after": max(
-                        (r.get("seq", 0) for r in rows), default=int(get("after", "0"))
-                    ),
-                    "first": min((r.get("seq", 0) for r in rows), default=0),
+# 列出当前工作区的会话并补充运行状态，或创建一条会话记录。
+def _workspace_thread_collection_route(w, items, method, parts, b, sv):
+    if method == "GET" and len(parts) == 3:
+        for item in items:
+            d = sv._resolve_sid(item["id"])
+            item["runtime"] = (
+                RT.status(d) if d else {"state": "unknown", "active": False}
+            )
+        return 200, {"threads": items}
+    if len(parts) == 3:
+        kind = b.get("kind", "implementation")
+        if kind not in {"implementation", "question", "discussion", "review"}:
+            raise Problem("invalid_thread", "未知会话类型")
+        return _create_thread(w, b.get("title"), kind, sv)
+    return None
+
+
+# 读取已核对归属的会话历史或当前输出。
+def _workspace_thread_read(thread, directory, action, get):
+    if action == "events":
+        limit = max(1, min(500, int(get("limit", "200"))))
+        before = get("before")
+        rows, total, history_meta = EI.page(
+            directory / "events.jsonl",
+            after=max(0, int(get("after", "0"))),
+            limit=limit + 1,
+            tail=get("tail") == "1",
+            before=int(before) if before else None,
+            after_position=int(get("after_offset"))
+            if get("after_offset")
+            else None,
+            before_position=int(get("before_offset"))
+            if get("before_offset")
+            else None,
+        )
+        if (
+            get("generation")
+            and get("generation") != history_meta["generation"]
+        ):
+            raise Problem(
+                "history_changed",
+                "原始日志已重建，旧历史游标不能继续使用，请返回当前记录",
+                409,
+            )
+        more = len(rows) > limit or bool(history_meta.get("pageClipped"))
+        if more:
+            rows = rows[-limit:] if get("tail") == "1" else rows[:limit]
+        from .conversation_record import timeline_events
+        from .evidence_redaction import redact
+
+        rows = timeline_events(directory / "events.jsonl", rows, history_meta)
+        if thread.get("projectless"):
+            from .action_review import timeline_event
+
+            rows = [timeline_event(row) for row in rows]
+        return 200, {
+            **history_meta,
+            "next_offset": max(
+                (r["sourceOffset"] for r in rows),
+                default=int(get("after_offset", "-1")),
+            ),
+            "events": redact(rows),
+            "total": total,
+            "has_more": more,
+            "next_after": max(
+                (r.get("seq", 0) for r in rows), default=int(get("after", "0"))
+            ),
+            "first": min((r.get("seq", 0) for r in rows), default=0),
+        }
+    if action == "live":
+        from .private_keys import live_tail
+        text, truncated = live_tail(directory / "stream.txt")
+        return 200, {"text": text, "truncated": truncated}
+    raise Problem("invalid_method", "此会话命令需要 POST", 405)
+
+
+# 处理已核对归属的会话控制、验收和人工决定。
+def _workspace_thread_control_route(w, thread, d, action, b, sv):
+    if action == "stop":
+        from . import control
+
+        if thread.get("projectless"):
+            from .repository_import import cancel_private_import
+
+            cancel_private_import(d, RT.read(d).get("run_id"))
+        try:
+            control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
+        except OSError as error:
+            return 503, {
+                "ok": False,
+                "code": "stop_write_failed",
+                "error": f"停止指令未送达，无法写入会话控制文件（{error}）",
+            }
+        if thread.get("projectless"):
+            from . import debugging
+
+            debugging.stop_conversation(thread["id"])
+            from .subtasks import cancel_all
+
+            cancel_all(thread["id"], sv,code='user_stop',reason='用户停止了父任务')
+
+        return 200, {"ok": True, "state": "stopping"}
+    if action == "accept":
+        if not git_status(w)["available"]:
+            raise Problem(
+                "revision_unavailable",
+                "版本化验收需要 Git；此目录可编辑和运行，但无法绑定验收版本",
+                409,
+            )
+        if RT.status(d)["active"]:
+            raise Problem("active_run", "任务仍在运行，不能标记验收", 409)
+        check_revision(w, b.get("expectedRevision"))
+        if not str(b.get("reason", "")).strip():
+            raise Problem("reason_required", "请输入验收依据")
+
+        def accept(data):
+            t = data["threads"][thread["id"]]
+            t.update(
+                acceptedAt=time.time(),
+                acceptedRevision=b["expectedRevision"],
+                acceptanceNote=b["reason"],
+            )
+            return t
+
+        return 200, change_registry(accept)
+    if action == "archive":
+        from . import operations
+        if RT.status(d)["active"]:
+            raise Problem("active_run", "运行中的任务不能归档", 409)
+        if thread.get("projectless") and b.get("archived", True):
+            from . import debugging
+
+            debugging.stop_conversation(thread["id"])
+            from .subtasks import cancel_all
+
+            cancel_all(thread["id"], sv,code='archived',reason='父会话已归档')
+        archived = bool(b.get("archived", True))
+        if thread.get("archived") and not archived:
+            operations.cancel_waiting_inputs(P.data_root(), d)
+        change_registry(lambda data: data["threads"][thread["id"]].update(archived=archived))
+        if archived:
+            operations.cancel_waiting_inputs(P.data_root(), d)
+        return 200, {"ok": True}
+    if action == "resolve":
+        if b.get("confirm") is not True:
+            raise Problem("confirmation", "请先核对日志与实际产出")
+        return sv._acknowledge_pending(d, wait_for_launch=False)
+    if action == "approval":
+        from . import grants
+
+        pending = pending_approval(d)
+        if not pending or pending["sig"] != b.get("sig"):
+            raise Problem("approval_expired", "审批已失效，请重新读取", 409)
+        event = digest(json.dumps(pending, sort_keys=True).encode())
+        if (thread.get("approvalDecision") or {}).get("event") == event:
+            raise Problem("approval_expired", "该审批已经决定，请在会话中继续", 409)
+        if b.get("decision") == "allow":
+            result = grants.grant(
+                pending["sig"],
+                kind=pending.get("gkind", ""),
+                mode=grants.ONCE,
+                why="工作台用户仅允许这一次",
+                src="ui",
+                label=pending.get("label", ""),
+            )
+        elif b.get("decision") == "deny":
+            result = grants.deny(
+                pending["sig"],
+                why="工作台用户拒绝",
+                src="ui",
+                label=pending.get("label", ""),
+            )
+        else:
+            raise Problem("invalid_command", "请选择允许一次或拒绝")
+        if result.get("ok") is False:
+            return 409, result
+        change_registry(
+            lambda data: data["threads"][thread["id"]].update(
+                approvalDecision={
+                    "event": event,
+                    "decision": b["decision"],
+                    "at": time.time(),
                 }
-            if parts[-1] == "live":
-                from .private_keys import live_tail
-                text, truncated = live_tail(d / "stream.txt")
-                return 200, {"text": text, "truncated": truncated}
-            raise Problem("invalid_method", "此会话命令需要 POST", 405)
-        if parts[-1] == "stop":
+            )
+        )
+        # Do not silently resume with a broader server policy. The next send
+        # still follows this thread's persisted kind and writer ownership.
+        return 200, dict(
+            result, note="决定已保存。请在该会话发送继续，仍使用原会话权限。"
+        )
+    return None
+
+
+# 发送到已有会话，按运行状态即时续跑或持久保存追问。
+def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversation, scheduled_start):
+    from .private_keys import text as protect_text
+    text = protect_text(str(b.get("text", ""))).strip()
+    b = dict(b, text=text)
+    if not text:
+        raise Problem("invalid_command", "请输入任务要求")
+    readonly = thread["kind"] != "implementation"
+    from .protocol import validate_command
+
+    validate_command(b)
+    options = {
+        name: b[name]
+        for name in ("min_reads", "min_chars", "max_turns", "ctx")
+        if b.get(name) is not None
+    }
+    if conversation:
+        options["execution_config"] = b["executionConfig"]
+        if b.get("attachmentIds"):
+            options["attachment_ids"] = b["attachmentIds"]
+        if b.get("githubPage"):
+            options["github_context"] = b["githubPage"]
+    if scheduled_start:
+        options["scheduled_start"] = True
+    from . import operations
+    proc = sv._active_proc(d) if hasattr(sv, "_active_proc") else None
+    if proc is not None or operations.waiting_inputs(d):
+        if scheduled_start:
+            raise Problem("active_run", "定时会话仍有运行正在执行", 409)
+        if proc is not None and conversation and text in {'继续','继续。','continue','resume'} and not (b.get('images') or b.get('attachmentIds')):
+            from .subtasks import listing
+            active_id=RT.read(d).get('run_id')
+            if active_id and any((r.get('worker',{}).get('wakeClaim') or {}).get('runId')==active_id for r in listing(thread['id'])):
+                return 200,dict(session=thread['id'],pid=proc.pid,alreadyRunning=True)
+        mode = b.get("mode") or ("steer" if conversation else None)
+        if (readonly and not conversation) or mode not in {"steer", "queued"}:
+            raise Problem(
+                "active_run", "运行中请使用旁问，或选择步边界调整/排队补充", 409
+            )
+        kind = "interrupt" if mode == "steer" else "say"
+        request = {
+            "text": text,
+            "crew": b.get("crew", "l0"),
+            "_request_id": b.get("_request_id"),
+            "policy": "readonly" if readonly else getattr(sv, "POLICY", None),
+            **options,
+        }
+        if not sv._queue_pending(d, proc, kind, request):
+            raise Problem("queue_full", "已有待办，当前输入尚未接收", 409)
+        if kind == "interrupt" and proc is not None:
             from . import control
 
-            if thread.get("projectless"):
-                from .repository_import import cancel_private_import
-
-                cancel_private_import(d, RT.read(d).get("run_id"))
-            try:
-                control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
-            except OSError as error:
-                return 503, {
-                    "ok": False,
-                    "code": "stop_write_failed",
-                    "error": f"停止指令未送达，无法写入会话控制文件（{error}）",
-                }
-            if thread.get("projectless"):
-                from . import debugging
-
-                debugging.stop_conversation(thread["id"])
-                from .subtasks import cancel_all
-
-                cancel_all(thread["id"], sv,code='user_stop',reason='用户停止了父任务')
-
-            return 200, {"ok": True, "state": "stopping"}
-        if parts[-1] == "accept":
-            if not git_status(w)["available"]:
+            control.request_stop(d, why="工作台用户调整要求", after_turn=True)
+        return 200, operations.followup_receipt(request, {
+            "queued": True,
+            "note": "已持久保存；将在执行步边界调整"
+            if kind == "interrupt" and proc is not None
+            else "已持久排队，前面的运行结束后继续",
+        })
+    if not readonly:
+        status = git_status(w)
+        if status.get("protected"):
+            raise Problem(
+                "protected_branch",
+                "请创建独立 worktree 或切到功能分支后执行修改",
+                403,
+            )
+        for other in workspace_threads:
+            od = sv._resolve_sid(other["id"])
+            if (
+                other["id"] != thread["id"]
+                and other["kind"] == "implementation"
+                and od
+                and RT.status(od)["active"]
+            ):
                 raise Problem(
-                    "revision_unavailable",
-                    "版本化验收需要 Git；此目录可编辑和运行，但无法绑定验收版本",
+                    "writer_busy",
+                    "已有自动写入任务，请使用旁问或独立 worktree",
                     409,
                 )
-            if RT.status(d)["active"]:
-                raise Problem("active_run", "任务仍在运行，不能标记验收", 409)
-            check_revision(w, b.get("expectedRevision"))
-            if not str(b.get("reason", "")).strip():
-                raise Problem("reason_required", "请输入验收依据")
+    return sv._continue(
+        d,
+        text,
+        crew=b.get("crew", "l0"),
+        policy="readonly" if readonly else sv.POLICY,
+        wait_for_launch=False,
+        **options,
+    )
 
-            def accept(data):
-                t = data["threads"][thread["id"]]
-                t.update(
-                    acceptedAt=time.time(),
-                    acceptedRevision=b["expectedRevision"],
-                    acceptanceNote=b["reason"],
-                )
-                return t
 
-            return 200, change_registry(accept)
-        if parts[-1] == "archive":
-            from . import operations
-            if RT.status(d)["active"]:
-                raise Problem("active_run", "运行中的任务不能归档", 409)
-            if thread.get("projectless") and b.get("archived", True):
-                from . import debugging
-
-                debugging.stop_conversation(thread["id"])
-                from .subtasks import cancel_all
-
-                cancel_all(thread["id"], sv,code='archived',reason='父会话已归档')
-            archived = bool(b.get("archived", True))
-            if thread.get("archived") and not archived:
-                operations.cancel_waiting_inputs(P.data_root(), d)
-            change_registry(lambda data: data["threads"][thread["id"]].update(archived=archived))
-            if archived:
-                operations.cancel_waiting_inputs(P.data_root(), d)
-            return 200, {"ok": True}
-        if parts[-1] == "resolve":
-            if b.get("confirm") is not True:
-                raise Problem("confirmation", "请先核对日志与实际产出")
-            return sv._acknowledge_pending(d, wait_for_launch=False)
-        if parts[-1] == "approval":
-            from . import grants
-
-            pending = pending_approval(d)
-            if not pending or pending["sig"] != b.get("sig"):
-                raise Problem("approval_expired", "审批已失效，请重新读取", 409)
-            event = digest(json.dumps(pending, sort_keys=True).encode())
-            if (thread.get("approvalDecision") or {}).get("event") == event:
-                raise Problem("approval_expired", "该审批已经决定，请在会话中继续", 409)
-            if b.get("decision") == "allow":
-                result = grants.grant(
-                    pending["sig"],
-                    kind=pending.get("gkind", ""),
-                    mode=grants.ONCE,
-                    why="工作台用户仅允许这一次",
-                    src="ui",
-                    label=pending.get("label", ""),
-                )
-            elif b.get("decision") == "deny":
-                result = grants.deny(
-                    pending["sig"],
-                    why="工作台用户拒绝",
-                    src="ui",
-                    label=pending.get("label", ""),
-                )
-            else:
-                raise Problem("invalid_command", "请选择允许一次或拒绝")
-            if result.get("ok") is False:
-                return 409, result
-            change_registry(
-                lambda data: data["threads"][thread["id"]].update(
-                    approvalDecision={
-                        "event": event,
-                        "decision": b["decision"],
-                        "at": time.time(),
-                    }
-                )
-            )
-            # Do not silently resume with a broader server policy. The next send
-            # still follows this thread's persisted kind and writer ownership.
-            return 200, dict(
-                result, note="决定已保存。请在该会话发送继续，仍使用原会话权限。"
-            )
-        from .private_keys import text as protect_text
-        text = protect_text(str(b.get("text", ""))).strip()
-        b = dict(b, text=text)
-        if not text:
-            raise Problem("invalid_command", "请输入任务要求")
-        readonly = thread["kind"] != "implementation"
-        from .protocol import validate_command
-
-        validate_command(b)
-        options = {
-            name: b[name]
-            for name in ("min_reads", "min_chars", "max_turns", "ctx")
-            if b.get(name) is not None
-        }
-        if _conversation:
-            options["execution_config"] = b["executionConfig"]
-            if b.get("attachmentIds"):
-                options["attachment_ids"] = b["attachmentIds"]
-            if b.get("githubPage"):
-                options["github_context"] = b["githubPage"]
-        if scheduled_start:
-            options["scheduled_start"] = True
-        from . import operations
-        proc = sv._active_proc(d) if hasattr(sv, "_active_proc") else None
-        if proc is not None or operations.waiting_inputs(d):
-            if scheduled_start:
-                raise Problem("active_run", "定时会话仍有运行正在执行", 409)
-            if proc is not None and _conversation and text in {'继续','继续。','continue','resume'} and not (b.get('images') or b.get('attachmentIds')):
-                from .subtasks import listing
-                active_id=RT.read(d).get('run_id')
-                if active_id and any((r.get('worker',{}).get('wakeClaim') or {}).get('runId')==active_id for r in listing(thread['id'])):
-                    return 200,dict(session=thread['id'],pid=proc.pid,alreadyRunning=True)
-            mode = b.get("mode") or ("steer" if _conversation else None)
-            if (readonly and not _conversation) or mode not in {"steer", "queued"}:
-                raise Problem(
-                    "active_run", "运行中请使用旁问，或选择步边界调整/排队补充", 409
-                )
-            kind = "interrupt" if mode == "steer" else "say"
-            request = {
-                "text": text,
-                "crew": b.get("crew", "l0"),
-                "_request_id": b.get("_request_id"),
-                "policy": "readonly" if readonly else getattr(sv, "POLICY", None),
-                **options,
-            }
-            if not sv._queue_pending(d, proc, kind, request):
-                raise Problem("queue_full", "已有待办，当前输入尚未接收", 409)
-            if kind == "interrupt" and proc is not None:
-                from . import control
-
-                control.request_stop(d, why="工作台用户调整要求", after_turn=True)
-            return 200, operations.followup_receipt(request, {
-                "queued": True,
-                "note": "已持久保存；将在执行步边界调整"
-                if kind == "interrupt" and proc is not None
-                else "已持久排队，前面的运行结束后继续",
-            })
-        if not readonly:
-            status = git_status(w)
-            if status.get("protected"):
-                raise Problem(
-                    "protected_branch",
-                    "请创建独立 worktree 或切到功能分支后执行修改",
-                    403,
-                )
-            for other in items:
-                od = sv._resolve_sid(other["id"])
-                if (
-                    other["id"] != thread["id"]
-                    and other["kind"] == "implementation"
-                    and od
-                    and RT.status(od)["active"]
-                ):
-                    raise Problem(
-                        "writer_busy",
-                        "已有自动写入任务，请使用旁问或独立 worktree",
-                        409,
-                    )
-        return sv._continue(
-            d,
-            text,
-            crew=b.get("crew", "l0"),
-            policy="readonly" if readonly else sv.POLICY,
-            wait_for_launch=False,
-            **options,
-        )
-    if op == "files":
+# 分派已登记工作区的 PR 和工作树操作，沿用对应的版本校验与锁。
+def _workspace_pr_worktree_route(w, op, method, b, sv):
+    if op == "pull-request":
         if method == "GET":
-            return 200, {"entries": files(w, get("path"))}
-    if op == "file":
-        if method == "GET":
-            view = get("view")
-            if view in {"page", "preview", "bytes"}:
-                return 200, workspace_file_page(w, get("path"), get("revision", None), get("after", "0"), view)
-            return 200, file_read(w, get("path"), editor=True)
-        return 200, save_file(w, b)
-    if op == "search":
-        return 200, {"matches": search(w, get("q"), get("content") == "1")}
-    if op == "git":
-        if method == "GET":
-            if get("view") == "head":
-                return 200, git_head(w)
-            if get("view") == "changes":
-                try:
-                    after = int(get("after", "0"))
-                except ValueError:
-                    after = -1
-                if after < 0:
-                    raise Problem("invalid_page", "变更列表位置无效")
-                return 200, git_changes_page(w, after, get("snapshot"))
-            return 200, git_status(w)
+            return pull_request(w, method, b)
         with FileLock(home() / (w["id"] + ".git.lock")):
-            check_revision(w, b.get("expectedRevision"))
-            cmd = b["action"]
-            paths = b.get("paths") or []
-            for p in paths:
-                file_path(w, p)
-            if cmd in {"stage", "unstage"}:
-                if not paths:
-                    raise Problem("invalid_path", "请选择文件")
-                git(
-                    w,
-                    (["add", "--"] if cmd == "stage" else ["reset", "HEAD", "--"])
-                    + paths,
-                )
-            elif cmd == "stagePatch":
-                patch = str(b["patch"]).encode()
-                git(w, ["apply", "--cached", "--check", "-"], patch)
-                git(w, ["apply", "--cached", "-"], patch)
-            elif cmd == "branch":
-                branch = str(b.get("branch", ""))
-                if (
-                    not branch.startswith("agent/")
-                    or git(
-                        w, ["check-ref-format", "--branch", branch], check=False
-                    ).returncode
-                ):
-                    raise Problem("invalid_branch", "请输入 agent/ 开头的新分支")
-                git(w, ["switch", "-c", branch])
-            elif cmd == "revert":
-                if b.get("confirm") is not True or not paths:
-                    raise Problem("confirmation", "请确认撤回选中文件")
-                # Refuse deletion of untracked files. Back up every target before
-                # restoring any tracked path, including unstaged human edits.
-                archive = home() / "revert-backups" / uuid.uuid4().hex
-                archive.mkdir(parents=True)
-                for name in paths:
-                    if git(
-                        w, ["ls-files", "--error-unmatch", "--", name], check=False
-                    ).returncode:
-                        raise Problem("untracked", "未跟踪文件不能自动撤回", 409)
-                    p = file_path(w, name)
-                    if p.is_file():
-                        target = archive / name
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(p, target)
-                atomic_json(
-                    archive / "manifest.json",
-                    {"workspace": w, "paths": paths, "revision": b["expectedRevision"]},
-                )
-                git(w, ["restore", "--worktree", "--", *paths])
-            elif cmd == "applyCommit":
-                if git_status(w)["files"]:
-                    raise Problem("dirty_target", "目标工作区必须先处理未提交改动", 409)
-                if git_status(w)["protected"]:
-                    raise Problem("protected_branch", "请先选择功能分支", 403)
-                source = workspace(b.get("sourceWorkspaceId"))
-                if source.get("parent") != w["id"]:
-                    raise Problem(
-                        "wrong_source", "来源必须是当前工作区创建的 worktree", 403
-                    )
-                if git_status(source)["files"]:
-                    raise Problem("dirty_source", "请先提交来源工作区的改动", 409)
-                commit = git(source, ["rev-parse", "HEAD"]).stdout.decode().strip()
-                if commit != b.get("sourceCommit"):
-                    raise Problem("revision_conflict", "来源提交已经变化", 409)
-                baseline = (
-                    source.get("baseCommit")
-                    or git(w, ["merge-base", "HEAD", commit]).stdout.decode().strip()
-                )
-                if git(
-                    source, ["rev-list", "--merges", baseline + ".." + commit]
-                ).stdout.strip():
-                    raise Problem(
-                        "merge_history", "含合并提交，请在外部 Git 工具审查引入", 409
-                    )
-                commits = (
-                    git(source, ["rev-list", "--reverse", baseline + ".." + commit])
-                    .stdout.decode()
-                    .split()
-                )
-                if not commits:
-                    raise Problem("empty_change", "没有可引入的提交", 409)
-                change_registry(
-                    lambda data: data["workspaces"][w["id"]].update(
-                        pendingIntegration={"source": source["id"], "commit": commit}
-                    )
-                )
-                git(w, ["cherry-pick", *commits])
-
-                def delivered(data):
-                    data["workspaces"][source["id"]]["deliveredCommit"] = commit
-                    data["workspaces"][w["id"]].pop("pendingIntegration", None)
-
-                change_registry(delivered)
-            elif cmd in {"continueIntegration", "abortIntegration"}:
-                if git_status(w)["protected"]:
-                    raise Problem("protected_branch", "请在功能分支处理引入", 403)
-                pending = w.get("pendingIntegration")
-                if not pending:
-                    raise Problem("not_found", "没有工作台引入中的操作", 404)
-                git(
-                    w,
-                    ["-c", "core.editor=true", "cherry-pick", "--continue"]
-                    if cmd == "continueIntegration"
-                    else ["cherry-pick", "--abort"],
-                )
-
-                def finish(data):
-                    if cmd == "continueIntegration":
-                        data["workspaces"][pending["source"]]["deliveredCommit"] = (
-                            pending["commit"]
-                        )
-                    data["workspaces"][w["id"]].pop("pendingIntegration", None)
-
-                change_registry(finish)
-            elif cmd == "commit":
-                if git_status(w)["protected"]:
-                    raise Problem("protected_branch", "请在功能分支提交", 403)
-                if not str(b.get("message", "")).strip():
-                    raise Problem("invalid_command", "提交说明不能为空")
-                git(w, ["commit", "-m", b["message"]])
-            elif cmd == "push":
-                if git_status(w)["protected"]:
-                    raise Problem("protected_branch", "禁止直接推送保护分支", 403)
-                if b.get("confirm") is not True:
-                    raise Problem("confirmation", "请确认目标远端", 400)
-                git(w, ["push", "-u", "origin", "HEAD"])
-            else:
-                raise Problem("invalid_command", "不支持的 Git 操作")
-            return 200, git_status(w)
-    if op == "diff":
-        path = get("path") or None
-        preview = get("view") == "preview"
-        if preview and not path:
-            raise Problem("invalid_path", "请选择要查看的文件")
-        return 200, git_diff(w, path, get("staged") == "1", include_revision=not preview)
+            return pull_request(w, method, b)
     if op == "worktree":
         if method != "POST":
             raise Problem("invalid_method", "需要 POST")
@@ -3167,6 +3135,70 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         git(parent, ["worktree", "remove", "--", w["path"]])
         change_registry(lambda data: data["workspaces"].pop(w["id"], None))
         return 200, {"ok": True, "parentId": parent["id"]}
+    return None
+
+
+# 读取运行输出并控制后端持有的终端和调试器。
+def _workbench_runtime_io_route(action, method, parts, get, b):
+    if action == "debug":
+        d = _debuggers.get(parts[1]) if len(parts) > 1 else None
+        if not d:
+            raise Problem("not_found", "调试器不存在", 404)
+        if method == "GET":
+            after = max(0, int(get("after", "0")))
+            with d.lock:
+                start = max(after, d.first)
+                rows = []
+                size = 0
+                for message in d.messages[start - d.first :]:
+                    length = len(json.dumps(message).encode())
+                    if rows and (size + length > LIMIT or len(rows) >= 200):
+                        break
+                    rows.append(message)
+                    size += length
+                cursor = start + len(rows)
+                from .evidence_redaction import redact
+
+                return 200, {
+                    "messages": redact(rows),
+                    "next": cursor,
+                    "hasMore": cursor < d.first + len(d.messages),
+                    "gap": after < d.first,
+                    "phase": d.phase,
+                    "stoppedThread": d.stoppedThread,
+                    "alive": d.p.poll() is None,
+                }
+        if b["command"] == "disconnect":
+            d.close()
+            return 200, dict(
+                ok=True,
+                id=d.id,
+                seq=d.seq,
+                state="interrupted",
+                familyTerminationConfirmed=True,
+            )
+        return 200, d.send(b["command"], b.get("arguments") or {})
+    if action == "processes":
+        ident = parts[1]
+        if method == "GET":
+            return 200, process_output(ident, int(get("after", "0")))
+        p = _processes.get(ident)
+        r = process_record(ident)
+        if parts[-1] == "stop":
+            return 200, stop_process(ident)
+        if not p or r["kind"] != "terminal":
+            raise Problem("not_found", "交互终端已结束", 409)
+        if parts[-1] == "input":
+            p.write(str(b.get("text", ""))[:16384])
+            return 200, {"ok": True}
+        if parts[-1] == "resize":
+            p.setwinsize(max(2, min(200, b["rows"])), max(10, min(400, b["cols"])))
+            return 200, {"ok": True}
+    return None
+
+
+# 在已登记的工作区内查看和启动检查、终端、调试器，并保存运行配置。
+def _workspace_runtime_route(w, op, method, b):
     if op == "checks" or op == "terminals":
         if method == "GET":
             return 200, {
@@ -3225,45 +3257,145 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
             raise Problem("invalid_command", "运行配置应为数组")
         change_registry(lambda data: data["presets"].__setitem__(w["id"], values))
         return 200, {"presets": values}
-    if op == "reviews":
+    return None
+
+
+# 读取审查意见，创建或处理时核对检出目录的版本并留下记录。
+def _workspace_review_route(w, method, b):
+    if method == "GET":
+        return 200, {"reviews": registry()["reviews"].get(w["id"], [])}
+    check_revision(w, b.get("expectedRevision"))
+    if not git_status(w)["available"]:
+        raise Problem("revision_unavailable", "版本化审查需要 Git", 409)
+    if b.get("id"):
+        if b.get("state") not in {"open", "resolved", "needs_review"}:
+            raise Problem("invalid_review", "未知审查状态")
+        if not str(b.get("reason", "")).strip():
+            raise Problem("reason_required", "请输入复核依据")
+
+        def resolve(data):
+            finding = next(
+                (r for r in data["reviews"].get(w["id"], []) if r["id"] == b["id"]),
+                None,
+            )
+            if not finding:
+                raise Problem("not_found", "发现不存在", 404)
+            finding.update(
+                state=b["state"],
+                resolution=b["reason"],
+                resolutionRevision=current_revision(w),
+                resolvedAt=time.time(),
+            )
+            return finding
+
+        return 200, change_registry(resolve)
+    review = {
+        "id": uuid.uuid4().hex,
+        "revision": current_revision(w),
+        "path": b.get("path"),
+        "line": b.get("line"),
+        "text": str(b.get("text", ""))[:8000],
+        "state": b.get("state", "open"),
+        "created": time.time(),
+    }
+    change_registry(
+        lambda data: data["reviews"].setdefault(w["id"], []).append(review)
+    )
+    return 200, review
+
+
+# 工作间入口按动作分派工作区、文件、Git、进程与证据请求，资源 ID 必须指向实际登记。
+def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False):
+    parts = path.removeprefix("/api/v2/").split("/")
+    action = parts[0]
+    host_response = _host_lifecycle_route(method, parts, q, b, sv)
+    if host_response is not None:
+        return host_response
+    if action == "permissions":
+        from . import permissions
+        return permissions.route(method, parts[1:], b)
+    if action == "memory":
+        from . import memory_service
+        return memory_service.route(method, parts[1:], q, b)
+    if action == "human-actions" and method == "GET":
+        from . import human_actions
+
+        return 200, human_actions.listing(q)
+    if action == "migration":
+        from . import legacy_migration
+
+        return legacy_migration.route(parts, method, b, q, sv)
+    if action == "workroom":
+        from . import project_workroom
+
+        return project_workroom.route(method, parts[1:], q, b)
+    if action == "github-workroom":
+        from . import github_workroom
+
+        return github_workroom.route(method, parts[1:], q, b)
+    if action == "projects":
+        from . import projects
+
+        return projects.route(method, parts, b, sv)
+    if action == "scheduled-tasks":
+        from . import scheduled_tasks
+
+        return scheduled_tasks.route(method, parts[1:], q, b, sv)
+    get = lambda key, default="": (q.get(key) or [default])[0]
+    if action == "conversations":
+        return conversation_route(method, parts, q, b, sv)
+    if action=='plugins':
+        from . import plugin_runtime
+        return plugin_runtime.route(parts[1:],method,q,b)
+    runtime_io_response = _workbench_runtime_io_route(action, method, parts, get, b)
+    if runtime_io_response is not None:
+        return runtime_io_response
+    if action == "workspaces" and method == "POST" and len(parts) == 1:
+        return 200, capability(register(b["path"]))
+    if action != "workspaces" or len(parts) < 2:
+        raise Problem("not_found", "没有这个工作台接口", 404)
+    w = workspace(parts[1])
+    if w.get("kind") == "conversation" and not _conversation:
+        raise Problem("private_scope", "内部对话目录不提供工程操作", 403)
+    op = parts[2] if len(parts) > 2 else ""
+    registry_response = _workspace_registry_route(w, op, method, b, sv)
+    if registry_response is not None:
+        return registry_response
+    if op == "threads":
+        workspace_threads = [
+            row for row in registry()["threads"].values() if row["workspaceId"] == w["id"]
+        ]
+        collection = _workspace_thread_collection_route(w, workspace_threads, method, parts, b, sv)
+        if collection is not None:
+            return collection
+        thread = registry()["threads"].get(parts[3])
+        d = sv._resolve_sid(parts[3])
+        if not thread or thread["workspaceId"] != w["id"] or d is None:
+            raise Problem("not_found", "会话不属于当前工作区", 404)
+        if thread.get("deletionPending"):
+            raise Problem("archive_cleanup_pending", "会话正在删除", 409)
         if method == "GET":
-            return 200, {"reviews": registry()["reviews"].get(w["id"], [])}
-        check_revision(w, b.get("expectedRevision"))
-        if not git_status(w)["available"]:
-            raise Problem("revision_unavailable", "版本化审查需要 Git", 409)
-        if b.get("id"):
-            if b.get("state") not in {"open", "resolved", "needs_review"}:
-                raise Problem("invalid_review", "未知审查状态")
-            if not str(b.get("reason", "")).strip():
-                raise Problem("reason_required", "请输入复核依据")
-
-            def resolve(data):
-                finding = next(
-                    (r for r in data["reviews"].get(w["id"], []) if r["id"] == b["id"]),
-                    None,
-                )
-                if not finding:
-                    raise Problem("not_found", "发现不存在", 404)
-                finding.update(
-                    state=b["state"],
-                    resolution=b["reason"],
-                    resolutionRevision=current_revision(w),
-                    resolvedAt=time.time(),
-                )
-                return finding
-
-            return 200, change_registry(resolve)
-        review = {
-            "id": uuid.uuid4().hex,
-            "revision": current_revision(w),
-            "path": b.get("path"),
-            "line": b.get("line"),
-            "text": str(b.get("text", ""))[:8000],
-            "state": b.get("state", "open"),
-            "created": time.time(),
-        }
-        change_registry(
-            lambda data: data["reviews"].setdefault(w["id"], []).append(review)
+            return _workspace_thread_read(thread, d, parts[-1], get)
+        control_response = _workspace_thread_control_route(w, thread, d, parts[-1], b, sv)
+        if control_response is not None:
+            return control_response
+        return _workspace_thread_send(
+            w, thread, d, workspace_threads, b, sv,
+            conversation=_conversation, scheduled_start=scheduled_start,
         )
-        return 200, review
+    file_response = _workspace_file_read_route(w, op, method, get)
+    if file_response is not None:
+        return file_response
+    if op == "file":
+        return 200, save_file(w, b)
+    if op == "git":
+        return _workspace_git_route(w, method, get, b)
+    repository_response = _workspace_pr_worktree_route(w, op, method, b, sv)
+    if repository_response is not None:
+        return repository_response
+    runtime_response = _workspace_runtime_route(w, op, method, b)
+    if runtime_response is not None:
+        return runtime_response
+    if op == "reviews":
+        return _workspace_review_route(w, method, b)
     raise Problem("not_found", "没有这个工作台接口", 404)

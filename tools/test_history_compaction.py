@@ -14,7 +14,7 @@ from tools import test_context_checkpoints as F
 
 
 SUMMARY = '\n'.join('## '+h+'\n- '+text for h,text in zip(H.HEADINGS,(
-    'User requested PUBLIC_API(x) and KEEP_USER_NOTE; later user clarified input alias alpha.',
+    json.dumps('PUBLIC_API(x), KEEP_USER_NOTE; original input alpha.'),
     'Python; public return convention is a (label, entries) tuple.',
     'src/api.py: PUBLIC_API(x) delegates to the common base; alpha maps to result.json, not the reverse.',
     'check-1 at v1 failed: REAL_FAILURE; repair changed the call mapping. No current passing evidence.',
@@ -90,13 +90,18 @@ class HistorySeam(unittest.TestCase):
 
     def test_actual_summary_prefix_wire_candidate_and_resume_have_correct_sources(self):
         body=self.source();original=deepcopy(body);wire=[]
+        input_record = dict(act='user', text=body['messages'][1]['content'])
+        (self.session.dir / 'events.jsonl').write_text(json.dumps(input_record) + '\n', encoding='utf8')
+        false_requirement = 'Rename the public input to output-name.'
+        response = SUMMARY.replace('## Key Technical Concepts',
+            '- ' + json.dumps(false_requirement) + '\n## Key Technical Concepts', 1)
         def once(req,should_stop=None):
             sent=json.loads(req.data);wire.append(sent)
             self.assertEqual(sent['messages'][-1],dict(role='user',content=H.SUMMARY_INSTRUCTION))
             self.assertEqual(sent['messages'][:-1],body['messages'][:len(sent['messages'])-1])
             self.assertEqual(sent['tools'],body['tools'])
             self.assertNotIn('LATEST_CORRECTION',json.dumps(sent))
-            return dict(choices=[dict(message=dict(content=SUMMARY),finish_reason='stop')],usage=dict(prompt_tokens=10000,completion_tokens=400))
+            return dict(choices=[dict(message=dict(content=response),finish_reason='stop')],usage=dict(prompt_tokens=10000,completion_tokens=400))
         with request_owner(self.session,'executor'),patch.object(self.provider,'_once',side_effect=once):
             result=C.prepare(self.provider,body)
         self.assertEqual(body,original);self.assertEqual(len(wire),1)
@@ -104,12 +109,13 @@ class HistorySeam(unittest.TestCase):
         text=json.dumps(result)
         self.assertNotIn('USER_ORIGINAL:',text,'old user retires from model view, not archive')
         self.assertIn('PUBLIC_API(x)',text);self.assertIn('alpha maps to result.json',text)
+        self.assertIn('- "PUBLIC_API(x), KEEP_USER_NOTE; original input alpha."', result.work_summary['text'])
         self.assertIn('CURRENT_REAL_FAILURE',text);self.assertIn('LATEST_CORRECTION',text)
         summary_index=next(i for i,m in enumerate(result['messages']) if '<compacted-summary>' in str(m.get('content','')))
         correction=next(i for i,m in enumerate(result['messages']) if 'LATEST_CORRECTION' in str(m.get('content','')))
         self.assertLess(summary_index,correction)
         saved=next((self.session.dir/'context-checkpoints').glob('cp-*.json'))
-        row=json.loads(saved.read_text());self.assertEqual(row['version'],1)
+        row=json.loads(saved.read_text(encoding='utf-8'));self.assertEqual(row['version'],1)
         self.assertEqual(row['workSummary']['version'],3);self.assertIn(1,row['handoff']['retiredUserIndices'])
         self.assertIn(row['id'],text);self.assertEqual(row['workSummary']['archive']['user_message_indices'],row['handoff']['retiredUserIndices'])
         self.assertEqual(row['original']['messages'],body['messages'])
@@ -118,6 +124,34 @@ class HistorySeam(unittest.TestCase):
         resumed=V.project(fresh,'executor',self.source())
         self.assertEqual(resumed['messages'],result['messages']);C.validate_pairs(result['messages'])
         self.assertEqual(row['handoff']['policy']['inputCap'],131072)
+        self.assertNotIn(false_requirement, row['workSummary']['text'])
+
+        dialogue = []
+        def capture(req, should_stop=None):
+            dialogue.append(json.loads(req.data)['messages'])
+            return dict(choices=[dict(message=dict(content='Received'), finish_reason='stop')])
+
+        messages = [Msg.load(message) for message in body['messages']]
+        tools = [tool['function'] for tool in body['tools']]
+        reopened = SimpleNamespace(**{key: value for key, value in vars(self.session).items() if not key.startswith('_')})
+        followup = Msg('user', 'After reopening: keep the public input alias.')
+        with patch.object(self.provider, '_once', side_effect=capture):
+            with request_owner(self.session, 'executor'):
+                self.provider.chat(messages, tools)
+            with request_owner(reopened, 'executor'):
+                self.provider.chat(messages + [followup], tools)
+        self.assertEqual(len(dialogue), 2)
+        correction = next(m for m in original['messages'] if str(m.get('content', '')).startswith('LATEST_CORRECTION:'))
+        receipt = next(m for m in original['messages'] if m.get('tool_call_id') == 'current')
+        for sent in dialogue:
+            C.validate_pairs(sent)
+            checkpoint = next(m for m in sent if '<compacted-summary>' in str(m.get('content', '')))
+            self.assertEqual(checkpoint['role'], 'assistant')
+            self.assertIn('- "PUBLIC_API(x), KEEP_USER_NOTE; original input alpha."', checkpoint['content'])
+            self.assertNotIn(false_requirement, json.dumps(sent))
+            self.assertIn(correction, sent)
+            self.assertIn(receipt, sent)
+        self.assertEqual(dialogue[-1][-1], followup.to_dict())
 
     def test_summary_preflight_prices_the_serialized_authorized_page(self):
         from loop.code_read_receipts import _binding
@@ -332,7 +366,7 @@ class RetiredUserRead(ConversationFixture,unittest.TestCase):
         messages += [Msg('user','new correction stays in tail')]
         with request_owner(s,'executor'),patch.object(p,'chat',return_value=Reply(SUMMARY)),patch('loop.memory_runtime.prepare_body',side_effect=lambda s,r,b:b):
             C.prepare(p,p._body(messages,[]))
-        cp=next((directory/'context-checkpoints').glob('cp-*.json'));row=json.loads(cp.read_text())
+        cp=next((directory/'context-checkpoints').glob('cp-*.json'));row=json.loads(cp.read_text(encoding='utf-8'))
         token=set_call(dict(sessionId=ident,runId='current',role='executor'));self.addCleanup(reset_call,token)
         with patch('loop.code_service.RuntimeView._resolve_sid',side_effect=self.sv._resolve_sid):
             got=A.tool_read(root,row['id'],1)

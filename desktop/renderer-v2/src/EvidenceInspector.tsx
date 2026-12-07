@@ -27,6 +27,7 @@ export function EvidenceInspector({
   selected,
   initialRun = "",
   initialGap,
+  openCheckDirectly = false,
   onSelect,
   onClose,
   onQuestion,
@@ -38,6 +39,7 @@ export function EvidenceInspector({
   selected: string | null;
   initialRun?: string;
   initialGap?: EvidenceGap;
+  openCheckDirectly?: boolean;
   onSelect: (id: string | null) => void;
   onClose: () => void;
   onQuestion?: (question: { id: string; text: string }) => void | Promise<void>;
@@ -45,7 +47,7 @@ export function EvidenceInspector({
   onReview: (location: ReviewLocation) => void;
   onRestore?: (plan: RestorationPlan, source: EvidenceAction) => Promise<void>;
 }) {
-  const [screen,setScreen] = useState<"gap"|"check"|"single"|"summary"|"steps">(initialGap?"gap":selected?"single":"summary");
+  const [screen,setScreen] = useState<"gap"|"check"|"single"|"summary"|"steps">(openCheckDirectly && initialGap?.kind === "check" ? "check" : initialGap ? "gap" : selected ? "single" : "summary");
   // Entering from the progress view keeps that opener even when an action is selected later.
   const [focusOnOpen] = useState(() => !!(initialGap || (initialRun && !selected)));
   const [summaryRun,setSummaryRun] = useState(initialRun);

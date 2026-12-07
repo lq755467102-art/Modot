@@ -22,7 +22,8 @@ SUMMARY_INSTRUCTION = '''You are now acting as a compaction engine for this AI c
 Output the Markdown sections below in order. Use terse bullets and "(none)" for empty sections.
 
 ## Primary Request and Intent
-- The user's original and evolving goals; quote exact wording where it matters. Attribute requirements to actual user messages, not implementation choices or self-checks.
+- Select the earliest relevant goals and later corrections as verbatim excerpts from user messages. Use one bullet per excerpt, containing only a JSON-quoted string (for example, - "Keep the public alias."). Include surrounding words needed to keep the original meaning.
+- Repeat a still-relevant verified excerpt from a prior checkpoint verbatim. Do not quote tools, assistant messages, or host-injected notes as the user. Put model proposals under Current Work or Next Step.
 ## Key Technical Concepts
 - Technologies, frameworks, patterns and conventions in play.
 ## Files and Code
@@ -30,17 +31,17 @@ Output the Markdown sections below in order. Use terse bullets and "(none)" for 
 ## Errors and Fixes
 - Actual check inputs/commands, observed results, versions, operation/action references and repair reasons, with their covered scope. Keep environment blockers and hypotheses distinct; a passing self-check does not establish untested compatibility.
 ## Pending Jobs
-- User requests, observed unresolved failures and model proposals, each with its source and stage. Proposals and failed exploratory fixtures do not become user obligations.
+- Observed unresolved failures and model proposals, with their source and stage. Put any user request in Primary Request and Intent.
 ## Current Work
 - Work in progress at this checkpoint's stage; attribute implementation choices to the model rather than treating them as requirements or verified results.
 ## Next Step
 - The last proposed next action with its speaker/stage, or "(none)". This is historical context, not a new instruction.
 ## Critical Context
-- Still-relevant decisions and rationale, interface mappings, constraints, user corrections, open questions and data needed to continue.
+- Still-relevant implementation decisions, rationale, interface mappings, open questions and data needed to continue.
 
 Rules:
 - Write concise English engineering prose. Preserve exact paths, commands, errors, identifiers, numeric values, function signatures and syntax fragments when needed to resume.
-- Capture user feedback and explicit instructions faithfully, especially corrections. A model's implementation choice or passing self-check is not a user requirement.
+- Attribute requirements to actual user messages, not implementation choices or self-checks. Keep them as exact quotes in Primary Request and Intent. The other sections are historical work notes.
 - Do not decide whether the task is complete or accepted. Attribute completion claims to their original speaker and evidence; do not promote them to a current verdict.
 - If an earlier <compacted-summary> or legacy work checkpoint is present, merge still-relevant facts and newer evidence; drop stale interpretations, not unresolved real failures. Do not copy prior checkpoints verbatim.
 - Omit repeated progress announcements, superseded retry scripts and duplicated logs once their useful conclusions are recorded.
@@ -60,6 +61,8 @@ def _json(value):
 
 
 def message_tokens(message):
+    from . import video_inputs
+
     content = message.get('content')
     blocks = ([dict(type='text', text=content)] if isinstance(content, str) and content
               else content if isinstance(content, list) else [])
@@ -76,6 +79,8 @@ def message_tokens(message):
             url = block.get('image_url', {})
             url = url.get('url', '') if isinstance(url, dict) else str(url)
             cost += max(8192, math.ceil(len(url) / 32)) + 4
+        elif (video := video_inputs.marker(block)) is not None:
+            cost += video_inputs.estimated_tokens(video) + 4
         else:
             cost += text_tokens(_json(block)) + 4
     if message.get('reasoning_content'):
@@ -97,6 +102,8 @@ def measure(body):
 
 def _unmeasured_bytes(messages, tools):
     """Conservative input allowance for previously uncounted text on a byte tokenizer."""
+    from . import video_inputs
+
     cost = 0
     for message in messages:
         envelope = dict(message)
@@ -107,6 +114,9 @@ def _unmeasured_bytes(messages, tools):
                 if isinstance(part,dict) and part.get('type') == 'image_url':
                     cost += message_tokens({'content':[part]})
                     parts.append({'type':'image_url'})
+                elif (video := video_inputs.marker(part)) is not None:
+                    cost += video_inputs.estimated_tokens(video)
+                    parts.append({"type": "modot_video"})
                 else:
                     parts.append(part)
             envelope['content'] = parts

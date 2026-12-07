@@ -6,6 +6,40 @@ const { ipcMain, dialog, shell, app } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
+
+function apiPathname(route, method) {
+  if (typeof route !== "string" || /[#\x00-\x20\x7f]/.test(route))
+    throw Error("API route not exposed");
+
+  const queryStart = route.indexOf("?");
+  const pathname = queryStart === -1 ? route : route.slice(0, queryStart);
+  const query = queryStart === -1 ? "" : route.slice(queryStart);
+
+  // 解码仅用于检查路径段，转发时保留后端约定的原始编码。
+  let segments;
+  try {
+    segments = pathname.split("/").map(segment => decodeURIComponent(segment));
+  } catch {
+    throw Error("API route not exposed");
+  }
+  // 技能和 MCP 探测的名称段用于按名称查询，可带编码后的分隔符。
+  const nameLookup = method === "GET" &&
+    /^\/api\/v2\/(?:skills\/[^/]+|external-tools\/[^/]+\/probe)\/*$/.test(pathname);
+  if (/[;\\]/.test(pathname) || segments.some((segment, index) =>
+    segment === "." || segment === ".." || /[\x00-\x1f\x7f]/.test(segment) ||
+    ((index !== 4 || !nameLookup) && /[/\\]/.test(segment))
+  )) throw Error("API route not exposed");
+
+  const exposed =
+    /^\/api\/(?:v2|sessions|jobs|operations)\//.test(pathname) ||
+    /^\/api\/(?:jobs|models|grants)$/.test(pathname) ||
+    (pathname === "/api/sessions" && query !== "") ||
+    (/^\/api\/(?:policy|state)$/.test(pathname) && query === "") ||
+    (pathname === "/api/health" && query === "?full=1");
+  if (!exposed) throw Error("API route not exposed");
+  return pathname;
+}
+
 // `main.js` 传入当前 Electron 窗口、后端地址和凭据读取器。
 // 本模块集中校验 IPC 发起方，再把请求交给服务或对应原生能力。
 module.exports = function install({
@@ -21,7 +55,6 @@ module.exports = function install({
   displayLanguage,
   interfaceZoom,
 }) {
-  const management=require("./legacy-management.cjs")({getWindow,port,readToken,request});
   // 只接受主窗口主 frame 的精确本地入口，防止预览、iframe 或其他窗口借用宿主能力。
   function origin(event) {
     const win = getWindow();
@@ -100,15 +133,7 @@ module.exports = function install({
   });
   // 代理限定在本地 API 白名单及 GET/POST，渲染页不能据此发起任意地址的 HTTP 请求。
   async function request({ path: route, method = "GET", body, requestId }) {
-    if (
-      typeof route !== "string" ||
-      route.includes("..") ||
-      route.includes("#") ||
-      !/^\/api\/(v2\/|sessions(?:\/|\?)|jobs(?:\/|\?|$)|operations\/|models(?:\?|$)|policy$|state$|grants(?:\?|$)|health\?full=1$)/.test(
-        route,
-      )
-    )
-      throw Error("API route not exposed");
+    const pathname = apiPathname(route, method);
     if (!["GET", "POST"].includes(method)) throw Error("Invalid method");
     const shutdownReply = () => ({status:503,body:{ok:false,code:'shutting_down',error:'应用正在退出'}});
     // 退出阶段仅生命周期入口继续请求，其余调用统一返回正在退出的状态。
@@ -143,8 +168,13 @@ module.exports = function install({
         };
     }
     const data = method === "POST" ? JSON.stringify(body || {}) : "";
-    if (Buffer.byteLength(data) > 3 * 1024 * 1024)
+    // Only the skill archive route carries base64, with the same 30 MiB raw limit as the importer.
+    const skillImport = method === "POST" && route === "/api/v2/skills/install";
+    const skillProbe = method === "GET" && /^\/api\/v2\/external-tools\/[^/]+\/probe$/.test(route);
+    if (Buffer.byteLength(data) > (skillImport ? 40 * 1024 * 1024 + 4096 : 3 * 1024 * 1024)) {
+      if (skillImport) return {status:413, body:{ok:false, error:"技能压缩包超过 30 MiB"}};
       throw Error("Request too large");
+    }
     return new Promise((resolve, reject) => {
       // 退出引起的连接错误归为关闭状态，其余网络/解析错误保留给调用方处理。
       const failed = error => isQuitting() ? resolve(shutdownReply()) : reject(error);
@@ -156,12 +186,12 @@ module.exports = function install({
           method,
           timeout: method==='POST' && /\/project-work\/(drafts|rollbacks|outputs)\/[0-9a-f]{32}$/.test(route) ? 0
             : method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
-            ? 15*60*1000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(route.split('?')[0]) ? 45000 : 20000,
+            ? 15*60*1000 : skillImport || skillProbe ? 60000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname) ? 45000 : 20000,
           headers: {
             "X-Harness-Token": readToken(),
             "X-Harness-Client-Version": "2",
             "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(data),
+            ...(method === "POST" ? { "Content-Length": Buffer.byteLength(data) } : {}),
             ...(requestId ? { "X-Request-ID": requestId } : {}),
           },
         },
@@ -185,7 +215,7 @@ module.exports = function install({
       );
       req.on("error", failed);
       req.on("timeout", () => req.destroy(Error("Backend timed out")));
-      req.end(data);
+      req.end(method === "POST" ? data : undefined);
     });
   }
   ipcMain.handle("workbench:reconnect", (event) => {
@@ -310,9 +340,7 @@ module.exports = function install({
     });
     return r.canceled ? null : r.filePaths[0];
   });
-  // 导出固定本次下载的字节和源版本；用户确认期间发生变化时停止，避免悄悄换成另一份成果。
-  ipcMain.handle("workbench:export-output", async (event, selection) => {
-    origin(event);
+  function outputRoute(selection) {
     for (const key of [
       "conversationId",
       ...(selection.attachmentId
@@ -327,7 +355,7 @@ module.exports = function install({
     const base =
       "/api/v2/conversations/threads/" +
       encodeURIComponent(selection.conversationId);
-    const downloadRequest = selection.attachmentId
+    return selection.attachmentId
       ? {
           path: base + "/attachments",
           method: "POST",
@@ -339,19 +367,76 @@ module.exports = function install({
             "/artifacts/" +
             selection.artifactId +
             "/versions/" +
-            selection.versionId +
-            "?download=1",
+            selection.versionId,
         };
+  }
+  async function readVideoOutput(route, version) {
+    const maxBytes = 25 * 1024 * 1024;
+    const chunkBytes = 2 * 1024 * 1024;
+    if (version?.mime !== "video/mp4" || !Number.isSafeInteger(version.bytes) ||
+        version.bytes < 1 || version.bytes > maxBytes) {
+      throw Error("Invalid video output");
+    }
+    const bytes = Buffer.alloc(version.bytes);
+    for (let offset = 0; offset < bytes.length;) {
+      const chunk = await request({path: route + "?mediaOffset=" + offset});
+      if (chunk.status !== 200) throw Error(chunk.body.error || "Video output unavailable");
+      const value = chunk.body;
+      const end = Math.min(offset + chunkBytes, bytes.length);
+      if (value.version?.id !== version.id || value.version?.hash !== version.hash ||
+          value.byteOffset !== offset || value.nextByteOffset !== (end < bytes.length ? end : null) ||
+          typeof value.data !== "string" || value.data.length !== Math.ceil((end - offset) / 3) * 4) {
+        throw Error("Video output version changed");
+      }
+      const part = Buffer.from(value.data, "base64");
+      if (part.length !== end - offset) throw Error("Invalid video output block");
+      part.copy(bytes, offset);
+      offset = end;
+    }
+    if (require("node:crypto").createHash("sha256").update(bytes).digest("hex") !== version.hash) {
+      throw Error("Video output version changed");
+    }
+    return bytes;
+  }
+  ipcMain.handle("workbench:artifact-video", async (event, selection) => {
+    origin(event);
+    const {path: route} = outputRoute({
+      conversationId: selection.conversationId,
+      artifactId: selection.artifactId,
+      versionId: selection.versionId,
+    });
+    const reply = await request({path: route});
+    if (reply.status !== 200) throw Error(reply.body.error || "Video output unavailable");
+    const bytes = await readVideoOutput(route, reply.body.version);
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  });
+  // 导出固定下载字节和源版本，保存对话框关闭后复核来源权限。
+  ipcMain.handle("workbench:export-output", async (event, selection) => {
+    origin(event);
+    const route = outputRoute(selection);
+    const downloadRequest = selection.attachmentId
+      ? route
+      : {path: route.path + "?download=1"};
     const reply = await request(downloadRequest);
     if (reply.status !== 200)
       throw Error(reply.body.error || "Output unavailable");
-    const bytes = Buffer.from(reply.body.data, "base64");
-    if (bytes.length > 2 * 1024 * 1024) throw Error("Output too large");
     const crypto = require("node:crypto");
     const expected = reply.body.version?.hash || reply.body.hash;
-    const hash = (data) =>
-      crypto.createHash("sha256").update(data).digest("hex");
-    if (hash(bytes) !== expected) throw Error("Output version changed");
+    const streamed = Boolean(selection.attachmentId && reply.body.streamed === true);
+    const video = !selection.attachmentId && reply.body.version?.mime === "video/mp4";
+    const total = reply.body.bytes;
+    let bytes;
+    if (streamed) {
+      if (!Number.isSafeInteger(total) || total < 1 || !/^[a-f0-9]{64}$/.test(expected))
+        throw Error("Invalid attachment download");
+    } else {
+      bytes = video
+        ? await readVideoOutput(route.path, reply.body.version)
+        : Buffer.from(reply.body.data, "base64");
+      if (!video && bytes.length > 2 * 1024 * 1024) throw Error("Output too large");
+      if (crypto.createHash("sha256").update(bytes).digest("hex") !== expected)
+        throw Error("Output version changed");
+    }
     const name = path
       .basename(reply.body.fileName)
       .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
@@ -425,40 +510,82 @@ module.exports = function install({
       if (!fs.existsSync(target) || fingerprint(target) !== before)
         throw Error("目标文件已变化，未覆盖");
     }
-    // 保存对话框可能打开很久，写入前再次核对源权限和版本，不能只依赖第一次下载成功。
-    const current = await request(downloadRequest);
-    if (
-      current.status !== 200 ||
-      (current.body.version?.hash || current.body.hash) !== expected
-    )
-      throw Error("来源权限或版本已变化，未导出");
-    if (before !== null) {
-      if (!fs.existsSync(target) || fingerprint(target) !== before)
-        throw Error("目标文件已变化，未覆盖");
-      // 先以独立文件保留原件；备份名排他创建，避免覆盖此前保留的备份。
-      backup = target + ".harness-backup-" + crypto.randomUUID();
-      fs.copyFileSync(target, backup, fs.constants.COPYFILE_EXCL);
-    }
-    if (fs.realpathSync(path.dirname(target)) !== parent)
-      throw Error("目标目录已变化");
-    // 新目标排他创建；覆盖先写同目录临时文件，再核对原件并替换，finally 只清理本次临时文件。
-    if (before === null) {
+    const confirmSource = async () => {
+      const current = await request(downloadRequest);
+      if (
+        current.status !== 200 ||
+        (current.body.version?.hash || current.body.hash) !== expected ||
+        (streamed && (current.body.streamed !== true || current.body.bytes !== total))
+      )
+        throw Error("来源权限或版本已变化，未导出");
+    };
+    const confirmParent = () => {
+      if (fs.realpathSync(path.dirname(target)) !== parent)
+        throw Error("目标目录已变化");
+    };
+
+    // 大附件分块写到同目录的临时文件，完整校验后才发布到用户选定的文件名。
+    await confirmSource();
+    confirmParent();
+    if (!streamed && before === null) {
       fs.writeFileSync(target, bytes, { flag: "wx" });
-    } else {
-      const temporary = path.join(
-        parent,
-        ".harness-export-" + crypto.randomUUID(),
-      );
+      return { path: target, backup };
+    }
+    const temporary = path.join(parent, ".harness-export-" + crypto.randomUUID());
+    const output = await fs.promises.open(temporary, "wx");
+    try {
       try {
-        fs.writeFileSync(temporary, bytes, { flag: "wx" });
+        if (streamed) {
+          const digest = crypto.createHash("sha256");
+          const chunkPath = downloadRequest.path + "?download=" + encodeURIComponent(selection.attachmentId);
+          let offset = 0;
+          while (offset < total) {
+            const part = await request({ path: chunkPath + "&offset=" + offset });
+            if (part.status !== 200)
+              throw Error(part.body.error || "附件分块不可用");
+            const { data, hash, nextOffset } = part.body;
+            if (hash !== expected || typeof data !== "string" ||
+                !Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > total)
+              throw Error("附件导出版本或位置已变化");
+            const chunk = Buffer.from(data, "base64");
+            if (chunk.length !== nextOffset - offset)
+              throw Error("附件导出分块不完整");
+            digest.update(chunk);
+            await output.writeFile(chunk);
+            offset = nextOffset;
+          }
+          if (digest.digest("hex") !== expected)
+            throw Error("附件 SHA256 校验失败，未导出");
+        } else {
+          await output.writeFile(bytes);
+        }
+        await output.sync();
+      } finally {
+        await output.close();
+      }
+      await confirmSource();
+      confirmParent();
+      if (before === null) {
+        try {
+          fs.linkSync(temporary, target);
+        } catch (error) {
+          // Some removable and network filesystems do not support hard links.
+          if (!["EXDEV", "ENOTSUP", "ENOSYS", "EPERM"].includes(error.code)) throw error;
+          fs.copyFileSync(temporary, target, fs.constants.COPYFILE_EXCL);
+        }
+      } else {
+        if (!fs.existsSync(target) || fingerprint(target) !== before)
+          throw Error("目标文件已变化，未覆盖");
+        backup = target + ".harness-backup-" + crypto.randomUUID();
+        fs.copyFileSync(target, backup, fs.constants.COPYFILE_EXCL);
         if (fingerprint(target) !== before)
           throw Error("目标文件已变化，未覆盖");
         fs.renameSync(temporary, target);
-      } finally {
-        if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
       }
+      return { path: target, backup };
+    } finally {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
     }
-    return { path: target, backup };
   });
   const externalEditor=require('./external-editor.cjs')({app,dialog,getWindow});
   const linkedFileAction=require('./linked-file-actions.cjs')({request,getWindow,dialog,shell,externalEditor,dataRoot});
@@ -506,7 +633,6 @@ module.exports = function install({
     // A native picker can remain open while paths change; validate again before launch.
     return externalEditor.open(executable,target(),args.line,base);
   });
-  ipcMain.handle("workbench:management",(event,body)=>{origin(event);return management.command(body);});
   // 本地登录回调允许回环 HTTP；远端保持 HTTPS，且 URL 不接受内嵌凭据和片段。
   ipcMain.handle('workbench:open-oauth',(event,value)=>{
     origin(event);

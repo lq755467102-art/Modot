@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import time
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 from tools.test_conversations import ConversationFixture
 from loop import workbench as W
@@ -53,6 +54,33 @@ class DocumentTests(ConversationFixture, unittest.TestCase):
                 self.assertEqual(self.call("POST", url, {"remove": item["id"]})[0], 200)
                 with self.assertRaises(W.Problem) as error:
                     projects.read_resource(thread["id"], item["id"], "sheet-1-row-2")
+                self.assertEqual(error.exception.code, "resource_denied")
+
+    def test_live_resource_is_rechecked_after_document_read(self):
+        from loop import documents, projects
+
+        for change in ("revoke", "replace"):
+            with self.subTest(change=change):
+                thread, url, item = self.document("review.csv", b"file,note\nloop.py,source text\n")
+                self.assertEqual(item["document"]["state"], "ready", item["document"])
+                ident, resource_id = thread["id"], item["id"]
+                projects.snapshot(ident)
+                read = documents.read
+
+                def read_then_change(*args):
+                    result = read(*args)
+                    self.assertIn("source text", result["text"])
+                    if change == "revoke":
+                        self.assertEqual(self.call("POST", url, {"remove": resource_id})[0], 200)
+                    else:
+                        W.change_registry(lambda data: data["threads"][ident]["attachments"][resource_id].update(
+                            hash="0" * 64
+                        ))
+                    return result
+
+                with patch.object(documents, "read", side_effect=read_then_change):
+                    with self.assertRaises(W.Problem) as error:
+                        projects.read_resource(ident, resource_id, "sheet-1-row-2")
                 self.assertEqual(error.exception.code, "resource_denied")
 
     def test_xlsx_selects_the_workbook_sheet_and_range_without_evaluating_formulas(self):

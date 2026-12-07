@@ -15,13 +15,16 @@ from .windows_paths import io_path
 # `safe_executor.py` 提供已准备好的执行目录与隔离配置。
 # 原生进程和管道先建立，进程族限制成功后才开始运行。
 def launch(argv, cwd, env, profile, merge=False, memory=1024*1024*1024, processes=32, duplex=False, *,
-           internet_client=False):
+           internet_client=False, readonly_input=None):
     k = C._k()
     k.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_size_t)]
     k.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
     k.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
     k.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(C._STARTUPINFOEXW), ctypes.POINTER(C._PROCESS_INFORMATION)]
+    if readonly_input is not None and (duplex or not readonly_input.seekable() or readonly_input.writable()):
+        raise ValueError("A file-backed standard input must be seekable and read-only")
     handles = []
+    input_fd = None
     proc = family = None
     attrs = None
     initialized = False
@@ -31,8 +34,15 @@ def launch(argv, cwd, env, profile, merge=False, memory=1024*1024*1024, processe
         handles.extend([out_r,out_w])
         err_r, err_w = C.make_pipe()
         handles.extend([err_r,err_w])
-        in_r, in_w = C.make_pipe(keep_read=True)
-        handles.extend([in_r,in_w])
+        if readonly_input is None:
+            in_r, in_w = C.make_pipe(keep_read=True)
+            handles.extend([in_r,in_w])
+        else:
+            # The child inherits only this already-open read handle, not a
+            # path or an ACL grant to the file's containing directory.
+            input_fd = os.dup(readonly_input.fileno())
+            os.set_inheritable(input_fd, True)
+            in_r = wt.HANDLE(msvcrt.get_osfhandle(input_fd))
         size = ctypes.c_size_t()
         k.InitializeProcThreadAttributeList(None, 3, 0, ctypes.byref(size))
         attrs = ctypes.create_string_buffer(size.value)
@@ -106,6 +116,8 @@ def launch(argv, cwd, env, profile, merge=False, memory=1024*1024*1024, processe
                 proc._k_close()
         raise
     finally:
+        if input_fd is not None:
+            os.close(input_fd)
         for handle in handles:
             k.CloseHandle(handle)
         if initialized:

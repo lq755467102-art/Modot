@@ -6,6 +6,15 @@ asar: true
 # build-release.cjs supplies fresh app/output directories. No broad repo glob.
 files:
   - '**/*'
+  - '!backend/atlas-core/compiler{,/**/*}'
+  - from: backend/atlas-core/compiler
+    to: backend/atlas-core/compiler
+    filter:
+      - 'lib/*.d.ts'
+      - 'lib/typescript.js'
+      - 'package.json'
+      - 'LICENSE.txt'
+      - 'ThirdPartyNoticeText.txt'
   # The default matcher drops .d.ts files. The TS/JS worker reads these at runtime.
   - '!workroom-typescript-libs{,/**/*}'
   - from: workroom-typescript-libs

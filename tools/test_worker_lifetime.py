@@ -44,15 +44,25 @@ class WorkerLifetimeTests(fixtures.ConversationFixture, TestCase):
         self.assertEqual(len(S.listing(self.parent)),1)
 
     def test_pending_input_and_permission_change_preserve_manual_result(self):
-        self.configure();row,_=self.complete()
-        pending=self.d/'pending-after.json'
-        W.atomic_json(pending,dict(state='queued'))
-        with self.assertRaises(W.Problem):P.claim_wake(self.d,row['id'])
+        self.configure()
+        row, result = self.complete()
+        pending = self.d / 'pending-after.json'
+        W.atomic_json(pending, dict(state='queued'))
+        with self.assertRaises(W.Problem) as pending_error:
+            P.claim_wake(self.d, row['id'])
+        self.assertEqual(pending_error.exception.code, 'worker_wake_ineligible')
         pending.unlink()
-        with patch.object(permissions,'profile',return_value={'revision':999}):
-            with self.assertRaises(W.Problem):P.claim_wake(self.d,row['id'])
-        self.assertNotIn('wakeClaim',S.load(self.parent,row['id'])['worker'])
-        self.assertEqual(len(S.load(self.parent,row['id'])['worker']['results']),1)
+
+        profile = permissions.profile(self.parent)
+        changed = dict(profile, revision=profile['revision'] + 1)
+        with patch.object(permissions, 'profile', return_value=changed):
+            with self.assertRaises(W.Problem) as permission_error:
+                P.claim_wake(self.d, row['id'])
+        self.assertEqual(permission_error.exception.code, 'permission_changed')
+
+        saved = S.load(self.parent, row['id'])['worker']
+        self.assertNotIn('wakeClaim', saved)
+        self.assertEqual([item['result_id'] for item in saved['results']], [result['result_id']])
 
     def test_finite_quota_keeps_original_allocation(self):
         self.configure(limit=4)

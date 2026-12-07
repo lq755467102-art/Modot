@@ -89,6 +89,8 @@ def validate_call(ident, body, receipt_id=None):
         "check-environments": "review_test_environment",
         "shell-start": "run_project_shell",
         "shell-operation": "project_process",
+        "imagine-video-start": "generate_video",
+        "imagine-video-status": "read_video_generation",
         "subtask-create": "create_subtask",
         "subtask-status": "inspect_subtasks",
         "subtask-cancel": "cancel_subtask",
@@ -155,6 +157,22 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
     try:
         from . import permissions
         permissions.effective_mode()
+        if operation.startswith("imagine-video-"):
+            from . import imagine_jobs
+
+            validate_live()
+            directory = server._resolve_sid(ident) if server else None
+            if directory is None:
+                raise W.Problem("host_required", "视频生成需要宿主持有会话目录", 503)
+            args = body["args"]
+            if operation == "imagine-video-start":
+                allowed = {"prompt", "title", "connection_id", "duration", "aspect_ratio", "resolution", "generate_audio"}
+                if not {"prompt", "title"} <= args.keys() or args.keys() - allowed:
+                    raise W.Problem("invalid_agent_call", "视频生成参数不完整或含未知字段")
+                return imagine_jobs.enqueue(ident, directory, context, **args, validate_live=validate_live)
+            if args.keys() != {"operation_id"}:
+                raise W.Problem("invalid_agent_call", "读取视频生成状态须提供操作编号")
+            return imagine_jobs.job_status(ident, directory, args["operation_id"])
         if operation.startswith('shell-'):
             from . import project_processes
             directory = server._resolve_sid(ident) if server else None
@@ -224,6 +242,13 @@ def adapter(operation):
 
 def call(operation, **args):
     result = _request(operation, **args)
+    if operation == "imagine-video-start" and isinstance(result, dict) and result.get("code") == "unknown":
+        from .tools import current_call
+        from .check_sessions import operation_identity
+
+        if source := current_call():
+            return dict(result, operationId=operation_identity(source), state="unknown",
+                        error="视频生成回执未确认，请按编号查询，勿再次提交同一项生成。")
     if (operation in {'check-start','shell-start'} and isinstance(result,dict)
             and (result.get('code')=='unknown' or not result.get('operationId') and result.get('state') in {'running','starting','claimed','unknown'})):
         from .tools import current_call

@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { findPython } = require("../find-python.cjs");
+const { verifyReleaseBackend } = require("./verify-release-backend.cjs");
 const desktop = path.resolve(__dirname, "..");
 const repo = path.resolve(desktop, "..");
 const videoRuntime = require("../installer/video-runtime.json");
@@ -47,6 +48,22 @@ function stageWorkroomTypes(stage) {
     copy(source, target, (file, stat) =>
       stat.isDirectory() || file.endsWith(".d.ts") || ["LICENSE", "package.json"].includes(path.basename(file)));
     if (!fs.existsSync(path.join(target, "LICENSE"))) throw Error("缺少语言声明许可证: " + name);
+  }
+}
+// The native Atlas uses the renderer's locked compiler, also in a fresh offline install.
+function stageAtlasCompiler(stage) {
+  const renderer = path.join(desktop, "renderer-v2");
+  const source = path.join(renderer, "node_modules", "typescript");
+  const meta = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8"));
+  const pinned = require("../renderer-v2/package.json").devDependencies.typescript;
+  if (meta.name !== "typescript" || meta.version !== pinned)
+    throw Error("Atlas TypeScript 编译器与锁定版本不一致");
+  const target = path.join(stage, "backend", "atlas-core", "compiler");
+  for (const name of ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js"])
+    copy(path.join(source, name), path.join(target, name));
+  for (const name of fs.readdirSync(path.join(source, "lib"))) {
+    if (/^lib(?:\.[a-z0-9.-]+)?\.d\.ts$/.test(name))
+      copy(path.join(source, "lib", name), path.join(target, "lib", name));
   }
 }
 // 为发行完整性清单递归返回暂存区内的相对文件路径。
@@ -219,12 +236,14 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
   );
   for (const relative of sourceManifest.backend) {
     if (
-      !/^(bin|loop|harness)\/[A-Za-z0-9_./-]+$/.test(relative) ||
+      !/^(bin|loop|harness|atlas-core\/atlas_core)\/[A-Za-z0-9_./-]+$/.test(relative) ||
       relative.split("/").includes("..")
     )
       throw Error("非法发行清单路径");
     copy(path.join(repo, relative), path.join(stage, "backend", relative));
   }
+  stageAtlasCompiler(stage);
+  verifyReleaseBackend(stage);
   for (const relative of sourceManifest.desktop)
     copy(path.join(desktop, relative), path.join(stage, relative));
   for (const seed of [".harness/policy.json", ".harness/commands/accept.md", ".harness/commands/review.md"]) {
@@ -317,5 +336,5 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
   );
   return stage;
 }
-module.exports = { prepare, stageWorkroomTypes };
+module.exports = { prepare, stageWorkroomTypes, stageAtlasCompiler };
 if (require.main === module) console.log(prepare(process.argv.includes("--sandbox-runtime")));

@@ -82,8 +82,33 @@
 .catalog-management summary {cursor:pointer;overflow-wrap:anywhere}
 .catalog-management .catalog-actions {margin:12px 0}
 .catalog-draft,.catalog-management pre {white-space:pre-wrap;word-break:break-word;max-height:42vh;overflow:auto;font:inherit}
-.catalog-tools {display:flex;flex-direction:column;height:100%;min-height:0;gap:10px}
-.catalog-tools .catalog-back {align-self:flex-start;margin:0}.catalog-tools .embedded-management {display:flex;flex:1;flex-direction:column;min-height:0}
+.catalog-tools {display:flex;flex-direction:column;gap:10px}
+.catalog-tools .catalog-back {align-self:flex-start;margin:0}
+.skill-tools-pane :is(p,dd,small,li,code) {overflow-wrap:anywhere}
+.skill-tools-pane button:not(.catalog-row,.catalog-segments button) {
+  color:var(--app-ink);background:var(--app-panel);border:1px solid var(--app-line);border-radius:var(--app-control-radius);padding:5px 10px;
+}
+.catalog-tools-list {padding-block:16px}
+.catalog-import-zone {
+  display:grid;gap:10px;padding:16px;border:1px dashed var(--app-line);border-radius:var(--app-card-radius);
+  margin-bottom:16px;
+}
+.catalog-import-zone label {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.catalog-import-zone input {max-width:100%}
+.catalog-external-server {border-bottom:1px solid var(--app-line)}
+.catalog-external-server > .catalog-row {width:100%}
+.catalog-external-details {padding:0 12px 16px}
+.catalog-external-details dl {display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 14px}
+.catalog-external-details dd {margin:0}
+.catalog-external-tool-list {padding-left:20px}
+.catalog-skill-dialog {
+  box-sizing:border-box;width:min(600px,calc(100vw - 32px));max-height:calc(100vh - 40px);overflow:auto;
+  background:var(--app-panel);color:var(--app-ink);border:1px solid var(--app-line);border-radius:var(--app-card-radius);padding:20px;
+}
+.catalog-skill-dialog header {justify-content:space-between}
+.catalog-skill-dialog h2 {margin:0;overflow-wrap:anywhere}
+.catalog-skill-dialog pre {padding:12px;background:var(--app-bg);border-radius:var(--app-control-radius)}
+.catalog-uninstall-confirm {padding-top:12px;border-top:1px solid var(--app-line)}
 @media(max-width:960px) {.catalog-grid {grid-template-columns:1fr}}
 @media(max-width:720px) {
   .extension-catalog {position:relative;display:flex;flex-direction:column}

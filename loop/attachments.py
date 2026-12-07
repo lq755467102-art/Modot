@@ -11,7 +11,9 @@ from subprocess import TimeoutExpired
 import uuid
 import warnings
 import re
-from . import documents, projects, video_frames, workbench as W
+from . import attachment_references, documents, projects, video_frames, workbench as W
+from .attachment_references import verify as verify_reference
+from .windows_paths import io_path, resolve_path
 
 REVOCATION_NOTICE_LIMIT = 20
 
@@ -34,7 +36,11 @@ def message_attachments(ident, ids):
         item = thread.get("attachments", {}).get(rid)
         if not item or item.get("status") != "ready" or rid not in readable:
             raise W.Problem("attachment_unavailable", "消息中的附件已移除或不可用，请重新选择", 409)
-        result.append({key: item[key] for key in ("id", "name", "mime", "bytes", "width", "height") if key in item})
+        if attachment_references.is_reference(item) or attachment_references.is_streamed_copy(item):
+            verify_reference(item)
+        fields = ("id", "name", "mime", "bytes", "width", "height", "copiedFrom")
+        result.append({**{key: item[key] for key in fields if key in item},
+                       **({"storage": item["storage"]} if attachment_references.is_reference(item) else {})})
     return result
 
 
@@ -44,7 +50,7 @@ def message_images(ident, selected, run_id):
 
     images = []
     for item in selected:
-        if not item["mime"].startswith("image/"):
+        if item["mime"] not in image_evidence.SUPPORTED_MIMES:
             continue
         payload = projects.read_resource(ident, item["id"])["image"]
         message = image_evidence.model_message(payload, item["id"], run_id)
@@ -66,7 +72,9 @@ def check_submission_access(body):
         try:
             message_attachments(Path(owner[0].dir).name, ids)
         except W.Problem as error:
-            raise ContextBlocked("本次发送的附件已不可读取。请移除不可读的附件后重新发送。") from error
+            message = error.message if error.code in {"attachment_moved", "attachment_changed"} else (
+                "本次发送的附件已不可读取。请移除不可读的附件后重新发送。")
+            raise ContextBlocked(message) from error
 
 
 # 附件上限从宿主配置读取，解析失败沿用内置上限。
@@ -87,11 +95,35 @@ def import_directory(ident, rid):
     return directory
 
 
+def _reference_file(ident, body, thread):
+    rid = body.get("importId")
+    directory = import_directory(ident, rid)
+    if "data" in body or body.get("staged") is not True:
+        raise W.Problem("invalid_import", "本地引用需要由桌面重新选择文件。")
+    item = attachment_references.create(body["referencePath"], rid, staged=True)
+    current = thread.get("attachments", {}).get(rid)
+    if current:
+        if (current.get("status") == "cancelled" or not attachment_references.is_reference(current)
+                or any(current[key] != item[key] for key in ("path", "file", "fileIdentity"))):
+            raise W.Problem("import_conflict", "导入标识已取消或对应其他文件", 409)
+        return attachment_references.public(current)
+    if len(thread.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError as error:
+        raise W.Problem("import_unavailable", "导入已取消，请重新选择文件", 409) from error
+
+    def add(registry):
+        registry["threads"][ident].setdefault("attachments", {})[rid] = item
+
+    W.change_registry(add)
+    return attachment_references.public(item)
+
+
 # `workbench.py` 的资料路由交入上传正文与导入 ID。
 # 相同 ID 复用登记，暂存态关闭读取授权且解析工作随启用流转。
-def _import_file(ident, body):
-    t = projects.conversation(ident)
-    name = body.get("name")
+def _file_format(name):
     if (
         not isinstance(name, str)
         or len(name) > 160
@@ -114,6 +146,13 @@ def _import_file(ident, body):
         raise W.Problem(
             "unsupported_attachment", "当前支持 TXT、Markdown、PNG/JPEG、PDF、DOCX、CSV、TSV、XLSX、MP4 和 WebM"
         )
+    return ext, file_format
+
+
+def _import_file(ident, body):
+    t = projects.conversation(ident)
+    name = body.get("name")
+    ext, file_format = _file_format(name)
     encoded = body.get("data")
     max_bytes = limit("HARNESS_ATTACHMENT_BYTES", 2 * 1024 * 1024)
     if not isinstance(encoded, str) or len(encoded) > ((max_bytes + 2) // 3) * 4:
@@ -127,6 +166,7 @@ def _import_file(ident, body):
     active = list(t.get("attachments", {}).values())
     if len(active) >= limit("HARNESS_ATTACHMENT_COUNT", 20) or sum(
         r["bytes"] for r in active
+        if not (attachment_references.is_reference(r) or attachment_references.is_streamed_copy(r))
     ) + len(data) > limit("HARNESS_ATTACHMENT_TOTAL_BYTES", 20 * 1024 * 1024):
         raise W.Problem("attachment_limit", "本会话资料数量或总体积已达上限", 413)
     item = {
@@ -232,10 +272,203 @@ def _import_file(ident, body):
     return item
 
 
+def _stream_file(ident, thread, body, action):
+    from . import attachment_stream, image_evidence
+
+    rid = body[action]
+    directory = import_directory(ident, rid)
+    attachments = thread.get("attachments", {})
+    current = attachments.get(rid)
+    if current:
+        if (attachment_references.is_streamed_copy(current) and action == "streamFinish"
+                and current["status"] in {"staged", "ready"}):
+            verify_reference(current)
+            return {"ok": True}
+        raise W.Problem("import_conflict", "此导入标识已对应会话中的附件。", 409)
+    if action == "streamBegin":
+        name = body.get("name")
+        _file_format(name)
+        if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+            raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+        return dict(attachment_stream.begin(directory, name, body.get("bytes")), ok=True)
+    if action == "streamChunk":
+        return dict(attachment_stream.append(directory, body.get("offset"), body.get("data")), ok=True)
+    if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+    completed = attachment_stream.finish(directory)
+    path = completed["path"]
+    ext, file_format = _file_format(path.name)
+    mime = (documents.FORMATS.get(file_format) or video_frames.FORMATS.get(file_format)
+            or {".txt": "text/plain", ".md": "text/markdown", ".png": "image/png"}.get(ext)
+            or "image/jpeg")
+    item = dict(id=rid, name=path.name, file=path.name, path=str(directory), kind="attachment",
+                storage=attachment_references.STREAMED_COPY, mime=mime, bytes=completed["bytes"],
+                hash=completed["hash"], fileIdentity=attachment_references.file_identity(completed["stat"]),
+                status="staged", permission="none")
+    if mime.startswith("image/"):
+        item.update(image_evidence.streamed_image_metadata(item))
+    else:
+        with path.open("rb") as stream:
+            verify_reference(item, opened=stream)
+            header = stream.read(1024)
+        if file_format in video_frames.FORMATS and not video_frames.valid_signature(file_format, header):
+            raise W.Problem("invalid_video", "视频容器与文件扩展名不符")
+        if ((ext == ".pdf" and b"%PDF-" not in header)
+                or (ext in {".docx", ".xlsx"} and not header.startswith(b"PK"))):
+            raise W.Problem("invalid_document", "文件签名与文档扩展名不符")
+    verify_reference(item)
+
+    def add(registry):
+        registry["threads"][ident].setdefault("attachments", {})[rid] = item
+
+    W.change_registry(add)
+    return {"ok": True}
+
+
+def _copy_source(thread, rid):
+    if not thread or not thread.get("projectless"):
+        raise W.Problem("not_found", "对话不存在", 404)
+    if thread.get("deletionPending"):
+        raise W.Problem("archive_cleanup_pending", "会话正在删除", 409)
+    source = thread.get("attachments", {}).get(rid)
+    if (not source or source.get("status") != "ready" or source.get("permission") != "read"
+            or rid not in thread.get("resourceIds", []) or not attachment_references.is_reference(source)):
+        raise W.Problem("not_found", "要保存的原件引用不存在或不可读取。", 404)
+    return source
+
+
+def _saved_copy(thread, source_id):
+    return next(
+        (item for rid, item in thread.get("attachments", {}).items()
+         if item.get("copiedFrom") == source_id and attachment_references.is_streamed_copy(item)
+         and item.get("status") == "ready" and item.get("permission") == "read"
+         and rid in thread.get("resourceIds", [])),
+        None,
+    )
+
+
+def _save_copy(ident, source_id):
+    """Publish a saved attachment version without holding the dispatch lock over file I/O."""
+    from . import attachment_stream, image_evidence
+
+    if not isinstance(source_id, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", source_id):
+        raise W.Problem("invalid_attachment", "原件引用标识无效。")
+    thread = projects.conversation(ident)
+    source = _copy_source(thread, source_id)
+    existing = _saved_copy(thread, source_id)
+    if existing:
+        verify_reference(existing)
+        return attachment_references.public(existing)
+    if len(thread.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+
+    rid = uuid.uuid4().hex
+    directory = import_directory(ident, rid)
+    name = source["file"]
+    path = verify_reference(source)
+    try:
+        original = io_path(path).open("rb")
+    except OSError as error:
+        raise W.Problem("attachment_moved", "无法打开原文件，请重新定位。", 409) from error
+    staged = published = False
+    try:
+        with original:
+            verify_reference(source, opened=original)
+            stamp = W.file_text_stamp(original)
+            saved = attachment_stream.copy_original(directory, name, original, source["bytes"])
+            staged = True
+            suffix = Path(name).suffix.lower()
+            mime = (documents.FORMATS.get(suffix[1:]) or video_frames.FORMATS.get(suffix[1:])
+                    or image_evidence.FORMATS.get(suffix, (None, source["mime"]))[1])
+            item = dict(
+                id=rid, name=source["name"], file=name, path=str(directory), kind="attachment",
+                storage=attachment_references.STREAMED_COPY, mime=mime, bytes=saved["bytes"],
+                hash=saved["hash"], fileIdentity=attachment_references.file_identity(saved["stat"]),
+                status="ready", permission="read", copiedFrom=source_id,
+            )
+
+            def publish(registry):
+                current = registry["threads"].get(ident)
+                refreshed = _copy_source(current, source_id)
+                if any(refreshed[key] != source[key] for key in ("path", "file", "fileIdentity", "hash")):
+                    raise W.Problem("attachment_changed", "本地原文件已变化，请重新选择。", 409)
+                existing = _saved_copy(current, source_id)
+                if existing:
+                    verify_reference(existing)
+                    return existing
+                attachments = current.setdefault("attachments", {})
+                if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+                    raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+                verify_reference(refreshed, opened=original)
+                if W.file_text_stamp(original) != stamp:
+                    raise W.Problem("attachment_changed", "本地原文件已变化，请重新选择。", 409)
+                verify_reference(item)
+                attachments[rid] = item
+                current.setdefault("resourceIds", []).append(rid)
+                return item
+
+            with W._lock:
+                copy = W.change_registry(publish)
+                published = copy["id"] == rid
+                if published and mime in documents.FORMAT_BY_MIME:
+                    try:
+                        copy["document"] = documents.start(ident, rid)
+                    except W.Problem:
+                        # The archived bytes remain available if parsing must be retried.
+                        copy = W.registry()["threads"].get(ident, {}).get("attachments", {}).get(rid, copy)
+                return attachment_references.public(copy)
+    finally:
+        if staged and not published:
+            attachment_stream.discard_copy(directory, name, saved["stat"])
+
+
+def _download_item(thread, rid):
+    item = thread.get("attachments", {}).get(rid)
+    if not item or item["permission"] != "read":
+        raise W.Problem("not_found", "资料不存在或已移除", 404)
+    return item
+
+
+def _download_chunk(ident, rid, raw_offset):
+    from .attachment_stream import CHUNK_BYTES
+
+    # Each page uses the same conversation lock as removal. No chunk is served
+    # against a stale grant, and the opened file must still be the imported copy.
+    with W._lock:
+        item = _download_item(projects.conversation(ident), rid)
+        if not attachment_references.is_streamed_copy(item):
+            raise W.Problem("invalid_download", "该资料不支持分块导出。", 409)
+        offset = int(raw_offset) if re.fullmatch(r"[0-9]{1,16}", raw_offset) else -1
+        if not 0 <= offset < item["bytes"]:
+            raise W.Problem("invalid_download_offset", "资料导出位置无效。", 416)
+        size = min(CHUNK_BYTES, item["bytes"] - offset)
+        try:
+            with io_path(verify_reference(item)).open("rb") as source:
+                verify_reference(item, opened=source)
+                source.seek(offset)
+                data = source.read(size)
+                verify_reference(item, opened=source)
+        except OSError as error:
+            raise W.Problem("resource_changed", "会话附件已不可读，请重新导入。", 409) from error
+        if len(data) != size:
+            raise W.Problem("resource_changed", "会话附件已变化，请重新导入。", 409)
+        return 200, {
+            "data": base64.b64encode(data).decode("ascii"),
+            "hash": item["hash"],
+            "nextOffset": offset + size,
+        }
+
+
 # 列表读取和资料变更各有入口；发布、启用和删除共用会话锁。
-def route(ident, method, body):
+def route(ident, method, body, *, query=None):
     if method == "GET":
+        if query and query.get("download"):
+            return _download_chunk(ident, query["download"][0], (query.get("offset") or [""])[0])
         return _route(ident, method, body)
+    if "saveCopy" in body:
+        if method != "POST" or set(body) - {"saveCopy", "_request_id"}:
+            raise W.Problem("invalid_import", "保存副本只能指定一个原件引用。")
+        return 200, _save_copy(ident, body["saveCopy"])
     # Publish, activate and remove against the same serialized registry view,
     # including callers that bypass the HTTP dispatch lock.
     with W._lock:
@@ -248,7 +481,13 @@ def _route(ident, method, body):
     if method == "GET":
         documents.reconcile(ident)
         t = projects.conversation(ident)
-        return 200, {"attachments": list(t.get("attachments", {}).values())}
+        return 200, {"attachments": [attachment_references.public(item)
+                                     for item in t.get("attachments", {}).values()]}
+    actions = [key for key in ("streamBegin", "streamChunk", "streamFinish") if key in body]
+    if actions:
+        if method != "POST" or len(actions) != 1:
+            raise W.Problem("invalid_import", "会话附件分块操作无效。")
+        return 200, _stream_file(ident, t, body, actions[0])
     if (body.get("parse") or body.get("cancelParse")) and body.get(
         "expectedAttempt"
     ) is not None:
@@ -273,6 +512,9 @@ def _route(ident, method, body):
         if not item or item.get("status") == "cancelled":
             raise W.Problem("not_found", "导入资料不存在或已取消", 404)
 
+        if attachment_references.is_reference(item) or attachment_references.is_streamed_copy(item):
+            verify_reference(item)
+
         # 从原暂存 ID 激活读取权限，按当前登记状态更新。
         def activate(data):
             thread = data["threads"][ident]
@@ -286,15 +528,22 @@ def _route(ident, method, body):
         entry = W.change_registry(activate)
         if entry["mime"] in documents.FORMAT_BY_MIME:
             entry["document"] = documents.start(ident, rid)
-        return 200, entry
+        return 200, attachment_references.public(entry)
     if body.get("preview"):
         item = t.get("attachments", {}).get(body["preview"])
         if not item or item["permission"] != "read":
             raise W.Problem("not_found", "资料不存在或已移除", 404)
         if item["mime"] in documents.FORMAT_BY_MIME:
-            return 200, documents.read(item, body.get("locator"), body.get("offset", 0))
+            return 200, documents.read(ident, item, body.get("locator"), body.get("offset", 0))
         if item["mime"] in video_frames.FORMAT_BY_MIME:
             raise W.Problem("video_range_required", "请在会话中指定时间点或时间段读取视频画面")
+        if attachment_references.is_reference(item) or attachment_references.is_streamed_copy(item):
+            from . import image_evidence
+
+            if item["mime"] in image_evidence.SUPPORTED_MIMES:
+                image = image_evidence.read_streamed(item, thumbnail=body.get("thumbnail") is True)
+                return 200, {"dataUrl": image["data_url"]}
+            return 200, {"text": attachment_references.read(item, 0).get("text", "")}
         if item["mime"].startswith("image/"):
             from . import image_evidence
 
@@ -313,20 +562,38 @@ def _route(ident, method, body):
                 mime = "image/png"
             return 200, {"dataUrl": image_evidence.data_url(data, mime)}
         return 200, {"text": item.get("preview", "")}
-    if body.get('download'):
-        item=t.get('attachments',{}).get(body['download'])
-        if not item or item['permission']!='read':raise W.Problem('not_found','资料不存在或已移除',404)
-        candidate=W.file_path({'path':item['path']},item['file'])
-        if candidate.stat().st_size>2*1024*1024:raise W.Problem('resource_changed','资料体积已变化',409)
-        data=candidate.read_bytes()
-        if W.digest(data)!=item['hash']:raise W.Problem('resource_changed','资料内容已变化',409)
-        return 200,{'fileName':item['name'],'data':base64.b64encode(data).decode(),'hash':item['hash'],'mime':item['mime'],'protectedRoot':str(W.home().resolve())}
+    if body.get("download"):
+        item = _download_item(t, body["download"])
+        if attachment_references.is_reference(item):
+            verify_reference(item)
+            raise W.Problem("reference_download", "原文件已在本机，移出会话或另行打开原文件。", 409)
+        metadata = {
+            "fileName": item["name"],
+            "hash": item["hash"],
+            "mime": item["mime"],
+            "protectedRoot": str(W.home().resolve()),
+        }
+        if attachment_references.is_streamed_copy(item):
+            verify_reference(item)
+            return 200, dict(metadata, streamed=True, bytes=item["bytes"])
+        candidate = W.file_path({"path": item["path"]}, item["file"])
+        with candidate.open("rb") as source:
+            data = source.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise W.Problem("resource_changed", "资料体积已变化", 409)
+        if W.digest(data) != item["hash"]:
+            raise W.Problem("resource_changed", "资料内容已变化", 409)
+        return 200, dict(metadata, data=base64.b64encode(data).decode("ascii"))
     if body.get("remove"):
         rid = body["remove"]
         if rid not in t.get("attachments", {}):
             # Removed imports keep their directory as a reservation. Reserve
             # it even if cancel arrived before the upload, across reloads.
-            import_directory(ident, rid).mkdir(parents=True, exist_ok=True)
+            from . import attachment_stream
+
+            directory = import_directory(ident, rid)
+            directory.mkdir(parents=True, exist_ok=True)
+            attachment_stream.cancel(directory)
             return 200, {"ok": True}
 
         # 查原附件 ID 后撤销，保留取消所需的会话归属核对。
@@ -346,25 +613,38 @@ def _route(ident, method, body):
         W.change_registry(remove)
 
         item = t["attachments"][rid]
-        expected = W.home() / "attachments" / ident / rid
+        if attachment_references.is_reference(item):
+            directory = import_directory(ident, rid)
+            try:
+                documents.cancel(ident, rid)
+                W.file_path({"path": str(directory)}, "parse-result.json").unlink(missing_ok=True)
+            except (OSError, TimeoutExpired) as error:
+                raise W.Problem("attachment_cleanup_pending", "资料已取消，请重试清理", 409) from error
+            W.change_registry(lambda data: data["threads"][ident]["attachments"].pop(rid, None))
+            return 200, {"ok": True}
+        attachments_root = resolve_path(W.home() / "attachments")
+        expected = attachments_root / ident / rid
         candidate = Path(item["path"]) / item["file"]
-        if Path(
-            item["path"]
-        ).resolve() != expected.resolve() or not candidate.resolve().is_relative_to(
-            (W.home() / "attachments").resolve()
-        ):
+        if (resolve_path(item["path"]) != resolve_path(expected)
+                or not resolve_path(candidate).is_relative_to(attachments_root)):
             raise W.Problem(
                 "invalid_path", "读取权限已撤销；资料存储路径变化，未删除文件", 409
             )
         try:
             documents.cancel(ident, rid)
-            candidate.unlink(missing_ok=True)
+            io_path(candidate).unlink(missing_ok=True)
             parsed = W.file_path({"path": str(expected)}, "parse-result.json")
-            parsed.unlink(missing_ok=True)
+            io_path(parsed).unlink(missing_ok=True)
         except (OSError, TimeoutExpired) as error:
             raise W.Problem("attachment_cleanup_pending", "资料已取消，请关闭占用文件的程序后重试清理", 409) from error
+        if attachment_references.is_streamed_copy(item):
+            from . import attachment_stream
+
+            attachment_stream.cancel(expected)
         W.change_registry(
             lambda data: data["threads"][ident]["attachments"].pop(rid, None)
         )
         return 200, {"ok": True}
+    if "referencePath" in body:
+        return 200, _reference_file(ident, body, t)
     return 200, _import_file(ident, body)

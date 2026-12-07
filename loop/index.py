@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -243,6 +244,118 @@ def _walk(root: Path):
         count += 1
         if count >= MAX_FILES:
             break
+
+
+def atlas_allowed_path(root, relative, protected):
+    """Use the text index's private-path policy in the source graph too."""
+    parts = relative.split("/")
+    names = [part.casefold() for part in parts]
+    if any(name in SKIP_DIRS or name.startswith(".git") and name != ".gitignore"
+           for name in names[:-1]):
+        return False
+    if any(a == "memory" and b in {"inbox", "tree"} for a, b in zip(names, names[1:])):
+        return False
+    path = root.joinpath(*parts)
+    return not _skip(path) and not protected(path)
+
+
+def atlas_graph_path(root):
+    path = db_path(root).parent / ("atlas-" + hashlib.sha256(
+        os.fsencode(os.path.normcase(str(root)))).hexdigest() + ".db")
+    if path.resolve() != path.absolute() or path.resolve().is_relative_to(root):
+        raise ValueError("Atlas cache must be outside the checkout.")
+    return path
+
+
+def _atlas_connect(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS atlas_meta (name TEXT PRIMARY KEY, value TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS atlas_edges (path TEXT, kind TEXT, source TEXT, target TEXT, line INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS atlas_entries (path TEXT, symbol TEXT, kind TEXT, line INTEGER)")
+        db.execute("CREATE INDEX IF NOT EXISTS atlas_edges_path ON atlas_edges(path)")
+        db.execute("CREATE INDEX IF NOT EXISTS atlas_entries_path ON atlas_entries(path)")
+        db.execute("CREATE TABLE IF NOT EXISTS atlas_dirty (path TEXT PRIMARY KEY, generation INTEGER)")
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def note_atlas_change(root, paths):
+    """Queue touched paths for an already-open project index, including across processes."""
+    from contextlib import closing
+    root = Path(root).resolve()
+    target = atlas_graph_path(root)
+    if not target.is_file():
+        return
+    relative = set()
+    for path in paths:
+        path = Path(path)
+        if path.is_absolute():
+            try:
+                path = path.relative_to(root)
+            except ValueError:
+                continue
+        if path.parts and ".." not in path.parts and not path.anchor:
+            relative.add(path.as_posix())
+    if not relative:
+        return
+    with closing(_atlas_connect(target)) as db, db:
+        generation = _atlas_generation(db)
+        db.execute("INSERT OR REPLACE INTO atlas_meta VALUES ('generation', ?)", (str(generation + 1),))
+        db.executemany("INSERT OR REPLACE INTO atlas_dirty VALUES (?, ?)",
+                       ((path, generation + 1) for path in sorted(relative)))
+
+
+def _atlas_generation(db):
+    row = db.execute("SELECT value FROM atlas_meta WHERE name='generation'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def atlas_pending(root):
+    """Return the current generation and the paths to reread."""
+    from contextlib import closing
+    with closing(_atlas_connect(atlas_graph_path(root))) as db:
+        db.execute("BEGIN")
+        return _atlas_generation(db), {path for path, in db.execute("SELECT path FROM atlas_dirty")}
+
+
+def atlas_initial_snapshot(root, snapshot):
+    """Remember the first file fingerprints and graph for a checkout without Git."""
+    from contextlib import closing
+    from dataclasses import asdict
+    with closing(_atlas_connect(atlas_graph_path(root))) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT value FROM atlas_meta WHERE name='initial-v1'").fetchone()
+        if existing:
+            return json.loads(existing[0])
+        value = asdict(snapshot)
+        db.execute("INSERT INTO atlas_meta VALUES ('initial-v1', ?)",
+                   (json.dumps(value, ensure_ascii=False),))
+        return value
+
+
+def publish_atlas_graph(root, snapshot, generation):
+    """Replace the structural index only if no newer editor write is queued."""
+    from contextlib import closing
+    with closing(_atlas_connect(atlas_graph_path(root))) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if _atlas_generation(db) != generation:
+            return False
+        db.execute("DELETE FROM atlas_edges")
+        db.executemany("INSERT INTO atlas_edges VALUES (?, ?, ?, ?, ?)", (
+            (edge["path"], edge["kind"], edge["source"], edge["target"], edge["line"])
+            for edge in snapshot.edges))
+        db.execute("DELETE FROM atlas_entries")
+        db.executemany("INSERT INTO atlas_entries VALUES (?, ?, ?, ?)", (
+            (node["path"], node["id"], node.get("entrypoint", {}).get("kind", "export"), node["startLine"])
+            for node in snapshot.nodes if "entrypoint" in node
+            or (node["exported"] and node["kind"] in {"function", "method", "class", "component"})))
+        db.execute("INSERT OR REPLACE INTO atlas_meta VALUES ('revision', ?)", (snapshot.revision,))
+        db.execute("DELETE FROM atlas_dirty")
+        return True
 
 
 def _symbols(path: Path, text: str) -> list[tuple[str, str, int]]:

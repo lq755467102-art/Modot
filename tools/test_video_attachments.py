@@ -10,21 +10,9 @@ from unittest.mock import patch
 from tools.test_conversations import ConversationFixture
 
 
-def encode_video(file_format, images, rate=4):
-    import av
-
-    output = BytesIO()
-    codec = "libx264" if file_format == "mp4" else "libvpx-vp9"
-    with av.open(output, "w", format=file_format) as container:
-        stream = container.add_stream(codec, rate=rate)
-        stream.width, stream.height = images[0].size
-        stream.pix_fmt = "yuv420p"
-        for image in images:
-            for packet in stream.encode(av.VideoFrame.from_image(image)):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-    return output.getvalue()
+# The LGPL decoder comparison saved these synthetic clips from the original
+# test's 80×48, 4 fps color frames. No encoder is needed to run this suite.
+VIDEO_FIXTURES = Path(__file__).parent / "fixtures" / "video-attachments"
 
 
 class VideoAttachmentTests(ConversationFixture, unittest.TestCase):
@@ -48,12 +36,10 @@ class VideoAttachmentTests(ConversationFixture, unittest.TestCase):
         from PIL import Image
         from loop import image_evidence
 
-        blue = Image.new("RGB", (80, 48), (0, 0, 220))
-        red = Image.new("RGB", (80, 48), (220, 0, 0))
         for file_format in ("mp4", "webm"):
             with self.subTest(file_format=file_format):
                 name = f"build.{file_format}"
-                status, item = self.upload(name, encode_video(file_format, [blue] * 4 + [red] * 4))
+                status, item = self.upload(name, (VIDEO_FIXTURES / f"blue-red.{file_format}").read_bytes())
                 self.assertEqual((status, item["mime"]), (200, f"video/{file_format}"))
                 self.projects.snapshot(self.ident)
                 args = {"resource_id": item["id"]}
@@ -78,6 +64,12 @@ class VideoAttachmentTests(ConversationFixture, unittest.TestCase):
                 image_evidence.preserve(SimpleNamespace(dir=store), result, "read_project_resource")
                 self.assertTrue(result["imageView"]["retained"])
                 image_evidence.authorize(self.ident, result["imageView"])
+
+                self.projects.prepare_turn(store, "再看原片")
+                readback = self.read(query)
+                self.assertEqual(readback.get("frames"), result["frames"], readback)
+                self.assertEqual(readback["image"]["hash"], result["image"]["hash"])
+
                 self.assertEqual(self.call("POST", self.uploads, {"remove": item["id"]})[0], 200)
                 self.assertEqual(self.read(query)["code"], "resource_denied")
                 with self.assertRaises(self.W.Problem) as denied:
@@ -86,9 +78,7 @@ class VideoAttachmentTests(ConversationFixture, unittest.TestCase):
                 self.assertIn(name, self.projects.prepare_turn(self.root / self.ident, "再看原片"))
 
     def test_range_validation_and_attachment_identity(self):
-        from PIL import Image
-
-        encoded = encode_video("mp4", [Image.new("RGB", (80, 48), "orange")] * 4)
+        encoded = (VIDEO_FIXTURES / "orange.mp4").read_bytes()
         status, invalid = self.upload("renamed.webm", encoded)
         self.assertEqual((status, invalid["code"]), (400, "invalid_video"))
         _, item = self.upload("build.mp4", encoded)
@@ -108,10 +98,9 @@ class VideoAttachmentTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(self.read(dict(args, video=time))["code"], "parser_source")
 
     def test_revocation_while_decoding_discards_result(self):
-        from PIL import Image
         from loop import video_frames
 
-        _, item = self.upload("build.webm", encode_video("webm", [Image.new("RGB", (80, 48), "red")] * 4))
+        _, item = self.upload("build.webm", (VIDEO_FIXTURES / "red.webm").read_bytes())
         self.projects.snapshot(self.ident)
 
         def decode(_request):

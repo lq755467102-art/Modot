@@ -104,8 +104,12 @@ def capture(session, action_id, result, *, tool=None):
     try:
         if not re.fullmatch("[0-9a-f]{32}", action_id):
             raise ValueError("invalid action identity")
-        if isinstance(result, dict) and isinstance(result.get("image"), dict):
-            result = {k: v for k, v in result.items() if k not in {"image", "imageView"}}
+        if isinstance(result, dict):
+            omit = {"_modot_video"}
+            if isinstance(result.get("image"), dict):
+                omit.update(("image", "imageView"))
+            if omit.intersection(result):
+                result = {key: value for key, value in result.items() if key not in omit}
         data = json.dumps(redact(result), ensure_ascii=False, default=str).encode(
             "utf-8"
         )
@@ -158,11 +162,12 @@ def _small(value, limit=16000):
 # 展示输出、图片送达和动作终态分别合并，来源身份不同不应互相替代。
 def _merge(db, row, position, source_ref):
     kind = row.get("act")
-    if kind not in {"action", "tool", "needs_human", "not_run", "grant_used", "image", "model_output"}:
+    if kind not in {"action", "tool", "needs_human", "not_run", "grant_used", "image",
+                    "model_output", "video_delivery"}:
         return
     aid = row.get("action_id")
     legacy = not isinstance(aid, str) or not ACTION_ID.fullmatch(aid)
-    if kind == "image" and legacy:
+    if kind in {"image", "video_delivery"} and legacy:
         return
     if legacy:
         # This is a stable record reference, explicitly not a recovered action ID.
@@ -196,6 +201,17 @@ def _merge(db, row, position, source_ref):
         elif not value.get('formattedOutput'):
             value.update(formattedOutput=kept,formattedOutputSource=source_ref)
         db.execute('UPDATE actions SET data=? WHERE id=?',(json.dumps(value,ensure_ascii=False),aid))
+        return
+    if kind == "video_delivery":
+        if found:
+            value = json.loads(found[0])
+            mode = row.get("mode")
+            if (value.get("state") == "completed" and value.get("runId") == row.get("run_id")
+                    and value.get("role") == row.get("role")
+                    and value.get("impact", {}).get("readKind") in {"video_frames", "video_reference"}
+                    and mode in {"native_video", "local_frames"}):
+                value["videoDelivery"] = {"mode": mode, "source": source_ref}
+                db.execute("UPDATE actions SET data=? WHERE id=?", (json.dumps(value, ensure_ascii=False), aid))
         return
     if kind == "image":
         if found:
@@ -523,7 +539,7 @@ def projection(root):
 
 
 def revision(value):
-    return W.digest(json.dumps({key: child for key, child in value.items() if key not in {"projection", "evidenceRevision", "imageDelivery"}}, sort_keys=True, ensure_ascii=False).encode())
+    return W.digest(json.dumps({key: child for key, child in value.items() if key not in {"projection", "evidenceRevision", "imageDelivery", "videoDelivery"}}, sort_keys=True, ensure_ascii=False).encode())
 
 
 def detail(ident, aid, sv, *, verify_owner=False):
@@ -655,6 +671,8 @@ def _verify_source(root, value, db, *, verify_owner=False):
         refs = value.get("sourceRefs", [])
         if value.get("imageDelivery"):
             refs = [*refs, value["imageDelivery"]]
+        if value.get("videoDelivery"):
+            refs = [*refs, value["videoDelivery"]["source"]]
         for name in ('formattedOutputSource','formattedOutputConflictSource'):
             if value.get(name):refs=[*refs,value[name]]
         for ref in refs:

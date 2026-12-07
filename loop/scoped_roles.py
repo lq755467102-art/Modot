@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-from collections import deque
 from itertools import count
 from pathlib import Path
 import time
@@ -16,7 +15,7 @@ from .provider import Msg, OpenAICompatProvider, assistant_tool_calls, Interrupt
 from .tools import Registry, Tool, default_registry, set_call, reset_call, set_stop, describe
 from .control import StopWatch, benchmark_deadline, path as control_path
 from .context_manager import content_spans, json_field_parts
-from .context_archive import public_turn
+from .entry_material import SCOPED_TASK_TOOLS as TOOLS
 from .output_stream import OrderedOutput
 from .loop import emit_tool_wait, tool_waits
 from .workbench import Problem
@@ -125,52 +124,13 @@ def final_review(reply):
     return "", None, "模型未提交明确的复核结论"
 
 
-TOOLS = {
-    "ask_human",
-    "read_project_resource",
-    "read_project_activity",
-    "inspect_code",
-    "search_project_code",
-    "read_check_output",
-    "read_action_evidence",
-    "read_context_history",
-    "read_conversation_dialogue",
-    "read_memory_tree",
-    "read_code_history",
-    "run_project_check",
-}
-
-
 PLANNER_PLUGIN_READS = {"list_plugin_catalog", "list_installed_plugins", "list_plugins"}
 
 
-def recent_public_dialogue(session):
-    """A bounded same-conversation excerpt for resolving references in follow-ups."""
-    recent = deque(maxlen=12)
-    try:
-        with session.events_path.open("rb") as stream:
-            stream.seek(max(0, session.events_path.stat().st_size - 2 * 1024 * 1024))
-            if stream.tell():
-                stream.readline()
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                turn = public_turn(row, 1500)
-                if turn:
-                    recent.append(evidence.redact(turn))
-    except OSError:
-        return []
-    return list(recent)
-
-
-def registry(root,drafts=False,*,role=None):
-    real = default_registry(Path(root), delegation_tools=drafts)
+def registry(root, *, role=None):
+    real = default_registry(Path(root))
     reg = Registry()
-    names = TOOLS | ({"propose_delegation"} if drafts else set())
+    names = TOOLS
     if role == "planner":
         names |= PLANNER_PLUGIN_READS
     for name in sorted(names):

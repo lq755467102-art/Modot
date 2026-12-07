@@ -1,5 +1,6 @@
-"""Fixed parser workers get only an input copy, trusted code and dependencies."""
+"""Fixed parser workers get trusted code and one approved input."""
 # 主要引用方包括 `documents.py` 和 `image_processing.py`。
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -40,19 +41,43 @@ class ParserProcess:
         return self.result
 
 
-# 文档入口 `documents.py` 或图片入口 `image_processing.py` 传入固定解析种类和已绑定哈希的源文件。
-# 子进程只得到内容副本、所选解析器和依赖。
-def start(kind, request):
+@contextmanager
+def open_attachment(item):
+    """Give the fixed worker one read-only seekable handle for a bound attachment."""
+    from . import attachment_references
+    from .windows_paths import io_path
+
+    path = attachment_references.verify(item)
+    try:
+        stream = io_path(path).open("rb")
+    except OSError as error:
+        raise W.Problem("attachment_moved", "资料已移动或无法打开，请重新定位。", 409) from error
+    with stream:
+        attachment_references.verify(item, opened=stream)
+        try:
+            yield stream
+        finally:
+            attachment_references.verify(item, opened=stream)
+
+
+# 已保存的原件可使用只读句柄。小文件沿用原有输入副本。
+def start(kind, request, *, readonly_input=None):
     if kind not in {'document', 'image', 'video'}:
         raise ValueError('Unknown fixed worker')
-    with Path(request['path']).open('rb') as stream:
-        raw = stream.read(2 * 1024 * 1024 + 1)
-    if len(raw)>2*1024*1024 or hashlib.sha256(raw).hexdigest()!=request['hash']:
-        raise W.Problem('parser_source', '解析输入已变化，未运行', 409)
+    if readonly_input is None:
+        with Path(request['path']).open('rb') as stream:
+            raw = stream.read(2 * 1024 * 1024 + 1)
+        if len(raw)>2*1024*1024 or hashlib.sha256(raw).hexdigest()!=request['hash']:
+            raise W.Problem('parser_source', '解析输入已变化，未运行', 409)
     with tempfile.TemporaryDirectory(prefix='harness-parser-source-') as directory:
         root = Path(directory)
-        (root/'input').write_bytes(raw)
-        (root/'request.json').write_text(json.dumps(dict(request,path='input')), encoding='utf8')
+        if readonly_input is None:
+            (root/'input').write_bytes(raw)
+            worker_request = dict(request, path='input')
+        else:
+            worker_request = {**request, 'file_input': True}
+            worker_request.pop('path', None)
+        (root/'request.json').write_text(json.dumps(worker_request), encoding='utf8')
         worker = kind+'_worker.py'
         shutil.copyfile(W.P.app_root()/'loop'/worker, root/worker)
         if kind == 'image':
@@ -69,6 +94,7 @@ def start(kind, request):
             X._copy(package, root/dependency)
             if dependency == 'av' and (package.parent/'av.libs').is_dir():
                 X._copy(package.parent/'av.libs', root/'av.libs')
+        options = {"readonly_input": readonly_input} if readonly_input is not None else {}
         process = X.start(['python',worker,'request.json'],cwd=root,
-                          memory=256*1024*1024,processes=1,time_limit=8,minimal_runtime=True)
+                          memory=256*1024*1024,processes=1,time_limit=8,minimal_runtime=True, **options)
     return ParserProcess(process)

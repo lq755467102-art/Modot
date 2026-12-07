@@ -207,28 +207,71 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(self.handler(b'[]').do_POST()[0],400)
         self.assertEqual(self.handler(b'{').do_POST()[0],400)
 
+    def receipt_handler(self, path, body, request_id):
+        handler = self.handler(json.dumps(body).encode())
+        handler.path = path
+        handler.headers['X-Harness-Client-Version'] = '2'
+        handler.headers['X-Request-ID'] = request_id
+        handler.wfile = io.BytesIO()
+        handler.send_response = lambda code: setattr(handler, 'response_code', code)
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler._cors = lambda: None
+        handler._json = SV.H._json.__get__(handler)
+        return handler
+
     def test_http_receipt_replays_ack_without_second_dispatch(self):
-        def handler(body):
-            h=self.handler(body)
-            h.path='/api/sessions/test/say'
-            h.headers['X-Request-ID']='request-http-1'
-            h.wfile=io.BytesIO()
-            h.send_response=lambda code: setattr(h,'response_code',code)
-            h.send_header=lambda *args:None
-            h.end_headers=lambda:None
-            h._cors=lambda:None
-            h._json=SV.H._json.__get__(h)
-            return h
-        class Active:
-            def poll(self):return None
-        with patch.object(SV,'ROOT',self.d), patch.object(SV,'_resolve_sid',return_value=self.d), patch.object(SV,'_active_proc',return_value=Active()), patch.object(SV,'_queue_pending',return_value=True) as queue:
-            first=handler(b'{"text":"hello"}');first.do_POST()
-            second=handler(b'{"text":"hello"}');second.do_POST()
-            self.assertEqual(first.response_code,200)
-            self.assertEqual(json.loads(first.wfile.getvalue()),json.loads(second.wfile.getvalue()))
-            self.assertEqual(queue.call_count,1)
-            changed=handler(b'{"text":"different"}');changed.do_POST()
-            self.assertEqual(changed.response_code,409)
+        from loop import workbench
+
+        route = '/api/v2/conversations/threads/test/send'
+        body = {'text': 'hello'}
+        request_id = 'request-http-1'
+        with (
+            patch.object(SV, 'ROOT', self.d),
+            patch.dict(sys.modules, {SV.__name__: SV}),
+            patch.object(workbench, 'handle', return_value=(200, {'queued': True})) as dispatch,
+        ):
+            first = self.receipt_handler(route, body, request_id)
+            first.do_POST()
+            second = self.receipt_handler(route, body, request_id)
+            second.do_POST()
+            self.assertEqual((first.response_code, second.response_code), (200, 200))
+            self.assertEqual(json.loads(first.wfile.getvalue()), json.loads(second.wfile.getvalue()))
+            changed = self.receipt_handler(route, {'text': 'different'}, request_id)
+            changed.do_POST()
+            self.assertEqual(changed.response_code, 409)
+        dispatch.assert_called_once_with('POST', route, {}, {**body, '_request_id': request_id}, SV)
+
+    def test_retired_session_route_replays_an_existing_receipt(self):
+        from loop import workbench
+
+        route = '/api/sessions/test/say'
+        body = {'text': 'accepted before upgrade'}
+        request_id = 'legacy-http-1'
+        response = {'session': 'test', 'queued': True, 'request_id': request_id}
+        operations.claim(self.d, request_id, route, body)
+        operations.finish(self.d, request_id, 200, response)
+        pending_id = 'legacy-pending-1'
+        operations.claim(self.d, pending_id, route, body)
+        with (
+            patch.object(SV, 'ROOT', self.d),
+            patch.object(SV, '_continue') as resume,
+            patch.object(workbench, 'handle') as dispatch,
+        ):
+            replay = self.receipt_handler(route, body, request_id)
+            replay.do_POST()
+            self.assertEqual(replay.response_code, 200)
+            self.assertEqual(json.loads(replay.wfile.getvalue()), response)
+            conflict = self.receipt_handler(route, {'text': 'changed'}, request_id)
+            conflict.do_POST()
+            self.assertEqual(conflict.response_code, 409)
+            pending = self.receipt_handler(route, body, pending_id)
+            pending.do_POST()
+            self.assertEqual(pending.response_code, 202)
+            self.assertEqual(json.loads(pending.wfile.getvalue())['state'], 'processing')
+        resume.assert_not_called()
+        dispatch.assert_not_called()
+        self.assertEqual(operations.get(self.d, request_id)['response'], response)
 
     def test_incompatible_data_blocks_interrupt_before_receipt_or_continuation(self):
         from loop import legacy_migration as migration
@@ -237,10 +280,12 @@ class ArchitectureTests(unittest.TestCase):
         handler=self.handler(b'{"text":"must not resume"}')
         handler.path='/api/sessions/test/interrupt'
         handler.headers['X-Request-ID']='version-block-interrupt'
-        with patch.object(SV,'_continue',side_effect=AssertionError('interrupt bypassed version guard')):
-            result=handler.do_POST()
-        self.assertEqual(result[0],409)
-        self.assertEqual(result[1]['code'],'data_version')
+        with patch.object(SV, 'ROOT', self.d), patch.object(SV, '_continue') as resume:
+            result = handler.do_POST()
+        resume.assert_not_called()
+        self.assertEqual(result[0], 409)
+        self.assertEqual(result[1]['code'], 'data_version')
+        self.assertIsNone(operations.get(self.d, 'version-block-interrupt'))
 
     def test_durable_say_dispatch_and_claimed_recovery(self):
         sid=self.d/'runs'/'session';sid.mkdir(parents=True)
@@ -269,12 +314,54 @@ class ArchitectureTests(unittest.TestCase):
             self.assertTrue(SV._save_pending(sid,'say',{'text':'third'}))
             self.assertEqual(dispatch.call_count,1)
 
-    def test_recovered_active_session_cannot_be_deleted(self):
-        runtime.register(self.d,os.getpid())
-        h=self.handler(b'{"confirm":true}');h.path='/api/sessions/test/delete'
-        with patch.object(SV,'PROCS',{}), patch.object(SV,'_resolve_sid',return_value=self.d):
-            code,out=h.do_POST()
-        self.assertEqual(code,409);self.assertTrue(self.d.exists())
+    def test_retired_session_writes_preserve_the_original_history(self):
+        from loop import human_actions, workbench
+
+        runs = self.d / 'runs'
+        session = runs / 'test'
+        session.mkdir(parents=True)
+        archive = {
+            'events.jsonl': b'{"seq":1,"act":"say","text":"before"}\n',
+            'title.txt': b'Original title',
+            'pinned': b'',
+        }
+        for name, content in archive.items():
+            (session / name).write_bytes(content)
+
+        requests = [
+            ('/api/sessions', {'task': 'start'}),
+            ('/api/sessions/test/say', {'text': 'continue'}),
+            ('/api/sessions/test/interrupt', {'text': 'steer'}),
+            ('/api/sessions/test/pin', {'pinned': False}),
+            ('/api/sessions/test/rename', {'title': 'new title'}),
+            ('/api/sessions/test/delete', {'confirm': True}),
+        ]
+        with (
+            patch.object(SV, 'ROOT', self.d),
+            patch.object(SV, 'RUNS', runs),
+            patch.object(SV, '_start') as start,
+            patch.object(SV, '_continue') as resume,
+            patch.object(human_actions, 'begin') as begin,
+            patch.object(workbench, 'handle') as dispatch,
+        ):
+            for index, (route, body) in enumerate(requests):
+                with self.subTest(route=route):
+                    handler = self.receipt_handler(route, body, f'retired-http-{index}')
+                    handler.do_POST()
+                    self.assertEqual(handler.response_code, 410)
+                    self.assertEqual(json.loads(handler.wfile.getvalue())['code'], 'legacy_session_write_retired')
+            sessions = [entry for entry in runs.iterdir() if entry.is_dir() and SV._is_sess_dir(entry)]
+            self.assertEqual(sessions, [session])
+            self.assertEqual({file.name: file.read_bytes() for file in session.iterdir()}, archive)
+            history = self.handler()
+            history.path = '/api/sessions/test/events'
+            status, reply = history.do_GET()
+            self.assertEqual(status, 200)
+            self.assertEqual([event['text'] for event in reply['events']], ['before'])
+        start.assert_not_called()
+        resume.assert_not_called()
+        begin.assert_not_called()
+        dispatch.assert_not_called()
 
     def test_server_accepts_24_connections_waiting_at_once(self):
         with (
@@ -429,14 +516,26 @@ class ArchitectureTests(unittest.TestCase):
             handler.path = f"/api/sessions/{alias.name}/runtime"
             self.assertEqual(handler.do_GET()[0], 200)
 
-    def test_rejected_queue_is_not_acknowledged(self):
-        h=self.handler(b'{"text":"second"}')
-        h.path='/api/sessions/test/say'
-        class Active:
-            def poll(self): return None
-        with patch.object(SV,'_resolve_sid',return_value=self.d), patch.object(SV,'_active_proc',return_value=Active()), patch.object(SV,'_queue_pending',return_value=False):
-            code,out=h.do_POST()
-        self.assertEqual(code,409);self.assertFalse(out['accepted'])
+    def test_rejected_workbench_queue_is_not_acknowledged(self):
+        from loop import workbench
+
+        thread = {'id': 'test', 'workspaceId': 'workspace', 'kind': 'implementation'}
+        workspace = {'id': 'workspace', 'path': str(self.d)}
+        active = object()
+        with (
+            patch.object(workbench, 'workspace', return_value=workspace),
+            patch.object(workbench, 'registry', return_value={'threads': {'test': thread}}),
+            patch.object(SV, '_resolve_sid', return_value=self.d),
+            patch.object(SV, '_active_proc', return_value=active),
+            patch.object(SV, '_queue_pending', return_value=False) as queue,
+            patch.object(SV, '_continue') as resume,
+        ):
+            with self.assertRaises(workbench.Problem) as raised:
+                workbench.route('POST', '/api/v2/workspaces/workspace/threads/test/send', {},
+                                {'text': 'second', 'mode': 'queued'}, SV)
+        self.assertEqual((raised.exception.status, raised.exception.code), (409, 'queue_full'))
+        queue.assert_called_once()
+        resume.assert_not_called()
 
     def test_timeout_waits_for_side_effect_and_does_not_start_next_tool(self):
         import time

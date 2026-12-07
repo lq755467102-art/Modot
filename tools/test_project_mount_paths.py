@@ -4,8 +4,14 @@ import ctypes as C
 from ctypes import wintypes as T
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, call, patch
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from loop import project_mount as dokan
 from loop.project_transaction import View
@@ -97,3 +103,73 @@ class ProjectMountPaths(unittest.TestCase):
                 status = self.create(raw, None, 0, 0, 0, 2, 0, C.byref(handle))  # FILE_CREATE
                 self.assertEqual(status, 0xc0000022)
         self.assertEqual(self.view.changes(), {})
+
+
+@unittest.skipUnless(os.name == "nt", "uses Windows handle errors")
+class ProjectMountReadiness(unittest.TestCase):
+    def setUp(self):
+        self.mount = dokan.Mount.__new__(dokan.Mount)
+        self.mount.target = Path("mount")
+        self.mount.options = SimpleNamespace(timeout=30000)
+        self.mount.attachment = {"volume": "test volume"}
+
+    def test_reads_metadata_on_a_fresh_handle_and_closes_each_attempt(self):
+        kernel = Mock()
+        kernel.CreateFileW.side_effect = [101, 102]
+
+        def info(handle, output):
+            if handle == 101:
+                C.set_last_error(87)
+                return False
+            C.cast(output, C.POINTER(dokan.ByHandle)).contents.attributes = 16
+            return True
+
+        kernel.GetFileInformationByHandle.side_effect = info
+        with (patch("loop.repository_staging._kernel", return_value=kernel),
+              patch.object(dokan.os, "readlink", return_value="test volume"),
+              patch.object(dokan.time, "sleep") as pause):
+            self.mount.wait_ready(Mock())
+        self.assertEqual(kernel.CloseHandle.call_args_list, [call(101), call(102)])
+        pause.assert_called_once()
+
+    def test_already_ready_mount_does_not_sleep(self):
+        with (patch.object(dokan, "_read_mount_root", return_value=16),
+              patch.object(dokan.os, "readlink", return_value="test volume"),
+              patch.object(dokan.time, "sleep") as pause):
+            self.mount.wait_ready(Mock())
+        pause.assert_not_called()
+
+    def test_cancellation_during_retry_keeps_the_original_error(self):
+        cancelled = dokan.W.Problem("cancelled", "fixture cancellation", 409)
+        validate = Mock(side_effect=[None, cancelled])
+        with (patch.object(dokan, "_read_mount_root", side_effect=C.WinError(87)) as probe,
+              patch.object(dokan.time, "sleep"),
+              self.assertRaises(dokan.W.Problem) as error):
+            self.mount.wait_ready(validate)
+        self.assertIs(error.exception, cancelled)
+        probe.assert_called_once_with(self.mount.target)
+
+    def test_deadline_and_unrelated_error_stop_the_wait(self):
+        for winerror, code in ((87, "project_mount_not_ready"), (5, "project_mount_unavailable")):
+            with (self.subTest(winerror=winerror),
+                  patch.object(dokan, "_read_mount_root", side_effect=C.WinError(winerror)) as probe,
+                  patch.object(dokan.time, "monotonic", side_effect=[10, 40]),
+                  patch.object(dokan.time, "sleep") as pause,
+                  self.assertRaises(dokan.W.Problem) as error):
+                self.mount.wait_ready(Mock())
+            self.assertEqual(error.exception.code, code)
+            probe.assert_called_once_with(self.mount.target)
+            pause.assert_not_called()
+
+    def test_successful_read_after_deadline_does_not_start_the_command(self):
+        with (patch.object(dokan, "_read_mount_root", return_value=16),
+              patch.object(dokan.time, "monotonic", side_effect=[10, 40]),
+              patch.object(dokan.os, "readlink") as readlink,
+              self.assertRaises(dokan.W.Problem) as error):
+            self.mount.wait_ready(Mock())
+        self.assertEqual(error.exception.code, "project_mount_not_ready")
+        readlink.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

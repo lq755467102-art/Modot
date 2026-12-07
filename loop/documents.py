@@ -2,6 +2,7 @@
 
 # 主要引用方包括 `projects.py` 和 `attachments.py`。
 
+from contextlib import ExitStack
 import ctypes
 import json
 import os
@@ -12,7 +13,7 @@ import sys
 import threading
 import uuid
 import time
-from . import workbench as W, projects
+from . import attachment_references, workbench as W, projects
 from .filelock import atomic_json
 
 FORMATS = {
@@ -58,6 +59,14 @@ def _memory_job(process):
     return (kernel, handle)
 
 
+def _result_directory(ident, item):
+    if attachment_references.is_reference(item):
+        from .attachments import import_directory
+
+        return import_directory(ident, item["id"])
+    return Path(item["path"])
+
+
 def start(ident, rid):
     item = projects.conversation(ident).get("attachments", {}).get(rid)
     if not item or item["permission"] != "read":
@@ -65,6 +74,10 @@ def start(ident, rid):
     file_format = FORMAT_BY_MIME.get(item["mime"])
     if not file_format:
         raise W.Problem("unsupported_document", "此资料没有可用的文档或表格解析器")
+    reference = attachment_references.is_reference(item)
+    if reference:
+        attachment_references.verify(item)
+    result_path = _result_directory(ident, item) / "parse-result.json"
     cancel(ident, rid)
     with _guard:
         if len(_jobs) >= 32:
@@ -95,7 +108,6 @@ def start(ident, rid):
     job = {"cancel": stopped, "process": None}
     key = (str(W.home().resolve()), ident, rid)
     root = Path(item["path"])
-    result_path = root / "parse-result.json"
 
     def publish(value):
         with W._lock:
@@ -139,18 +151,23 @@ def start(ident, rid):
                 terminal = {"state": "cancelled"}
                 return
             request = {
-                "path": str(W.file_path({"path": str(root)}, item["file"])),
                 "hash": item["hash"],
                 "format": file_format,
             }
             from . import parser_process
-            process = parser_process.start('document', request)
-            with _guard:
-                job["process"] = process
-            if stopped.is_set():
-                terminal = {"state": "cancelled"}
-                return
-            output, _ = process.communicate(json.dumps(request).encode(), timeout=8)
+            with ExitStack() as input_stack:
+                if reference or attachment_references.is_streamed_copy(item):
+                    source = input_stack.enter_context(parser_process.open_attachment(item))
+                    process = parser_process.start("document", request, readonly_input=source)
+                else:
+                    request["path"] = str(W.file_path({"path": str(root)}, item["file"]))
+                    process = parser_process.start("document", request)
+                with _guard:
+                    job["process"] = process
+                if stopped.is_set():
+                    terminal = {"state": "cancelled"}
+                    return
+                output, _ = process.communicate(timeout=8)
             if stopped.is_set():
                 terminal = {"state": "cancelled"}
             elif process.returncode or len(output) > 1024 * 1024:
@@ -250,7 +267,7 @@ def _table_rows(segments, sheets, locator):
 
 # `attachments.py` 或 `projects.py` 提供导入资料登记。
 # 部分解析可读已保留内容，每次读取先核对原件哈希，再用调用方提供的定位和偏移分页。
-def read(item, locator=None, offset=0):
+def read(ident, item, locator=None, offset=0):
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise W.Problem("invalid_cursor", "读取偏移无效")
     info = item.get("document", {})
@@ -260,15 +277,18 @@ def read(item, locator=None, offset=0):
             info.get("error") or "文档尚未解析完成，请查看状态或重试",
             409,
         )
-    root = Path(item["path"])
-    source = W.file_path({"path": str(root)}, item["file"])
-    if (
-        source.stat().st_size > 2 * 1024 * 1024
-        or W.digest(source.read_bytes()) != item["hash"]
-    ):
-        raise W.Problem("document_changed", "原件已变化，请重新导入", 409)
-    target = W.file_path({"path": str(root)}, "parse-result.json")
+    reference = attachment_references.is_reference(item)
+    if reference or attachment_references.is_streamed_copy(item):
+        attachment_references.verify(item)
+    else:
+        source = W.file_path({"path": item["path"]}, item["file"])
+        if (source.stat().st_size > 2 * 1024 * 1024
+                or W.digest(source.read_bytes()) != item["hash"]):
+            raise W.Problem("document_changed", "原件已变化，请重新导入", 409)
+    target = W.file_path({"path": str(_result_directory(ident, item))}, "parse-result.json")
     result = W.read(target)
+    if reference:
+        attachment_references.verify(item)
     if result.get("sourceHash") != item["hash"] or result.get("attempt") != info.get(
         "attempt"
     ):

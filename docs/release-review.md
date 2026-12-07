@@ -1,5 +1,12 @@
 # 公开预览版审查
 
+## Windows x64 预览 .23
+
+- 会话资料可保存独立副本。大附件的「另存原件」分块导出，校验完整文件的 SHA256；撤权后拒绝继续导出。[附件用例](../tools/test_local_attachment_references.py)
+- 代码工作间可使用本机 Atlas 索引，查看项目结构、边界和证据。[Atlas 用例](../tools/test_native_atlas_index.py)
+- 更新模型能力探测与会话参数。支持 Gemini 视频输入，以及通过配置的 Grok Imagine 生成图片与视频。[Gemini 用例](../tools/test_gemini_video.py) · [Grok 用例](../tools/test_grok_imagine.py)
+- 收敛旧聊天管理入口，持续委托使用原生单执行者流程，保留旧会话与旧任务的读取。
+
 ## Windows x64 预览 .22
 
 - 后台检查固定启动时的暂存版本。检查期间可继续编辑。迟到回执保留原版本，取消会清理本次检查的隔离目录和暂存。

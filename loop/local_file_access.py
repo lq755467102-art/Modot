@@ -90,8 +90,10 @@ def _directory(path, offset, stage, relative):
                 next=offset + _DIRECTORY_PAGE if len(names) > _DIRECTORY_PAGE else None)
 
 
-def _file(path, backing, offset, view, revision):
+def _file(path, backing, offset, view, revision, *, verify_opened=None):
     with backing.open('rb') as stream:
+        if verify_opened is not None:
+            verify_opened(stream)
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise W.Problem('invalid_local_path', '此位置不是普通文件。')
@@ -123,6 +125,8 @@ def _file(path, backing, offset, view, revision):
                 text = _text_page(stream, offset, text)
                 inspected = offset
                 result = dict(readKind='text', text=text, next=end if end < size else None)
+        if verify_opened is not None:
+            verify_opened(stream)
         if W.file_text_stamp(stream) != stamp:
             raise W.Problem('local_file_changed', '读取期间文件发生变化，请重新读取。', 409)
     return dict(result, ok=True, bytes=size, offset=offset, readBytes=count + inspected,

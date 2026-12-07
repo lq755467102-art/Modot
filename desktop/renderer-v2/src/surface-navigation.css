@@ -98,8 +98,7 @@
   .surface-navigation button[aria-current] { background:Highlight; color:HighlightText; }
 }
 
-/* Original renderer/index.html is the restored page's structure and style source.
-   These rules only connect managed islands and the already implemented drawers. */
+/* Chat layout and dock-specific overrides. Keep the timeline and composer geometry aligned. */
 .restored-legacy,.legacy-original-page,.legacy-original-page > .app { height:100%;min-height:0; }
 .restored-legacy .legacy-review-slot { display:contents; }
 .restored-legacy .agent-dialogue { padding:0;margin:0; }
@@ -231,6 +230,15 @@
 }
 .restored-legacy .composer-model-popover header {display:grid;gap:2px;padding:3px 6px 5px;}
 .restored-legacy .composer-model-popover small {color:var(--dim);}
+.restored-legacy .composer-model-capabilities {
+  display:grid;gap:5px;padding:6px;border-block-start:1px solid var(--app-divider);
+}
+.restored-legacy .composer-model-capabilities dl {
+  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 12px;margin:0;font-size:12px;
+}
+.restored-legacy .composer-model-capabilities dd {margin:0;font-variant-numeric:tabular-nums;text-align:end;}
+.restored-legacy .composer-model-capabilities label {display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.restored-legacy .composer-model-capabilities button {justify-content:flex-start;}
 .restored-legacy .composer-model-popover p {margin:0;padding-inline:6px;overflow-wrap:anywhere;}
 .restored-legacy .composer-model-options {display:grid;gap:2px;}
 .restored-legacy .composer-model-options button {display:grid;justify-items:start;justify-content:stretch;text-align:start;gap:2px;}
@@ -386,8 +394,6 @@
 .management-page-heading nav {display:flex;gap:6px;}
 .management-page-heading button {font:inherit;background:transparent;color:var(--dim);border:0;border-radius:6px;padding:7px 12px;}
 .management-page-heading button[aria-pressed=true] {color:var(--ink);background:var(--line);}
-.embedded-management {display:flex;flex-direction:column;flex:1;min-height:0;padding:14px 22px 18px;}
-.embedded-management .legacy-management-region {min-width:0;}
 .plugin-page-content {flex:1;min-height:0;overflow:auto;padding:20px 26px;}
 .skills-page-content {flex:1;min-height:0;display:flex;}
 .plugin-page-content .plugin-management {max-width:1100px;margin:0 auto;}

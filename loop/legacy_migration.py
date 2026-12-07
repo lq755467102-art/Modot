@@ -43,7 +43,7 @@ INVENTORY = [
         id="skills",
         name="技能安装、移除与外部工具清单",
         state="compatibility_retained",
-        entry="兼容管理：装了什么",
+        entry="插件 → 应用与工具 → 技能导入与外部工具",
         legacyWrites=True,
         paths=["/api/skills/"],
     ),

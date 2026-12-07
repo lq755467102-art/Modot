@@ -19,7 +19,8 @@
     GET  /api/state                     档位、每轮字符、预算、带了哪几层
     GET  /api/sessions?limit=50         会话列表（按修改时间倒序）
     GET  /api/sessions/<id>/events?after=N   增量事件（N 之后的部分）
-    POST /api/sessions                  {"task": "..."} → {"session": "app-..."}
+    POST /api/v2/conversations/threads  创建现行会话
+    POST /api/v2/conversations/threads/<id>/send   发起或续接 L0
     POST /api/sessions/<id>/stop        请求暂停（写 control.json）
     GET  /api/sessions/<id>/summary     这一轮的索引（如果写过）
     POST /api/mode                      {"mode": "lean", "confirm": false}
@@ -72,17 +73,18 @@ from loop import isolate as ISO
 from loop import operations as OPS
 from loop.core_runtime import command as core_command
 from loop.filelock import atomic_json, FileLock
+from loop.legacy_job_archive import LegacyJobArchive
 from loop.session import fmt_event      # noqa: E402
 
 INSTANCE_ID = uuid.uuid4().hex
 RUNS = ROOT / "runs"
 JOBS = RUNS / "jobs"
+SKILL_ARCHIVE_LIMIT = 30 * 1024 * 1024
+SKILL_ARCHIVE_JSON_LIMIT = 4 * ((SKILL_ARCHIVE_LIMIT + 2) // 3) + 4096
+SKILL_INSTALL_ROUTE = "/api/v2/skills/install"
+SKILL_REMOVE_ROUTE = "/api/v2/skills/remove"
 
 
-# ── 任务委托（`job.py` 那一套，2026-10-29 文档《前端接什么》）────────────────
-# ★ 原则照文档：**前端只读 JSON，不解析命令行的 stdout**。
-#   索引 `jobs-index.jsonl` 是缓存（`job.py index` 能重建），
-#   单个 job 的 `verdict.json` 才是裁定的真源 —— 列表里以它覆盖索引。
 def _read_json(p, default=None):
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -90,208 +92,46 @@ def _read_json(p, default=None):
         return default
 
 
-def _managed_job(directory, metadata=None):
-    metadata = _read_json(directory / "job.json", {}) if metadata is None else metadata
-    return bool((metadata or {}).get("managedConversation") or (directory / "delegation.json").exists())
+def _job_archive():
+    return LegacyJobArchive(RUNS, JOBS)
 
 
-def _jobs_index():
-    # 索引只是缓存；job 目录才是事实。新建但未裁定的 L4 也必须立即可见。
-    rows = {}
-    idx = RUNS / "jobs-index.jsonl"
-    if idx.exists():
-        for line in idx.read_text(encoding="utf-8").splitlines():
-            try:
-                r = json.loads(line)
-                if r.get("id"):
-                    rows[r["id"]] = r
-            except Exception:
-                pass
-    try:
-        dirs = [d for d in JOBS.iterdir() if d.is_dir()]
-    except OSError:
-        dirs = []
-    for d in dirs:
-        meta = _read_json(d / "job.json", {}) or {}
-        if _managed_job(d, meta):
-            rows.pop(d.name, None)
-            continue
-        summary = _read_json(d / "summary.json", {}) or {}
-        task = ""
-        try:
-            task = (d / "task.md").read_text(encoding="utf-8").strip().splitlines()[0][:100]
-        except OSError:
-            pass
-        r = dict(rows.get(d.name) or {})
-        r.update({"id": d.name, "task": task or r.get("task") or d.name,
-                  "crew": meta.get("crew") or summary.get("crew") or r.get("crew") or "",
-                  "rounds": summary.get("n_rounds") or len(summary.get("rounds") or []),
-                  "max_rounds": meta.get("max_rounds") or summary.get("max_rounds") or 0,
-                  "phase": _job_phase(d.name)})
-        last = (summary.get("rounds") or [None])[-1]
-        if isinstance(last, dict) and isinstance(last.get("contract"), dict):
-            c = last["contract"]
-            r["passed"] = c.get("passed") if c.get("passed") is not None else c.get("n_passed")
-            r["total"] = c.get("total") if c.get("total") is not None else c.get("n_total")
-        vd = _read_json(d / "verdict.json")
-        if vd:
-            r["verdict"] = vd.get("verdict") or ""
-            r["reason"] = vd.get("reason") or ""
-            r["verdict_at"] = vd.get("at") or ""
-            r["stop"] = vd.get("stop") or ""
-        else:
-            r.pop("verdict", None)
-        r["pending"] = not bool(r.get("verdict"))
-        rows[d.name] = r
-    return {"jobs": sorted(rows.values(),
-                           key=lambda r: r.get("verdict_at") or r.get("id") or "", reverse=True)}
-
-
-def _job_active_round(d: Path) -> int:
-    """这个委托现在正在写哪一轮。0 = 没有在执行的轮次。
-
-    ★ 不从 summary.json 猜：它只在**一轮结束后**重写，所以运行中的那一轮
-      永远不在里面。这里看每轮自己的 session.json —— 它就是那一轮的实时状态。
-    """
-    best = 0
-    for p in d.glob("r[0-9]*"):
-        if not p.is_dir():
-            continue
-        try:
-            n = int(re.sub(r"\D", "", p.name))
-        except ValueError:
-            continue
-        s = _read_json(p / "session.json", {}) or {}
-        if str(s.get("status") or "") == "running":
-            best = max(best, n)
-    return best
-
-
-def _job_watch(jid: str, limit: int = 5) -> list:
-    """这个委托最近被观察哨记到的争用（只读 `runs/watch.jsonl` 的尾巴）。
-
-    ★ 为什么读文件而不问哨兵：哨兵是旁路线程，重启就没了。
-      而"谁和谁撞过"是**历史事实**，事实留在盘上比留在内存里可靠。
-    """
-    p = RUNS / "watch.jsonl"
-    out = []
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]
-    except OSError:
-        return out
-    for ln in reversed(lines):
-        try:
-            r = json.loads(ln)
-        except Exception:
-            continue
-        if jid in (r.get("jobs") or []):
-            _jobs = r.get("jobs") or []
-            out.append({"at": r.get("at"), "path": r.get("path"),
-                        "jobs": _jobs,
-                        # ★ 界面上"争用：自己 / 对方"读起来像在跟自己撞 ——
-                        #   这里替它分好：`others` 才是人想看的那个名字。
-                        "others": [x for x in _jobs if x != jid],
-                        "delivered": r.get("delivered") or []})
-        if len(out) >= limit:
-            break
-    return out
-
-
-# 把任务配置和已记录的轮次状态合为宿主概览。
-def _job_overview(jid):
-    d = JOBS / jid
-    if not d.is_dir():
-        return {"error": "没有这个委托"}
-    return {"id": jid,
-            "job": _read_json(d / "job.json", {}),
-            "summary": _read_json(d / "summary.json", {}),
-            "phase": _job_phase(jid),
-            "active_round": _job_active_round(d),
-            "watch": _job_watch(jid),
-            "verdict": _read_json(d / "verdict.json")}
-
-
-def _read_text(p: Path, limit: int = 80000) -> str:
-    try:
-        s = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    # 截断必须说明：人看到"正文到一半没了"会以为模型没写完。
-    if len(s) > limit:
-        return s[:limit] + "\n\n…（正文过长，界面只显示前 %d 字符；全文在 %s）" % (limit, p)
-    return s
-
-
-# 用原任务及轮次号从已保存目录定位轮次。
-def _job_round(jid, n):
-    d = JOBS / jid / ("r%d" % n)
-    return {"memo": _read_json(d / "memo.json"),
-            "tester": _read_json(d / "benni-record.json"),
-            "changes": _read_json(d / "changes.json"),
-            "summary": _read_json(d / "summary.json"),
-            "session": _read_json(d / "session.json"),
-            # ★ 正文和测试者全文（2026-11-01）：任务页以前只给「成功/失败 + 契约 n/m」，
-            #   人看不到这一轮到底写了什么、测了什么。正文必须能从接口读到，
-            #   前端才能把它按轮次放进主内容区，而不是让人去 runs/ 里翻文件。
-            "out": _read_text(d / "out.md"),
-            "tester_md": _read_text(d / "benni-model.md", 40000)}
+def _jobs_index(*, workspace=None):
+    return _job_archive().index(workspace=workspace)
 
 
 def _job_round_events(jid, n, after=0, offset=0, limit=0):
-    """一轮的实时事件（给「正文里逐轮展开」用，不是命令行的 stdout）。
-
-    ★ 只做转述，不在这里解释：`line` 由 `fmt_event` 统一生成，
-      前端用它做工具行；正文/思考仍读 `text` 原文。
-    ★ `after` 是增量游标。一轮 events.jsonl 可以上千条，不能每秒整份重传。
-    ★ `offset/limit` 是分页（2026-11-01 读协议）：`events` 就是 items，
-      另给 `total` 和 `next_offset`（null = 没有了）。limit=0 保持旧行为：全给。
-    """
-    d = JOBS / jid / ("r%d" % n)
-    rows = _events(d, max(0, int(after or 0)))
-    # ★ 只给界面需要的字段：工具事件里带着完整 args/out，一轮能有几百 KB。
-    #   正文流要的是「做了什么、成功没有」，不是把原始 JSON 再搬一遍。
-    keep = ("seq", "t", "act", "kind", "role", "turn", "text", "tool",
-            "summary", "ok", "reason", "status", "why", "note", "running",
-            "changed", "added", "removed", "scanned", "count", "verdict")
-    slim = []
-    for r in rows:
-        row = {k: r.get(k) for k in keep if k in r}
-        if isinstance(row.get("text"), str):
-            row["text"] = row["text"][:8000]
-        slim.append(row)
-    s = _read_json(d / "session.json", {}) or {}
-    last = max([int(after or 0)] + [int(r.get("seq") or 0) for r in rows])
-    total = len(slim)
-    nxt = None
-    if limit and int(limit) > 0:
-        from loop.paged import page
-        pg = page(slim, offset=offset, limit=limit, max_limit=200)
-        slim = pg["items"]
-        nxt = pg["next_offset"]
-    return {"round": n, "events": slim, "after": last,
-            "total": total, "offset": int(offset or 0), "next_offset": nxt,
-            "status": s.get("status") or "", "turns": s.get("turns") or 0,
-            "why": s.get("why") or ""}
+    return _job_archive().round_events(jid, n, after, offset, limit, read_events=_events)
 
 
-# 读回任务验收约定、锁定及判定结果，供旧管理面查看。
-def _job_contract(jid):
-    d = JOBS / jid / "contract"
-
-    def _mt(p):
+def _job_history_response(path, query):
+    """Resolve retired task history routes after the caller authenticates the request."""
+    if path == "/api/jobs":
+        return 200, _jobs_index()
+    archive = _job_archive()
+    job_id = re.match(r"/api/jobs/([A-Za-z0-9._-]+)(?:/|$)", path)
+    if job_id and (job_id[1] in {".", ".."} or archive.managed(JOBS / job_id[1])):
+        return 404, {"code": "not_found", "error": "没有这个旧任务"}
+    overview = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)", path)
+    if overview:
+        return 200, archive.overview(overview.group(1))
+    round_events = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/round/(\d+)/events", path)
+    if round_events:
         try:
-            return p.stat().st_mtime
-        except Exception:
-            return 0
-    # ★ 过期的检查比没有更坏（文档第 6 节）：契约 amend 之后，
-    #   probe/crosscheck 说的是**旧题目**，要标"已过期"，别当有效。
-    stale = _mt(d / "done.json") > max(_mt(d / "probe.json"),
-                                       _mt(d / "crosscheck.json"))
-    return {"done": _read_json(d / "done.json"),
-            "lock": _read_json(d / "done.lock"),
-            "probe": _read_json(d / "probe.json"),
-            "crosscheck": _read_json(d / "crosscheck.json"),
-            "stale": stale}
+            after = int((query.get("after") or ["0"])[0])
+            off = int((query.get("offset") or ["0"])[0])
+            lim = int((query.get("limit") or ["0"])[0])
+        except ValueError:
+            return 400, {"error": "after / offset / limit 必须是整数"}
+        return 200, _job_round_events(round_events.group(1), int(round_events.group(2)), after, offset=off, limit=lim)
+    round_detail = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/round/(\d+)", path)
+    if round_detail:
+        return 200, archive.round_detail(round_detail.group(1), int(round_detail.group(2)))
+    contract = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/contract", path)
+    if contract:
+        return 200, archive.contract(contract.group(1))
+    return None
+
 
 _WT_LOCK = RUNS / "watchtower.pid"
 _WT_ON = False
@@ -369,25 +209,6 @@ def _gflow_config_save(body: dict) -> tuple[int, dict]:
     except OSError as e:
         return 500, {"error": "写不进去：%s" % e}
     return 200, {"ok": True, "note": "模板已保存（harness/gitflow.json）"}
-
-
-def _job_phase(jid: str) -> str:
-    d = JOBS / jid
-    recovered = RT.status(d)
-    if recovered["active"]:
-        return "recovering" if recovered["state"] == "unknown" else recovered.get("phase", "running")
-    if recovered["state"] == "unknown":
-        return "interrupted"
-    if not (d / "contract" / "done.json").exists():
-        return "draft_failed" if (d / "plan.log").exists() else "new"
-    if not (d / "contract" / "done.lock").exists():
-        return "awaiting_lock"
-    if (d / "verdict.json").exists():
-        return "judged"
-    summary = _read_json(d / "summary.json", {}) or {}
-    if summary.get("stop"):
-        return "stopped"
-    return "ready"
 
 
 # ★ 门禁级别是**进程级配置**，不是每请求参数。改它要重启服务 ——
@@ -1292,17 +1113,26 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 return error.status, {"error":error.message,"code":error.code}
         checkpoint = workbench.read(d / 'session.json')
         saved = execution_policy.checkpoint_config(d, checkpoint)
-        native_message = bool(user_input and text.strip() and crew == 'l0' and execution_config
-                              and execution_config.get('purpose') == 'execute')
         config = execution_config or {}
-        managed_delegation = crew == 'l4' and config.get('crew') == crew and config.get('delegationId')
-        if (crew != 'l0' and not managed_delegation
+        drafting = execution_policy.delegation_draft(config)
+        jid = config.get('delegationId')
+        native_message = bool(user_input and text.strip() and crew == 'l0' and execution_config)
+        if (crew != 'l0'
                 or config.get('crew', crew) != crew
                 or execution_policy.retired_checkpoint(saved) and not native_message):
             return 409, {"error": "旧运行已退役，请发送新的 L0 任务", "code": "execution_retired"}
-        if saved.get('crew') == 'l4' and not (managed_delegation or native_message):
-            return 409, {"error": "请在会话的持续委托面板继续", "code": "delegation_required"}
-        fresh_native = native_message and (scheduled_start or execution_policy.legacy_checkpoint(saved))
+        delegated_input = None
+        if jid:
+            from loop import delegations
+            material = delegations.controller_material(text, jid)
+            if not delegations.controller_owns(jid) or not material:
+                return 409, {"error": "请在会话的持续委托面板继续", "code": "delegation_required"}
+            same = execution_policy.same_delegation(saved, jid, material["contract"]["version"])
+            delegated_input = ("answer" if delegations.controller_answer() else "resume") if same else "new"
+        fresh_native = native_message and (
+            scheduled_start or execution_policy.legacy_checkpoint(saved) or delegated_input == "new")
+        changing_purpose = (drafting != execution_policy.delegation_draft(saved)
+                            or jid != saved.get('delegationId'))
         from contextlib import ExitStack
         from loop.code_service import reconcile_interrupted_writes, selected_write_paths
         targets = [workbench.recorded_directory(d,sys.modules[__name__])] + selected_write_paths(d.name)
@@ -1320,22 +1150,23 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 from loop import projects, permissions
                 original = text if user_input else None
                 display = None
-                if crew == 'l4':
-                    from loop import delegations
+                if jid:
                     display = delegations.controller_display()
                     if display is not None:
                         original = delegations.controller_answer()
                 launch_intent = permissions.launch_intent(d, original)
+                if delegated_input:
+                    launch_intent["HARNESS_TASK_INPUT_KIND"] = delegated_input
                 if github_context:
                     launch_intent["HARNESS_GITHUB_WORKROOM_PAGE"] = json.dumps(github_context, ensure_ascii=False)
                 if scheduled_start:
                     launch_intent["HARNESS_SCHEDULE_NEW_TASK"] = "1"
                 kind = None
-                if steering and not fresh_native:
+                if steering and not (fresh_native or changing_purpose):
                     _write_interrupt(d, text)
                 if display is None and user_input:
                     from loop.task_input import classify, split_answer
-                    kind = 'new' if fresh_native else classify(text, checkpoint, steering=steering)
+                    kind = 'new' if fresh_native or changing_purpose else classify(text, checkpoint, steering=steering)
                     launch_intent["HARNESS_TASK_INPUT_KIND"] = kind
                 if worker_wake is not None:
                     launch_intent['HARNESS_TASK_INPUT_KIND']='resume'
@@ -1528,7 +1359,7 @@ class H(BaseHTTPRequestHandler):
             "auth": True}, 401)
 
     # 返回 HTTP 响应前先更新已登记的人工动作和操作回执。
-    def _json(self, obj, code: int = 200):
+    def _record_response_receipts(self, obj, code):
         human_id = getattr(self,"_human_action_id",None)
         if human_id:
             from loop import human_actions
@@ -1544,6 +1375,10 @@ class H(BaseHTTPRequestHandler):
             obj = dict(obj, request_id=request_id)
             OPS.finish(ROOT, request_id, code, obj, "unknown" if code == 202 and obj.get("state") == "unknown" else None)
             self._operation_id = None
+        return obj, code
+
+    def _json(self, obj, code: int = 200):
+        obj, code = self._record_response_receipts(obj, code)
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1577,111 +1412,161 @@ class H(BaseHTTPRequestHandler):
             if not self._authed():
                 return self._deny()
 
+        managed_skills = path == "/api/v2/skills" or path.startswith("/api/v2/skills/")
+        managed_tools = path == "/api/v2/external-tools" or path.startswith("/api/v2/external-tools/")
+        if managed_skills:
+            path = "/api/skills" + path[len("/api/v2/skills"):]
+        elif managed_tools:
+            path = "/api/mcp" + path[len("/api/v2/external-tools"):]
+
         if path.startswith("/api/v2/"):
             from loop import workbench
             code, result = workbench.handle("GET", path, q, {}, sys.modules[__name__])
             return self._json(result, code)
 
         if path.startswith("/api/operations/"):
-            ident = path.rsplit("/", 1)[-1]
-            operation = OPS.get(ROOT, ident)
-            return self._json({"operation": operation}, 200 if operation else 404)
+            return self._get_operation_receipt(path)
 
-        # ── 任务委托（job.py 那一套）──
-        if path == "/api/jobs":
-            return self._json(_jobs_index())
+        if path == "/api/jobs" or path.startswith("/api/jobs/"):
+            response = _job_history_response(path, q)
+            if response is not None:
+                code, result = response
+                return self._json(result, code)
         if path == "/api/gflow/config":
             return self._json(_gflow_config())
-        archive = re.match(r"/api/jobs/([A-Za-z0-9._-]+)(?:/|$)", path)
-        if archive and (archive[1] in {".", ".."} or _managed_job(JOBS / archive[1])):
-            return self._json({"code": "not_found", "error": "没有这个旧任务"}, 404)
-        _mj = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)", path)
-        if _mj:
-            return self._json(_job_overview(_mj.group(1)))
-        _mje = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/round/(\d+)/events", path)
-        if _mje:
-            try:
-                after = int((q.get("after") or ["0"])[0])
-                off = int((q.get("offset") or ["0"])[0])
-                lim = int((q.get("limit") or ["0"])[0])
-            except ValueError:
-                return self._json({"error": "after / offset / limit 必须是整数"}, 400)
-            return self._json(_job_round_events(_mje.group(1), int(_mje.group(2)),
-                                                after, offset=off, limit=lim))
-        _mjr = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/round/(\d+)", path)
-        if _mjr:
-            return self._json(_job_round(_mjr.group(1), int(_mjr.group(2))))
-        _mjc = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/contract", path)
-        if _mjc:
-            return self._json(_job_contract(_mjc.group(1)))
 
         if path == "/api/models":
-            # ★ 模型档案（2026-10-26）：界面上那两个下拉的数据源。
-            #   回的是「有哪些档案 + 现在自我/本我各用哪一份 + 是不是被环境变量盖了」。
-            #   key 只给掩码 —— 同一个理由：这个响应会被截图。
-            from loop import models as _MD
-            return self._json(_MD.public())
+            return self._get_model_profiles()
 
         if path == "/api/context":
-            # ★ 上下文构成（2026-10-27）：**只读会话里那份快照**，不现算。
-            #   现算等于第二套口径 —— 注入了没有、工具死了几个、MCP 连上没有，
-            #   都要重新判断一遍，而只要有一处不同，面板显示的就不是真正发出去的那份。
-            #   快照由 `loop` 在调模型之前写（`runs/<会话>/context.json`）。
-            from loop import context as _CTX
-            _sid = (q.get("session") or [""])[0]
-            _base = ROOT / "runs"
-            if _sid:
-                # 会话 id 只当目录名用：不许带路径分隔符（否则顺着 `../` 读别处）
-                if "/" in _sid or "\\" in _sid or ".." in _sid:
-                    return self._json({"ok": False, "why": "会话 id 不合法"}, 400)
-                # ★ 两种落法都要试：`runs/<id>` 和 `runs/sessions/<id>`。
-                #   只认第一种的话，命令行跑的会话在界面上永远"没有上下文" ——
-                #   而它明明是有的，只是我们找错了地方。
-                _d = _base / _sid
-                if not _d.is_dir():
-                    _alt = _base / "sessions" / _sid
-                    if _alt.is_dir():
-                        _d = _alt
-            else:
-                # 没给就取最近一次真跑过的（按 context.json 的修改时间）。
-                # ★ 会话有两种落法：`runs/<id>`（界面起的）和 `runs/sessions/<id>`
-                #   （命令行走的）。只扫一层就永远看不到另一种 —— 这个错今天已经在
-                #   备份清单和这里各出现一次，所以按"两层都扫"写，不按名字猜。
-                _cands = []
-                for _b in (_base, _base / "sessions"):
-                    try:
-                        _items = list(_b.iterdir())
-                    except OSError:
-                        continue
-                    for _x in _items:
-                        if _x.is_dir() and not _x.name.startswith("_") \
-                                and (_x / "context.json").exists():
-                            _cands.append((_x.stat().st_mtime, _x))
-                _d = sorted(_cands)[-1][1] if _cands else None
-            if _d is None:
-                return self._json({"ok": False, "why": "还没有会话跑过，暂时没有上下文可看"})
-            _out = _CTX.read(_d)
-            _out["session"] = _d.name
-            return self._json(_out)
+            return self._get_context_snapshot(q)
 
-        if path == "/api/skills":
-            # 技能清单（名字 + 一句用途 + 从哪来的）。正文不在这里 ——
-            # 列表要给界面用，正文是模型按需 load_skill 取的。
-            from loop import skills as _SK
-            items = _SK.scan(ROOT)
-            return self._json({"ok": True, "skills": items,
-                               "roots": [{"level": lv, "dir": str(p)}
-                                         for lv, p in _SK.roots(ROOT)]})
+        if path == "/api/skills" or path.startswith("/api/skills/"):
+            return self._get_skill_catalog(path, q, managed_skills)
 
-        if path.startswith("/api/skills/") and path != "/api/skills":
-            # 看某个技能的正文（面板里点「看正文」用）。
-            # ★ 只回这一个技能的，不顺手把全部正文都塞回来 —— 列表要轻。
-            from loop import skills as _SK
-            nm = urllib.parse.unquote(path[len("/api/skills/"):].strip("/"))
-            out = _SK.load(nm, ROOT, model=False)
-            return self._json(out, 200 if out.get("ok") else 404)
+        if path == "/api/sessions" or path.startswith("/api/sessions/"):
+            return self._get_session_history(path, q)
 
-        if path.startswith("/api/sessions/") and "/diff/" in path:
+        if path == "/api/commands" or path.startswith("/api/commands/"):
+            return self._get_slash_command(path)
+
+        if path == "/api/mcp" or (path.startswith("/api/mcp/") and path.endswith("/probe")):
+            return self._get_external_tools(path, managed_tools)
+
+        if path == "/api/health":
+            return self._get_health(q)
+        if path == "/api/state":
+            return self._json(_state())
+        if path == "/api/probe":
+            return self._get_judge_probe(q)
+
+        if path == "/api/memory":
+            return self._get_legacy_memory()
+        if path == "/api/grants":
+            return self._get_grants()
+
+        if path == "/api/facts":
+            return self._get_legacy_facts(u.query)
+
+        if path == "/api/habits":
+            return self._get_legacy_habits()
+        if path == "/api/config":
+            return self._get_global_config()
+        return self._json({"error": "没有这个接口"}, 404)
+
+    def _get_health(self, q):
+        # ★ 不带 full 的 health **只回"我在跑"**（2026-10-26 加鉴权时收窄的）：
+        #   它是唯一免钥匙的接口，所以不能顺带把路径、数据根、目录结构一起吐出来 ——
+        #   那等于用"要不要鉴权"换来一份侦察情报。
+        if "full" not in q:
+            return self._json({"ok": True, "time": int(time.time()), "auth": True})
+        # ★ 带 full 才给两个根：打包后"写不进数据目录"是第一种故障，
+        #   而它表现成"保存失败""会话列表空"，从界面完全看不出是路径问题。
+        return self._json({"ok": True, "time": int(time.time()),
+                           "paths": P.describe(), "instance": INSTANCE_ID,
+                           "protocol": PROTOCOL.PROTOCOL_VERSION,
+                           "agentFirstClient":2,
+                           "dataFormat": __import__("loop.legacy_migration",fromlist=["format_state"]).format_state(),
+                           "features": PROTOCOL.FEATURES,
+                           "isolation": {"required": bool(ISO._cfg().get("require_container")),
+                                         "scope": "per-command; Python/MCP may be ineligible"}})
+
+    def _get_judge_probe(self, q):
+        # 判据体检：造一个"什么都没做"的世界，看判据还绿不绿。
+        # 同步跑（每条判据 4 次、单次上限 45 秒），整体封顶 240 秒 ——
+        # 超过就报"太慢"，不能把界面卡死。
+        _sid = (q.get("id") or [""])[0]
+        _args = core_command("probe_judge.py", "--json")
+        if _sid:
+            _args += ["--dir", str(RUNS / _sid)]
+        try:
+            _pr = subprocess.run(_args, cwd=str(APP), capture_output=True,
+                                 timeout=240,
+                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            _txt = (_pr.stdout or b"").decode("utf-8", "replace").strip()
+            _obj = json.loads(_txt) if _txt.startswith("{") else {
+                "error": "体检没输出", "raw": _txt[:300],
+                "err": (_pr.stderr or b"").decode("utf-8", "replace")[:300]}
+        except subprocess.TimeoutExpired:
+            _obj = {"error": "体检超过 240 秒，这条判据太慢了"}
+        except Exception as e:
+            _obj = {"error": "%s: %s" % (type(e).__name__, e)}
+        return self._json(_obj)
+
+    def _post_diagnostics(self, body):
+        # ★ 打一个诊断包（2026-10-26）。为什么要有这个接口，而不只是命令行：
+        #   出问题时人正在看这一页，让他去开终端、找路径、记得加 --no-logs，
+        #   等于把「自救」变成一道考试。这里只做一件事：**按默认参数打一个包，返回路径**。
+        #   ★ 它不收任何路径参数 —— 收路径就等于开一个"把任意文件打进包里"的输入框。
+        from loop import diagnose as _Dg
+        _r = _Dg.build(with_logs=bool(body.get("logs", True)),
+                       keep_dir=bool(body.get("dir", False)))
+        return self._json(_r)
+
+    def _get_context_snapshot(self, q):
+        # ★ 上下文构成（2026-10-27）：**只读会话里那份快照**，不现算。
+        #   现算等于第二套口径 —— 注入了没有、工具死了几个、MCP 连上没有，
+        #   都要重新判断一遍，而只要有一处不同，面板显示的就不是真正发出去的那份。
+        #   快照由 `loop` 在调模型之前写（`runs/<会话>/context.json`）。
+        from loop import context as _CTX
+        _sid = (q.get("session") or [""])[0]
+        _base = ROOT / "runs"
+        if _sid:
+            # 会话 id 只当目录名用：不许带路径分隔符（否则顺着 `../` 读别处）
+            if "/" in _sid or "\\" in _sid or ".." in _sid:
+                return self._json({"ok": False, "why": "会话 id 不合法"}, 400)
+            # ★ 两种落法都要试：`runs/<id>` 和 `runs/sessions/<id>`。
+            #   只认第一种的话，命令行跑的会话在界面上永远"没有上下文" ——
+            #   而它明明是有的，只是我们找错了地方。
+            _d = _base / _sid
+            if not _d.is_dir():
+                _alt = _base / "sessions" / _sid
+                if _alt.is_dir():
+                    _d = _alt
+        else:
+            # 没给就取最近一次真跑过的（按会话目录的修改时间）。
+            # ★ 会话有两种落法：`runs/<id>`（界面起的）和 `runs/sessions/<id>`
+            #   （命令行走的）。只扫一层就永远看不到另一种 —— 这个错今天已经在
+            #   备份清单和这里各出现一次，所以按"两层都扫"写，不按名字猜。
+            _cands = []
+            for _b in (_base, _base / "sessions"):
+                try:
+                    _items = list(_b.iterdir())
+                except OSError:
+                    continue
+                for _x in _items:
+                    if _x.is_dir() and not _x.name.startswith("_") \
+                            and (_x / "context.json").exists():
+                        _cands.append((_x.stat().st_mtime, _x))
+            _d = sorted(_cands)[-1][1] if _cands else None
+        if _d is None:
+            return self._json({"ok": False, "why": "还没有会话跑过，暂时没有上下文可看"})
+        _out = _CTX.read(_d)
+        _out["session"] = _d.name
+        return self._json(_out)
+
+    def _get_session_history(self, path, q):
+        if "/diff/" in path:
             # 读一次改动的 diff 全文（界面上点开那一行时拉取）。
             # ★ 全文不进事件流：一条 400 行的 diff 足以让 events.jsonl 涨几 MB，
             #   而人只在点开时才需要它。
@@ -1698,20 +1583,145 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": True, "text": d.read_text(
                 encoding="utf-8", errors="replace")})
 
-        if path == "/api/commands":
-            # 斜杠命令清单（名字 + 一句说明 + 参数提示）。
-            # ★ 正文不在这里：列表要轻，正文只在真要用时取。
-            from loop import commands as _CMD
-            return self._json({"ok": True, "commands": _CMD.scan(ROOT),
+        if path == "/api/sessions":
+            try:
+                lim = max(1, min(int((q.get("limit") or ["50"])[0]), 200))
+            except ValueError:
+                lim = 50
+            return self._json({"sessions": _sessions(lim)})
+
+        rest = path[len("/api/sessions/"):].split("/")
+        d = _resolve_sid(rest[0])
+        if d is None:
+            return self._json({"error": "没有这个会话"}, 404)
+        if len(rest) == 2 and rest[1] == "runtime":
+            runtime = RT.status(d)
+            return self._json({"id": d.name, "running": _active_proc(d) is not None,
+                "runtime": runtime, "status": "unknown" if runtime['state']=='unknown' else _tail_status(d/'events.jsonl'),
+                "pending_unknown": (d/PENDING_CLAIMED).exists() and not (d/PENDING_RESULT).exists()})
+        from loop import workbench
+        if workbench.registry()["threads"].get(d.resolve().name, {}).get("projectless"):
+            return self._json({"error": "此会话请从工作台读取记录", "code": "use_workbench"}, 404)
+        if len(rest) == 2 and rest[1] == "events":
+            try:
+                after = int((q.get("after") or ["0"])[0])
+            except ValueError:
+                after = 0
+            try:
+                limit=max(0,min(1000,int((q.get("limit") or ["0"])[0])))
+            except ValueError:
+                return self._json({"error":"Invalid event limit"},400)
+            rows=_events(d,after,limit+1 if limit else 0)
+            more=bool(limit and len(rows)>limit)
+            if more: rows=rows[:limit]
+            return self._json({"events":rows,"has_more":more,
+                               "next_after":max((r.get("seq",0) for r in rows),default=after)})
+        if len(rest) == 2 and rest[1] == "summary":
+            p = d / "summary.json"
+            if not p.exists():
+                return self._json({"error": "这一轮还没写索引"}, 404)
+            return self._json(json.loads(p.read_text(encoding="utf-8")))
+        if len(rest) == 2 and rest[1] == "live":
+            # 思考草稿 + 正文流**一次给**（2026-10-27 前端优化）：
+            #   原来前端每 120ms 发两个请求，跑起来就是 16 次/秒；
+            #   合一个接口，一次拿两样。
+            # ★ 而且**不截尾**（用户：不要在读取和输出上做限制）——
+            #   原来 stream 只给末尾 4000 字，长回复的开头会在界面上直接消失。
+            def _rd(name):
+                p = d / name
+                return (p.read_text(encoding="utf-8", errors="replace")
+                        if p.exists() else "")
+            return self._json({"think": _rd("think.txt"),
+                               "stream": _rd("stream.txt")})
+        if len(rest) == 2 and rest[1] == "stream":
+            # 正在生成的正文（流式打字用）。和 think 同理：
+            # 事件要整轮结束才写，靠这个文件才能边生成边出字。
+            p = d / "stream.txt"
+            if not p.exists():
+                return self._json({"text": ""})
+            return self._json(
+                {"text": p.read_text(encoding="utf-8", errors="replace")})
+        if len(rest) == 2 and rest[1] == "think":
+            # ★ 正在进行的思考（实时草稿）。llm 事件要整轮结束才写，
+            #   这个文件是"边想边落盘"，界面靠它让人看见过程。
+            p = d / "think.txt"
+            if not p.exists():
+                return self._json({"text": ""})
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            return self._json({"text": txt})
+        # ── 子 agent 的过程（2026-10-26）──
+        #    /api/sessions/<id>/sub/<n>          元信息 + 结论全文
+        #    /api/sessions/<id>/sub/<n>/events   它自己的过程流
+        #   ★ 为什么单独开一个接口、而不是把子事件塞进父的 events.jsonl：
+        #     父流里放的是"结论"和"派了谁"，子流里是"它翻了哪些文件"。
+        #     混在一起，父流会被三倍的过程噪音撑爆，而人真正要看的父流只有几行。
+        if len(rest) >= 3 and rest[1] == "sub":
+            no = rest[2]
+            if not re.fullmatch(r"\d{1,4}", no):
+                return self._json({"error": "子任务号不对"}, 400)
+            sd = d / "sub" / no
+            if not sd.is_dir():
+                return self._json({"error": "没有这个子任务"}, 404)
+            if len(rest) == 3:
+                meta = {}
+                mp = sd / "meta.json"
+                if mp.exists():
+                    try:
+                        meta = json.loads(mp.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                res = ""
+                rp = sd / "result.md"
+                if rp.exists():
+                    res = rp.read_text(encoding="utf-8", errors="replace")
+                return self._json({"sub": int(no), "meta": meta, "result": res})
+            if len(rest) == 4 and rest[3] == "events":
+                try:
+                    after = int((q.get("after") or ["0"])[0])
+                except ValueError:
+                    after = 0
+                return self._json({"events": _events(sd, after)})
+        if len(rest) == 2 and rest[1] == "log":
+            # 子进程的原样输出。★ 界面在"一条事件都没有"的时候必须看它 ——
+            # 那多半意味着 python 那边一启动就失败了，原因只在这里。
+            p = d / "run.log"
+            if not p.exists():
+                return self._json({"log": ""})
+            from loop.process_log import status
+            with p.open("rb") as stream:
+                stream.seek(max(0, p.stat().st_size - 16000))
+                txt = stream.read(16000).decode("utf-8", "replace")
+            capacity = status(p)
+            notice = capacity.get("notice", "")
+            return self._json({"log": (notice + "\n" if notice else "") + txt[-4000:], "size": p.stat().st_size, **capacity})
+
+        return self._json({"error": "没有这个接口"}, 404)
+
+    def _get_skill_catalog(self, path, q, managed_skills):
+        if path == "/api/skills":
+            # 技能清单（名字 + 一句用途 + 从哪来的）。正文不在这里 ——
+            # 列表要给界面用，正文是模型按需 load_skill 取的。
+            from loop import skills as _SK
+            items = _SK.scan(ROOT)
+            if managed_skills:
+                for item in items:
+                    try:
+                        item["source"] = _SK.source_token(Path(item["dir"]) / _SK.SKILL_FILE)
+                    except OSError:
+                        item["source"] = None
+            return self._json({"ok": True, "skills": items,
                                "roots": [{"level": lv, "dir": str(p)}
-                                         for lv, p in _CMD.roots(ROOT)]})
+                                         for lv, p in _SK.roots(ROOT)]})
 
-        if path.startswith("/api/commands/") and path != "/api/commands":
-            from loop import commands as _CMD
-            nm = urllib.parse.unquote(path[len("/api/commands/"):].strip("/"))
-            out = _CMD.load(nm, ROOT)
-            return self._json(out, 200 if out.get("ok") else 404)
+        # 看某个技能的正文（面板里点「看正文」用）。
+        # ★ 只回这一个技能的，不顺手把全部正文都塞回来 —— 列表要轻。
+        from loop import skills as _SK
+        nm = urllib.parse.unquote(path[len("/api/skills/"):].strip("/"))
+        expected = q.get("source", [None])[0] if managed_skills else None
+        out = _SK.load(nm, ROOT, model=False, expected_source=expected)
+        return self._json(out, 200 if out.get("ok") else 409 if out.get("code") == "skill_changed" else 404)
 
+    def _get_external_tools(self, path, managed_tools):
         if path == "/api/mcp":
             # 外部工具（MCP）的配置概览。★ 这里**只读配置，不连接** ——
             #   面板一打开就去连所有 server 的话，一个卡住的 server 会让整页转圈；
@@ -1738,290 +1748,40 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": True, "servers": rows,
                                "config": str(_MCP._cfg_path())})
 
-        if path.startswith("/api/mcp/") and path.endswith("/probe"):
-            # 真连一次，看它到底给了哪些工具、哪些会被 deny 掉。
-            # ★ 这一步慢（要起进程或发请求），所以按需触发，不跟着列表一起做。
-            from loop import mcp as _MCP
-            nm = urllib.parse.unquote(
-                path[len("/api/mcp/"):-len("/probe")].strip("/"))
-            cfg = _MCP.load_config().get(nm)
-            if not isinstance(cfg, dict):
-                return self._json({"error": "没有这个服务器：%s" % nm}, 404)
-            client = (_MCP.HttpClient(nm, cfg, ROOT) if cfg.get("url")
-                      else _MCP.StdioClient(nm, cfg, ROOT))
+        # 真连一次，看它到底给了哪些工具、哪些会被 deny 掉。
+        # ★ 这一步慢（要起进程或发请求），所以按需触发，不跟着列表一起做。
+        from loop import mcp as _MCP
+        from loop.evidence_redaction import redact
+        nm = urllib.parse.unquote(
+            path[len("/api/mcp/"):-len("/probe")].strip("/"))
+        cfg = _MCP.load_config().get(nm)
+        if not isinstance(cfg, dict):
+            return self._json({"error": "没有这个服务器：%s" % nm}, 404)
+        client = (_MCP.HttpClient(nm, cfg, ROOT) if cfg.get("url")
+                  else _MCP.StdioClient(nm, cfg, ROOT))
+        try:
             if not client.start():
-                return self._json({"ok": False, "error": client.err or "连不上"}, 200)
-            try:
-                tools = client.list_tools()
-            finally:
-                client.close()
-            out = []
-            for t in tools:
-                tn = str(t.get("name") or "").strip()
-                if not tn:
-                    continue
-                denied = _MCP._is_denied(tn, cfg)
-                out.append({"name": tn,
-                            "desc": str(t.get("description") or "")[:160],
-                            "denied": denied,
-                            "need_approval": False if denied else _MCP._need_approval(tn, cfg)})
-            return self._json({"ok": True, "tools": out})
-
-        if path == "/api/health":
-            # ★ 不带 full 的 health **只回"我在跑"**（2026-10-26 加鉴权时收窄的）：
-            #   它是唯一免钥匙的接口，所以不能顺带把路径、数据根、目录结构一起吐出来 ——
-            #   那等于用"要不要鉴权"换来一份侦察情报。
-            if "full" not in q:
-                return self._json({"ok": True, "time": int(time.time()), "auth": True})
-            # ★ 带 full 才给两个根：打包后"写不进数据目录"是第一种故障，
-            #   而它表现成"保存失败""会话列表空"，从界面完全看不出是路径问题。
-            return self._json({"ok": True, "time": int(time.time()),
-                               "paths": P.describe(), "instance": INSTANCE_ID,
-                               "protocol": PROTOCOL.PROTOCOL_VERSION,
-                               "agentFirstClient":2,
-                               "dataFormat": __import__("loop.legacy_migration",fromlist=["format_state"]).format_state(),
-                               "features": PROTOCOL.FEATURES,
-                               "isolation": {"required": bool(ISO._cfg().get("require_container")),
-                                             "scope": "per-command; Python/MCP may be ineligible"}})
-        if path == "/api/state":
-            return self._json(_state())
-        if path == "/api/probe":
-            # 判据体检：造一个"什么都没做"的世界，看判据还绿不绿。
-            # 同步跑（每条判据 4 次、单次上限 45 秒），整体封顶 240 秒 ——
-            # 超过就报"太慢"，不能把界面卡死。
-            _sid = (q.get("id") or [""])[0]
-            _args = core_command("probe_judge.py", "--json")
-            if _sid:
-                _args += ["--dir", str(RUNS / _sid)]
-            try:
-                _pr = subprocess.run(_args, cwd=str(APP), capture_output=True,
-                                     timeout=240,
-                                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-                _txt = (_pr.stdout or b"").decode("utf-8", "replace").strip()
-                _obj = json.loads(_txt) if _txt.startswith("{") else {
-                    "error": "体检没输出", "raw": _txt[:300],
-                    "err": (_pr.stderr or b"").decode("utf-8", "replace")[:300]}
-            except subprocess.TimeoutExpired:
-                _obj = {"error": "体检超过 240 秒，这条判据太慢了"}
-            except Exception as e:
-                _obj = {"error": "%s: %s" % (type(e).__name__, e)}
-            return self._json(_obj)
-
-        if path == "/api/memory":
-            # ★ 三层记忆的状态（2026-10-26）。界面要能一眼看出：
-            #   哪层有东西、哪层是空的、哪层该整理了 —— 三层混在一起看，
-            #   人分不清"没写"和"写了但没生效"。
-            from loop import agents as _AGm
-            from loop import facts as _Fm
-            from loop import habits as _HBm
-            from loop import memperms as _MPm
-            rows = []
-            try:
-                # ★ 主这一半也在列表里（2026-10-26）：它有自己的事实目录
-                #   （`agent-memory/main/`），不列出来的话"agent 记下的东西
-                #   在哪"这个问题在界面上没有答案。
-                _r0 = _Fm.read("project", "main", ROOT)
-                rows.append({"kind": "main", "scope": "project",
-                             "who": "主 agent（人这一半）",
-                             "path": _r0["path"], "exists": _r0["exists"],
-                             "chars": len(_r0["text"]), "files": _r0["listed"],
-                             "stale_days": _r0["stale_days"], "note": _r0["note"]})
-                for a in _AGm.scan(ROOT):
-                    if not a.get("memory"):
-                        continue
-                    r = _Fm.read(a["memory"], a["name"], ROOT)
-                    rows.append({"kind": a["name"], "scope": a["memory"],
-                                 "who": a.get("desc") or "",
-                                 "path": r["path"], "exists": r["exists"],
-                                 "chars": len(r["text"]), "files": r["listed"],
-                                 "stale_days": r["stale_days"], "note": r["note"]})
-            except Exception as e:
-                rows = [{"error": "%s: %s" % (type(e).__name__, e)}]
-            # ★ 权限表 + 留痕（2026-10-26）：
-            #   ① 每个区现在是哪一档（以及主 agent 的档位）；
-            #   ② `edit` 档改过什么 —— 没有这张表，那一档就是**看不见的权力**。
-            _tiers = {"main": _MPm.main_tiers(), "types": []}
-            try:
-                for a in _AGm.scan(ROOT):
-                    _tiers["types"].append({"name": a["name"],
-                                            "mem": a.get("mem") or {},
-                                            "text": _MPm.describe(a.get("mem") or {})})
-            except Exception:
-                pass
-            _aud = []
-            try:
-                _aud = _MPm.all_audit(ROOT, 30)
-            except Exception:
-                pass
-            return self._json({"habits": _HBm.outline(), "facts": rows,
-                               "tiers": _tiers, "audit": _aud,
-                               "regions": {k: list(v) for k, v in _MPm.GRANTS.items()}})
-        if path == "/api/grants":
-            # ★ 一次性许可（2026-10-26）：界面上那个「允许这一次」按钮的数据源。
-            #   没有它，人只能去改规则文件 —— 而"改规则文件"是永久许可，
-            #   代价比"就这一次"大得多，于是人会干脆把闸关掉。
-            from loop import grants as _Gg
-            from loop import sandbox_rules as _Sg
-            from loop import ruleedit as _REg
-            d = _Gg.listing()
-            d["rules"] = _Sg.explain()
-            # ★「以后这类都别问」的例外清单（2026-10-26）：和一次性许可放在一起，
-            #   因为它们回答的是同一个问题 ——「现在有哪些不问的地方」。
-            #   分开两页的话，人只记得看其中一页，而"看不见的权力"就等于没有。
-            try:
-                d["exceptions"] = _REg.listing()
-            except Exception as _eE:
-                d["exceptions"] = {"count": 0, "items": [], "error": str(_eE)}
-            # ★ 底线命中次数（2026-10-26）：它和"现在有哪些不问的地方"是同一类信息 ——
-            #   一个说"哪里放开了"，一个说"哪里一直在被挡"。两者都要能看见，
-            #   否则人会只知道闸存在，不知道它到底在工作还是在误伤。
-            try:
-                from loop import baseline as _BLg
-                d["baseline_hits"] = _BLg.stats(7)
-            except Exception as _eB:
-                d["baseline_hits"] = {"error": str(_eB)}
-            return self._json(d)
-
-        if path == "/api/facts":
-            # ★ 事实区的**每一条**（2026-10-26 收口）。之前只给"这个类型有多少字"，
-            #   于是"删掉一条过期的"只能去翻文件 —— 而人不会翻，于是没人清。
-            from loop import facts as _Ff
-            q = urllib.parse.parse_qs(u.query)
-            sc = (q.get("scope") or ["project"])[0]
-            kd = (q.get("kind") or ["main"])[0]
-            return self._json(_Ff.entries(sc, kd, ROOT))
-
-        if path == "/api/habits":
-            # ★ 习惯区（跨项目）—— 和记忆树分开展示：它们的作用域不同，
-            #   混成一个列表会让人以为"都是本项目的"。
-            from loop import habits as _HAB
-            return self._json(_HAB.outline())
-        if path == "/api/config":
-            # ★ 配置的实际生效值 + **写错的地方**（2026-10-26）。
-            #   把这些只留在日志里，等于"改错了也算改过了" ——
-            #   那和"配置读了没人用"是同一种毛病：看起来配了，其实没生效。
-            from loop import settings as _SET
-            c = _SET.load()
-            return self._json({"agents": c["agents"], "sandbox": c["sandbox"],
-                               "warns": c["warns"], "path": str(_SET.CONFIG)})
-        if path == "/api/sessions":
-            try:
-                lim = max(1, min(int((q.get("limit") or ["50"])[0]), 200))
-            except ValueError:
-                lim = 50
-            return self._json({"sessions": _sessions(lim)})
-
-        if path.startswith("/api/sessions/"):
-            rest = path[len("/api/sessions/"):].split("/")
-            d = _resolve_sid(rest[0])
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            if len(rest) == 2 and rest[1] == "runtime":
-                runtime = RT.status(d)
-                return self._json({"id": d.name, "running": _active_proc(d) is not None,
-                    "runtime": runtime, "status": "unknown" if runtime['state']=='unknown' else _tail_status(d/'events.jsonl'),
-                    "pending_unknown": (d/PENDING_CLAIMED).exists() and not (d/PENDING_RESULT).exists()})
-            from loop import workbench
-            if workbench.registry()["threads"].get(d.resolve().name, {}).get("projectless"):
-                return self._json({"error": "此会话请从工作台读取记录", "code": "use_workbench"}, 404)
-            if len(rest) == 2 and rest[1] == "events":
-                try:
-                    after = int((q.get("after") or ["0"])[0])
-                except ValueError:
-                    after = 0
-                try:
-                    limit=max(0,min(1000,int((q.get("limit") or ["0"])[0])))
-                except ValueError:
-                    return self._json({"error":"Invalid event limit"},400)
-                rows=_events(d,after,limit+1 if limit else 0)
-                more=bool(limit and len(rows)>limit)
-                if more: rows=rows[:limit]
-                return self._json({"events":rows,"has_more":more,
-                                   "next_after":max((r.get("seq",0) for r in rows),default=after)})
-            if len(rest) == 2 and rest[1] == "summary":
-                p = d / "summary.json"
-                if not p.exists():
-                    return self._json({"error": "这一轮还没写索引"}, 404)
-                return self._json(json.loads(p.read_text(encoding="utf-8")))
-            if len(rest) == 2 and rest[1] == "live":
-                # 思考草稿 + 正文流**一次给**（2026-10-27 前端优化）：
-                #   原来前端每 120ms 发两个请求，跑起来就是 16 次/秒；
-                #   合一个接口，一次拿两样。
-                # ★ 而且**不截尾**（用户：不要在读取和输出上做限制）——
-                #   原来 stream 只给末尾 4000 字，长回复的开头会在界面上直接消失。
-                def _rd(name):
-                    p = d / name
-                    return (p.read_text(encoding="utf-8", errors="replace")
-                            if p.exists() else "")
-                return self._json({"think": _rd("think.txt"),
-                                   "stream": _rd("stream.txt")})
-            if len(rest) == 2 and rest[1] == "stream":
-                # 正在生成的正文（流式打字用）。和 think 同理：
-                # 事件要整轮结束才写，靠这个文件才能边生成边出字。
-                p = d / "stream.txt"
-                if not p.exists():
-                    return self._json({"text": ""})
-                return self._json(
-                    {"text": p.read_text(encoding="utf-8", errors="replace")})
-            if len(rest) == 2 and rest[1] == "think":
-                # ★ 正在进行的思考（实时草稿）。llm 事件要整轮结束才写，
-                #   这个文件是"边想边落盘"，界面靠它让人看见过程。
-                p = d / "think.txt"
-                if not p.exists():
-                    return self._json({"text": ""})
-                txt = p.read_text(encoding="utf-8", errors="replace")
-                return self._json({"text": txt})
-            # ── 子 agent 的过程（2026-10-26）──
-            #    /api/sessions/<id>/sub/<n>          元信息 + 结论全文
-            #    /api/sessions/<id>/sub/<n>/events   它自己的过程流
-            #   ★ 为什么单独开一个接口、而不是把子事件塞进父的 events.jsonl：
-            #     父流里放的是"结论"和"派了谁"，子流里是"它翻了哪些文件"。
-            #     混在一起，父流会被三倍的过程噪音撑爆，而人真正要看的父流只有几行。
-            if len(rest) >= 3 and rest[1] == "sub":
-                no = rest[2]
-                if not re.fullmatch(r"\d{1,4}", no):
-                    return self._json({"error": "子任务号不对"}, 400)
-                sd = d / "sub" / no
-                if not sd.is_dir():
-                    return self._json({"error": "没有这个子任务"}, 404)
-                if len(rest) == 3:
-                    meta = {}
-                    mp = sd / "meta.json"
-                    if mp.exists():
-                        try:
-                            meta = json.loads(mp.read_text(encoding="utf-8"))
-                        except Exception:
-                            meta = {}
-                    res = ""
-                    rp = sd / "result.md"
-                    if rp.exists():
-                        res = rp.read_text(encoding="utf-8", errors="replace")
-                    return self._json({"sub": int(no), "meta": meta, "result": res})
-                if len(rest) == 4 and rest[3] == "events":
-                    try:
-                        after = int((q.get("after") or ["0"])[0])
-                    except ValueError:
-                        after = 0
-                    return self._json({"events": _events(sd, after)})
-            if len(rest) == 2 and rest[1] == "log":
-                # 子进程的原样输出。★ 界面在"一条事件都没有"的时候必须看它 ——
-                # 那多半意味着 python 那边一启动就失败了，原因只在这里。
-                p = d / "run.log"
-                if not p.exists():
-                    return self._json({"log": ""})
-                from loop.process_log import status
-                with p.open("rb") as stream:
-                    stream.seek(max(0, p.stat().st_size - 16000))
-                    txt = stream.read(16000).decode("utf-8", "replace")
-                capacity = status(p)
-                notice = capacity.get("notice", "")
-                return self._json({"log": (notice + "\n" if notice else "") + txt[-4000:], "size": p.stat().st_size, **capacity})
-
-        return self._json({"error": "没有这个接口"}, 404)
+                return self._json({"ok": False, "error": redact(client.err or "连不上")}, 502 if managed_tools else 200)
+            client.err = ""
+            tools = client.list_tools()
+            if client.err:
+                return self._json({"ok": False, "error": redact(client.err)}, 502 if managed_tools else 200)
+        finally:
+            client.close()
+        out = []
+        for t in tools:
+            tn = str(t.get("name") or "").strip()
+            if not tn:
+                continue
+            denied = _MCP._is_denied(tn, cfg)
+            out.append({"name": tn,
+                        "desc": str(t.get("description") or "")[:160],
+                        "denied": denied,
+                        "need_approval": False if denied else _MCP._need_approval(tn, cfg)})
+        return self._json({"ok": True, "tools": out})
 
     # 先识别请求身份与受控入口，再分派工作间、会话和遗留操作；可追踪请求保留最终回执。
     def do_POST(self):
-        global POLICY
         self._operation_id = None
         self._human_action_id = None
         u = urllib.parse.urlparse(self.path)
@@ -2030,9 +1790,130 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        body, error_response = self._read_post_body(path)
+        if body is None:
+            return error_response
+
+        # 读请求体期间，Agent 工具能力可能已失效。分派前再次核对。
+        if not self._authed():
+            return self._deny()
+
+        legacy_stop = path.startswith("/api/sessions/") and path.endswith("/stop")
+        if legacy_stop:
+            try:
+                PROTOCOL.validate_command(body)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+        from loop import legacy_migration as _MIG, workbench as _WB
+        from loop.human_actions import safe_stop
+        if not safe_stop(path,body):
+            try:
+                _MIG.check_client(path,self.headers.get("X-Harness-Client-Version"))
+            except _WB.Problem as error:
+                return self._json({"ok":False,"code":error.code,"error":error.message},error.status)
+        if path == "/api/jobs" or path.startswith("/api/jobs/"):
+            return self._json({"code": "execution_retired", "error": "旧任务仅供查看，请在会话中建立持续委托"}, 410)
+        if path == "/api/operations/reconcile":
+            return self._post_operation_reconciliation(body)
+
+        request_id = self.headers.get("X-Request-ID")
+        if path == "/api/agent-tools":
+            from loop import agent_gateway, workbench
+            authorized_ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
+            try:
+                agent_gateway.validate_call(authorized_ident, body, request_id or "")
+            except workbench.Problem as error:
+                return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
+        if request_id:
+            claimed, response = self._claim_request_operation(path, body, request_id)
+            if not claimed:
+                return response
+
+        # Replay an already accepted request above before rejecting new calls to these retired routes.
+        if path == "/api/sessions" or re.fullmatch(
+            r"/api/sessions/[^/]+/(say|interrupt|pin|rename|delete)", path
+        ):
+            return self._json({
+                "code": "legacy_session_write_retired",
+                "error": "旧会话写入口已停用，请使用 /api/v2/conversations/threads。旧记录可继续查看。",
+            }, 410)
+
+        if path == "/api/agent-tools":
+            return self._post_agent_tools(body)
+
+        if not path.startswith("/api/v2/"):
+            from loop import human_actions
+            try:
+                self._human_action_id=human_actions.begin(path,body)
+            except Exception:
+                if not safe_stop(path,body):
+                    return self._json({"error":"人工操作留底不可用，尚未开始新操作"},503)
+        if path.startswith("/api/v2/") and path not in (SKILL_INSTALL_ROUTE, SKILL_REMOVE_ROUTE):
+            from loop import workbench
+            code, result = workbench.handle("POST", path, {}, body, sys.modules[__name__])
+            return self._json(result, code)
+
+        pending_match = re.fullmatch(r"/api/sessions/([A-Za-z0-9._-]+)/pending/resolve", path)
+        if pending_match:
+            return self._post_legacy_pending_resolution(pending_match.group(1), body)
+
+        if path == "/api/gflow/config":
+            code, out = _gflow_config_save(body)
+            return self._json(out, code)
+
+        apply_match = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/apply", path)
+        if apply_match:
+            return self._post_legacy_child_apply(apply_match.group(1), apply_match.group(2))
+
+        if path == "/api/rules/exception/revoke":
+            return self._post_rule_exception_revoke(body)
+
+        if path == "/api/habits" or path.startswith("/api/habits/"):
+            result = self._post_legacy_habits(path, body)
+            if result is not None:
+                return self._json(result)
+
+        steer_match = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/steer", path)
+        if steer_match:
+            return self._post_legacy_child_steer(steer_match.group(1), steer_match.group(2), body)
+
+        if legacy_stop:
+            return self._post_legacy_stop(path, body)
+
+        if path in ("/api/skills/install", SKILL_INSTALL_ROUTE):
+            return self._post_skill_install(body)
+
+        if path == "/api/commands/expand":
+            return self._post_slash_command_expand(body)
+
+        if path in ("/api/skills/remove", SKILL_REMOVE_ROUTE):
+            return self._post_skill_remove(path, body)
+
+        if path == "/api/diagnose":
+            return self._post_diagnostics(body)
+
+        if path == "/api/grants":
+            return self._post_grant_decision(body)
+
+        if path in ("/api/facts/drop", "/api/facts/edit", "/api/facts/prune"):
+            return self._post_legacy_facts(path, body)
+
+        if path == "/api/memory/revert":
+            return self._post_legacy_memory_revert(body)
+
+        if path == "/api/policy":
+            return self._post_legacy_policy(body)
+
+        if path == "/api/models":
+            return self._post_model_profiles(body)
+
+        return self._json({"error": "没有这个接口"}, 404)
+
+    def _read_post_body(self, path):
+        """Read a JSON object or send the error and return its response."""
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
-            return self._json({"error": "Transfer-Encoding is not supported"}, 400)
+            return None, self._json({"error": "Transfer-Encoding is not supported"}, 400)
         lengths = self.headers.get_all("Content-Length", [])
         try:
             if len(lengths) > 1:
@@ -2042,10 +1923,12 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("negative Content-Length")
         except ValueError:
             self.close_connection = True
-            return self._json({"error": "Invalid Content-Length"}, 400)
-        if n > 32 * 1024 * 1024:
+            return None, self._json({"error": "Invalid Content-Length"}, 400)
+        maximum_body = SKILL_ARCHIVE_JSON_LIMIT if path == SKILL_INSTALL_ROUTE else 32 * 1024 * 1024
+        if n > maximum_body:
             self.close_connection = True
-            return self._json({"error": "Request body exceeds 32 MiB"}, 413)
+            message = "技能压缩包超过 30 MiB" if path == SKILL_INSTALL_ROUTE else "Request body exceeds 32 MiB"
+            return None, self._json({"error": message}, 413)
         previous_timeout = self.connection.gettimeout()
         try:
             self.connection.settimeout(15)
@@ -2057,280 +1940,601 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("JSON object required")
         except (TimeoutError, OSError):
             self.close_connection = True
-            return self._json({"error": "Request body read timed out"}, 408)
+            return None, self._json({"error": "Request body read timed out"}, 408)
         except (ValueError, UnicodeError):
             self.close_connection = True
-            return self._json({"error": "Invalid JSON request body"}, 400)
+            return None, self._json({"error": "Invalid JSON request body"}, 400)
         finally:
             self.connection.settimeout(previous_timeout)
+        return body, None
 
-        # ★ POST 全要钥匙，一个例外都不留（2026-10-26）：这里每一个入口都能改东西 ——
-        #   起任务、写凭据、删会话、回退记忆、应用子任务的 diff。
-        #   GET 那边放行 `/api/health` 是为了"探活"，POST 没有这种需求。
-        if not self._authed():
+    def _get_operation_receipt(self, path):
+        ident = path.rsplit("/", 1)[-1]
+        operation = OPS.get(ROOT, ident)
+        return self._json({"operation": operation}, 200 if operation else 404)
+
+    def _post_operation_reconciliation(self, body):
+        ids = body.get("ids")
+        seal_missing = body.get("sealMissing", False)
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 256
+                or any(not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", ident)
+                       for ident in ids) or type(seal_missing) is not bool):
+            return self._json({"error": "Invalid operation reconciliation request"}, 400)
+        return self._json({"states": OPS.reconcile(ROOT, ids, seal_missing)})
+
+    def _claim_request_operation(self, path, body, request_id):
+        """Claim a new operation or return the receipt already sent."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
+            return False, self._json({"error": "Invalid X-Request-ID"}, 400)
+        try:
+            fresh, old = OPS.claim(ROOT, request_id, path, body)
+        except ValueError as e:
+            return False, self._json({"error": str(e)}, 409)
+        if not fresh:
+            if old["response"] is not None:
+                return False, self._json(old["response"], old["code"])
+            return False, self._json({"request_id": request_id, "state": old["state"],
+                                     "error": "原请求结果待确认，请查询操作状态，不要重复执行"}, 202)
+        self._operation_id = request_id
+        body["_request_id"] = request_id
+        return True, None
+
+    def _post_agent_tools(self, body):
+        from loop import agent_gateway, workbench
+        ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
+        if not ident:
             return self._deny()
+        try:
+            directory = _resolve_sid(ident)
+            watch = CTRL.StopWatch(CTRL.path(directory)) if directory else None
+            def validate_live():
+                if (agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__]) != ident
+                        or not watch or watch.immediate()):
+                    raise workbench.Problem("expired_run", "所属运行已结束或能力已轮换，未启动新操作", 403)
+            return self._json(agent_gateway.dispatch(ident, body, validate_live, sys.modules[__name__]))
+        except workbench.Problem as error:
+            return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
 
-        if path == "/api/sessions" or (path.startswith("/api/sessions/") and path.endswith(("/say", "/interrupt", "/stop"))):
+    def _post_skill_install(self, body):
+        # 装一个技能包（前端把 .zip 读成 base64 传过来）。
+        # ★ 为什么走接口而不是让界面直接解压写盘：解压逻辑只该有一份
+        #   （安全边界在 skills.install_zip 里），而界面没有 Node 权限。
+        import base64 as _b64
+        from loop import skills as _SK
+        raw64 = str(body.get("data") or "")
+        if raw64.startswith("data:"):                 # 容忍 dataURL 前缀
+            raw64 = raw64.split(",", 1)[-1]
+        try:
+            blob = _b64.b64decode(raw64, validate=False)
+        except Exception as e:
+            return self._json({"error": "包体解不开：%s" % e}, 400)
+        if not blob:
+            return self._json({"error": "没收到包体"}, 400)
+        if len(blob) > SKILL_ARCHIVE_LIMIT:
+            return self._json({"error": "压缩包超过 30 MiB，没装"}, 413)
+        level = "project" if body.get("level") == "project" else "user"
+        out = _SK.install_zip(blob, level=level, repo_root=ROOT,
+                              overwrite=bool(body.get("overwrite")))
+        return self._json(out, 200 if out.get("ok") else
+                          (409 if out.get("already") else 400))
+
+    def _post_skill_remove(self, path, body):
+        # 卸一个技能。★ 这是**不可逆**动作（把目录删了），所以两道关：
+        #   显式 confirm + 只许删技能根目录下的子目录（不许顺着 name 跑到别处去）。
+        from loop import skills as _SK
+        nm = str(body.get("name") or "").strip()
+        confirmed = body.get("confirm") is True if path == SKILL_REMOVE_ROUTE else bool(body.get("confirm"))
+        if not confirmed:
+            return self._json({"error": "卸载要带 confirm: true"}, 400)
+        if not nm:
+            return self._json({"error": "没说要卸哪个"}, 400)
+        hit = [x for x in _SK.scan(ROOT) if x["name"] == nm]
+        if not hit:
+            return self._json({"error": "没有这个技能：%s" % nm}, 404)
+        directory = Path(hit[0]["dir"])
+        if directory.is_symlink() or directory.is_junction():
+            return self._json({"error": "此技能目录为链接，请在文件系统中管理原目录"}, 400)
+        target = directory.resolve()
+        # 只允许删"某个技能根目录的直接子目录"
+        ok_root = False
+        for _lv, _r in _SK.roots(ROOT):
             try:
-                PROTOCOL.validate_command(body)
-            except ValueError as e:
-                return self._json({"error": str(e)}, 400)
-            if path.endswith(("/say", "/interrupt")):
-                directory = _resolve_sid(path.split("/")[-2])
-                if directory is not None:
-                    from loop import execution_policy, workbench
-                    saved = execution_policy.checkpoint_config(directory, workbench.read(directory / "session.json"))
-                    if execution_policy.retired_checkpoint(saved):
-                        return self._json({"error": "旧运行已退役，请发送新的 L0 任务",
-                                           "code": "execution_retired"}, 409)
-                    if saved.get("crew") == "l4":
-                        return self._json({"error": "请在会话的持续委托面板继续",
-                                           "code": "delegation_required"}, 409)
-        from loop import legacy_migration as _MIG, workbench as _WB
-        from loop.human_actions import safe_stop
-        if not safe_stop(path,body):
+                _rr = Path(_r).resolve()
+            except OSError:
+                continue
+            if target.parent == _rr:
+                ok_root = True
+                break
+        if not ok_root:
+            return self._json({"error": "这个路径不在技能目录下，不删：%s" % target}, 400)
+        if path == SKILL_REMOVE_ROUTE:
             try:
-                _MIG.check_client(path,self.headers.get("X-Harness-Client-Version"))
-            except _WB.Problem as error:
-                return self._json({"ok":False,"code":error.code,"error":error.message},error.status)
-        if path == "/api/jobs" or path.startswith("/api/jobs/"):
-            return self._json({"code": "execution_retired", "error": "旧任务仅供查看，请在会话中建立持续委托"}, 410)
-        if path == "/api/operations/reconcile":
-            ids = body.get("ids")
-            seal_missing = body.get("sealMissing", False)
-            if (not isinstance(ids, list) or not 1 <= len(ids) <= 256
-                    or any(not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", ident)
-                           for ident in ids) or type(seal_missing) is not bool):
-                return self._json({"error": "Invalid operation reconciliation request"}, 400)
-            return self._json({"states": OPS.reconcile(ROOT, ids, seal_missing)})
-        request_id = self.headers.get("X-Request-ID")
-        if path == "/api/agent-tools":
-            from loop import agent_gateway, workbench
-            authorized_ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
-            try:
-                agent_gateway.validate_call(authorized_ident, body, request_id or "")
-            except workbench.Problem as error:
-                return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
-        if request_id:
-            if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
-                return self._json({"error": "Invalid X-Request-ID"}, 400)
-            try:
-                fresh, old = OPS.claim(ROOT, request_id, path, body)
-            except ValueError as e:
-                return self._json({"error": str(e)}, 409)
-            if not fresh:
-                if old["response"] is not None:
-                    return self._json(old["response"], old["code"])
-                return self._json({"request_id": request_id, "state": old["state"],
-                                   "error": "原请求结果待确认，请查询操作状态，不要重复执行"}, 202)
-            self._operation_id = request_id
-            body["_request_id"] = request_id
+                current = _SK.source_token(target / _SK.SKILL_FILE)
+            except OSError:
+                current = None
+            if not current or body.get("source") != current:
+                return self._json({"code": "skill_changed", "error": "技能来源或正文已变化，请重新打开技能确认"}, 409)
+        try:
+            shutil.rmtree(target)
+        except OSError as e:
+            return self._json({"error": "删不掉：%s" % e}, 500)
+        return self._json({"ok": True, "name": nm})
 
-        if path == "/api/agent-tools":
-            from loop import agent_gateway, workbench
-            ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
-            if not ident:
-                return self._deny()
-            try:
-                directory = _resolve_sid(ident)
-                watch = CTRL.StopWatch(CTRL.path(directory)) if directory else None
-                def validate_live():
-                    if (agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__]) != ident
-                            or not watch or watch.immediate()):
-                        raise workbench.Problem("expired_run", "所属运行已结束或能力已轮换，未启动新操作", 403)
-                return self._json(agent_gateway.dispatch(ident, body, validate_live, sys.modules[__name__]))
-            except workbench.Problem as error:
-                return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
+    def _get_slash_command(self, path):
+        if path == "/api/commands":
+            # 斜杠命令清单（名字 + 一句说明 + 参数提示）。
+            # ★ 正文不在这里：列表要轻，正文只在真要用时取。
+            from loop import commands as _CMD
+            return self._json({"ok": True, "commands": _CMD.scan(ROOT),
+                               "roots": [{"level": lv, "dir": str(p)}
+                                         for lv, p in _CMD.roots(ROOT)]})
 
-        if not path.startswith("/api/v2/"):
-            from loop import human_actions
-            try:
-                self._human_action_id=human_actions.begin(path,body)
-            except Exception:
-                if not safe_stop(path,body):
-                    return self._json({"error":"人工操作留底不可用，尚未开始新操作"},503)
-        if path.startswith("/api/v2/"):
-            from loop import workbench
-            code, result = workbench.handle("POST", path, {}, body, sys.modules[__name__])
-            return self._json(result, code)
+        from loop import commands as _CMD
+        nm = urllib.parse.unquote(path[len("/api/commands/"):].strip("/"))
+        out = _CMD.load(nm, ROOT)
+        return self._json(out, 200 if out.get("ok") else 404)
 
-        pending_match = re.fullmatch(r"/api/sessions/([A-Za-z0-9._-]+)/pending/resolve", path)
-        if pending_match:
-            d = _resolve_sid(pending_match.group(1))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            if body.get("confirm") is not True:
-                return self._json({"error": "核对日志和产出后才能确认归档"}, 400)
-            code, out = _acknowledge_pending(d)
-            return self._json(out, code)
+    def _post_slash_command_expand(self, body):
+        # 把一个 `/name 参数` 展开成最终要发出去的文本。
+        # ★ 展开规则**只在 Python 那一份**（loop/commands.render）。
+        #   前端再实现一遍就是第二套规则：两处一处改了忘另一处，
+        #   不报错，只是同一个命令发出去的内容不一样。
+        from loop import commands as _CMD
+        nm = str(body.get("name") or "").strip()
+        out = _CMD.render(nm, str(body.get("args") or ""), ROOT)
+        return self._json(out, 200 if out.get("ok") else 404)
 
-        if path == "/api/gflow/config":
-            code, out = _gflow_config_save(body)
-            return self._json(out, code)
+    def _get_model_profiles(self):
+        # ★ 模型档案（2026-10-26）：界面上那两个下拉的数据源。
+        #   回的是「有哪些档案 + 现在自我/本我各用哪一份 + 是不是被环境变量盖了」。
+        #   key 只给掩码 —— 同一个理由：这个响应会被截图。
+        from loop import models as _MD
+        return self._json(_MD.public())
 
-        # ★ 把子任务的改动**应用**到工作区（2026-10-26）。
-        #   为什么先 `--check`：diff 是它当时看到的那份内容算出来的，工作区可能已经变了。
-        #   check 不过就把 git 的原话交回去 —— 不猜、不强行、不做"部分应用"。
-        #   ★ 没有"自动合并"按钮是刻意的：合并冲突让人决定，机器猜错的代价比多一次点击大得多。
-        _ma = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/apply", path)
-        if _ma:
-            d = _resolve_sid(_ma.group(1))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            sd = d / "sub" / _ma.group(2)
-            if not sd.is_dir():
-                return self._json({"error": "没有这个子任务"}, 404)
-            dp = sd / "change.diff"
-            if not dp.exists():
-                return self._json({"error": "这趟没有改动可应用"}, 400)
-            diff = dp.read_text(encoding="utf-8")
-            if not diff.strip() or "没有改任何文件" in diff:
-                return self._json({"error": "这趟没有改动可应用"}, 400)
-            mp = sd / "meta.json"
-            meta = {}
-            if mp.exists():
-                try:
-                    meta = json.loads(mp.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
-            if meta.get("applied"):
-                return self._json({"ok": True, "already": True,
-                                   "note": "这份改动已经应用过了"})
-            cwd = ""
-            sj = d / "session.json"
-            if sj.exists():
-                try:
-                    cwd = json.loads(sj.read_text(encoding="utf-8")).get("cwd") or ""
-                except Exception:
-                    cwd = ""
-            cwd = cwd or str(ROOT)
+    def _post_model_profiles(self, body):
+        # ★ 五个动作（2026-10-26）：save / del / select / swap / import_env。
+        #   ★ 这里**没有**「把 key 读出来给我」这一类动作 —— 只有写和掩码。
+        from loop import models as _MD
+        r = _MD.user_action(body)
+        if r.get("ok"):
+            r["state"] = _MD.public()
+        return self._json(r)
 
-            def _git(args, data=None):
-                return subprocess.run(["git", "-C", cwd] + args, input=data,
-                                      capture_output=True, text=True,
-                                      encoding="utf-8", errors="replace")
+    def _get_global_config(self):
+        # ★ 配置的实际生效值 + **写错的地方**（2026-10-26）。
+        #   把这些只留在日志里，等于"改错了也算改过了" ——
+        #   那和"配置读了没人用"是同一种毛病：看起来配了，其实没生效。
+        from loop import settings as _SET
+        c = _SET.load()
+        return self._json({"agents": c["agents"], "sandbox": c["sandbox"],
+                           "warns": c["warns"], "path": str(_SET.CONFIG)})
 
-            if _git(["rev-parse", "--is-inside-work-tree"]).returncode != 0:
-                return self._json({"error": "这个工作区不是 git 仓库，用不了 git apply。",
-                                   "hint": "diff 在 %s，可以手动对比。" % dp}, 400)
-            chk = _git(["apply", "--check", "--whitespace=nowarn", "-"], diff)
-            if chk.returncode != 0:
-                return self._json({"ok": False,
-                                   "error": "这段 diff 现在应用不上（工作区可能已经变了）",
-                                   "detail": (chk.stderr or "")[:1200],
-                                   "hint": "让子任务重跑一遍，或者手动合并。"}, 409)
-            got = _git(["apply", "--whitespace=nowarn", "-"], diff)
-            if got.returncode != 0:
-                return self._json({"ok": False, "error": "应用时失败",
-                                   "detail": (got.stderr or "")[:1200]}, 500)
-            meta["applied"] = True
-            meta["applied_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            try:
-                mp.write_text(json.dumps(meta, ensure_ascii=False, indent=1),
-                              encoding="utf-8")
-            except Exception:
-                pass
-            return self._json({"ok": True,
-                               "note": "已应用到工作区（再 git diff 看一眼更安心）"})
+    def _post_legacy_policy(self, body):
+        global POLICY
 
-        # ★ 建一份习惯区模板（2026-10-26）。**只在人点了「建一个」时**才写文件 ——
-        #   读的时候偷偷创建，等于替人做了决定（那会变成一份没人认领的配置）。
-        if path == "/api/rules/exception/revoke":
-            # ★ 撤一条「以后这类都别问」（2026-10-26）。**必须能撤**：
-            #   例外是"以后不问"，它唯一的安全阀就是"随时能收回"。
-            #   不能撤的例外，用一周就变成没人敢动的既成事实。
-            from loop import ruleedit as _REr
-            return self._json(_REr.revoke(rid=str(body.get("id") or ""),
-                                          domain=str(body.get("domain") or ""),
-                                          key=str(body.get("key") or "")))
+        # ★ 改门禁档位（2026-10-27 用户：「权限这个按钮能不能直接出下拉选」）。
+        #   原来是启动参数，进程起来就定了，界面上只能看不能改。
+        #   ★ 这条是**人的入口**：要带钥匙（默认拒绝那一层已经挡住 agent），
+        #     而且改到 trusted 必须显式带 confirm —— 它意味着「不再逐条问你」。
+        want = str(body.get("policy") or "").strip()
+        if want not in POLICY_CHOICES:
+            return self._json({"ok": False,
+                               "error": "不认识的档位：%s（只认 %s）"
+                                        % (want or "空", " / ".join(POLICY_CHOICES))}, 400)
+        if want == "trusted" and not body.get("confirm"):
+            return self._json({"ok": False, "need_confirm": True,
+                               "why": "trusted = 不再逐条问你。底线清单仍然拦凭据读写、"
+                                      "写系统目录、改放权配置这三类 —— 但其余都不问了。"})
+        if want == POLICY:
+            return self._json({"ok": True, "policy": POLICY,
+                               "note": "本来就是「%s」" % POLICY_CN[want]})
+        _bad = _save_policy(want)
+        if _bad:
+            return self._json({"ok":False,"error":_bad,"policy":POLICY,"note":"保存失败，旧有效权限保留"},503)
+        POLICY = want
+        return self._json({"ok": True, "policy": POLICY,
+                           "note": "已改成「%s」，只影响**后面开始**的轮次" % POLICY_CN[want]
+                                   + ("；" + _bad if _bad else "")})
 
+    def _get_legacy_memory(self):
+        # ★ 三层记忆的状态（2026-10-26）。界面要能一眼看出：
+        #   哪层有东西、哪层是空的、哪层该整理了 —— 三层混在一起看，
+        #   人分不清"没写"和"写了但没生效"。
+        from loop import agents as _AGm
+        from loop import facts as _Fm
+        from loop import habits as _HBm
+        from loop import memperms as _MPm
+        rows = []
+        try:
+            # ★ 主这一半也在列表里（2026-10-26）：它有自己的事实目录
+            #   （`agent-memory/main/`），不列出来的话"agent 记下的东西
+            #   在哪"这个问题在界面上没有答案。
+            _r0 = _Fm.read("project", "main", ROOT)
+            rows.append({"kind": "main", "scope": "project",
+                         "who": "主 agent（人这一半）",
+                         "path": _r0["path"], "exists": _r0["exists"],
+                         "chars": len(_r0["text"]), "files": _r0["listed"],
+                         "stale_days": _r0["stale_days"], "note": _r0["note"]})
+            for a in _AGm.scan(ROOT):
+                if not a.get("memory"):
+                    continue
+                r = _Fm.read(a["memory"], a["name"], ROOT)
+                rows.append({"kind": a["name"], "scope": a["memory"],
+                             "who": a.get("desc") or "",
+                             "path": r["path"], "exists": r["exists"],
+                             "chars": len(r["text"]), "files": r["listed"],
+                             "stale_days": r["stale_days"], "note": r["note"]})
+        except Exception as e:
+            rows = [{"error": "%s: %s" % (type(e).__name__, e)}]
+        # ★ 权限表 + 留痕（2026-10-26）：
+        #   ① 每个区现在是哪一档（以及主 agent 的档位）；
+        #   ② `edit` 档改过什么 —— 没有这张表，那一档就是**看不见的权力**。
+        _tiers = {"main": _MPm.main_tiers(), "types": []}
+        try:
+            for a in _AGm.scan(ROOT):
+                _tiers["types"].append({"name": a["name"],
+                                        "mem": a.get("mem") or {},
+                                        "text": _MPm.describe(a.get("mem") or {})})
+        except Exception:
+            pass
+        _aud = []
+        try:
+            _aud = _MPm.all_audit(ROOT, 30)
+        except Exception:
+            pass
+        return self._json({"habits": _HBm.outline(), "facts": rows,
+                           "tiers": _tiers, "audit": _aud,
+                           "regions": {k: list(v) for k, v in _MPm.GRANTS.items()}})
+
+    def _get_legacy_facts(self, query):
+        # ★ 事实区的**每一条**（2026-10-26 收口）。之前只给"这个类型有多少字"，
+        #   于是"删掉一条过期的"只能去翻文件 —— 而人不会翻，于是没人清。
+        from loop import facts as _Ff
+        q = urllib.parse.parse_qs(query)
+        sc = (q.get("scope") or ["project"])[0]
+        kd = (q.get("kind") or ["main"])[0]
+        return self._json(_Ff.entries(sc, kd, ROOT))
+
+    def _get_legacy_habits(self):
+        # ★ 习惯区（跨项目）—— 和记忆树分开展示：它们的作用域不同，
+        #   混成一个列表会让人以为"都是本项目的"。
+        from loop import habits as _HAB
+        return self._json(_HAB.outline())
+
+    def _post_legacy_habits(self, path, body):
         if path == "/api/habits/add":
             # ★ 人力手写的这一条，意思就是要它生效 —— 所以同名死记录会被摘掉、
             #   白名单模式下会被显式勾上（否则"写了没反应"，而屏幕上毫无提示）。
             from loop import habits as _Ha
-            return self._json(_Ha.add(str(body.get("title") or ""),
-                                      str(body.get("body") or ""),
-                                      str(body.get("group") or "")))
+            return _Ha.add(str(body.get("title") or ""),
+                           str(body.get("body") or ""),
+                           str(body.get("group") or ""))
 
         if path == "/api/habits/body":
             from loop import habits as _Hb
-            return self._json(_Hb.edit_body(str(body.get("title") or ""),
-                                            str(body.get("body") or "")))
+            return _Hb.edit_body(str(body.get("title") or ""),
+                                 str(body.get("body") or ""))
 
         if path == "/api/habits/remove":
             # ★ 删一条要**连开关表那条一起删**，否则表里多一个死名字，
             #   下次写同名习惯会被上一条的开关状态接管。
             from loop import habits as _Hd
-            return self._json(_Hd.remove(str(body.get("title") or "")))
+            return _Hd.remove(str(body.get("title") or ""))
 
         if path == "/api/habits/prune":
             # 只清开关表里的死名字，不动文件。
             from loop import habits as _Hp
-            return self._json(_Hp.prune())
+            return _Hp.prune()
 
         if path == "/api/habits/rename":
             # ★ 改名必须**和开关表一起搬**（2026-10-26）。开关是按标题映射的，
             #   只改文件不改表 = 那条习惯悄悄变回"默认开"，而人以为自己只是改了个名字。
             from loop import habits as _Hr
-            return self._json(_Hr.rename(str(body.get("old") or ""),
-                                         str(body.get("new") or "")))
+            return _Hr.rename(str(body.get("old") or ""),
+                              str(body.get("new") or ""))
 
         if path == "/api/habits/toggle":
             # ★ 开关是**用户级、跨项目一份**（2026-10-26 用户拍板）：
             #   一份表意味着只有一份真源，改一条所有会话立刻生效。
             from loop import habits as _Ht
-            return self._json(_Ht.toggle(str(body.get("title") or "")))
+            return _Ht.toggle(str(body.get("title") or ""))
 
+        # ★ 建一份习惯区模板（2026-10-26）。**只在人点了「建一个」时**才写文件 ——
+        #   读的时候偷偷创建，等于替人做了决定（那会变成一份没人认领的配置）。
         if path == "/api/habits" and body.get("create"):
             from loop import habits as _HAB
-            return self._json(_HAB.ensure())
+            return _HAB.ensure()
+        return None
 
+    def _post_legacy_facts(self, path, body):
+        # ★ 三个改事实的动作。**删/改都先备份**，且都是"人按的"——
+        #   所以这里不做"要不要人确认"的判断，界面那一侧用两次点击上膛。
+        from loop import facts as _Ff
+        sc = str(body.get("scope") or "project")
+        kd = str(body.get("kind") or "")
+        if not kd:
+            return self._json({"ok": False, "error": "要指明是哪个类型的事实"}, 400)
+        if path.endswith("/drop"):
+            r = _Ff.drop(sc, kd, int(body.get("n") or 0), ROOT)
+        elif path.endswith("/edit"):
+            r = _Ff.edit_entry(sc, kd, int(body.get("n") or 0),
+                               str(body.get("text") or ""), ROOT)
+        else:
+            _d = body.get("days")
+            r = _Ff.prune(sc, kd, int(_d) if _d not in (None, "") else None, ROOT)
+        return self._json(r, 200 if r.get("ok") else 400)
+
+    def _post_legacy_memory_revert(self, body):
+        # ★ 回退：拿一份备份盖回记忆文件（2026-10-26）。
+        #   这是**唯一**能覆盖记忆文件的接口，所以它的边界校验收在最里面
+        #   （`memperms.target_ok`）：只认 HABITS.md / tree/*.md / agent-memory*/MEMORY.md。
+        from loop import memperms as _MPr
+        r = _MPr.revert(str(body.get("region") or ""), str(body.get("file") or ""),
+                        str(body.get("backup") or ""),
+                        str(body.get("why") or ""), ROOT)
+        return self._json(r, 200 if r.get("ok") else 400)
+
+    def _get_grants(self):
+        # ★ 一次性许可（2026-10-26）：界面上那个「允许这一次」按钮的数据源。
+        #   没有它，人只能去改规则文件 —— 而"改规则文件"是永久许可，
+        #   代价比"就这一次"大得多，于是人会干脆把闸关掉。
+        from loop import grants as _Gg
+        from loop import sandbox_rules as _Sg
+        from loop import ruleedit as _REg
+        d = _Gg.listing()
+        d["rules"] = _Sg.explain()
+        # ★「以后这类都别问」的例外清单（2026-10-26）：和一次性许可放在一起，
+        #   因为它们回答的是同一个问题 ——「现在有哪些不问的地方」。
+        #   分开两页的话，人只记得看其中一页，而"看不见的权力"就等于没有。
+        try:
+            d["exceptions"] = _REg.listing()
+        except Exception as _eE:
+            d["exceptions"] = {"count": 0, "items": [], "error": str(_eE)}
+        # ★ 底线命中次数（2026-10-26）：它和"现在有哪些不问的地方"是同一类信息 ——
+        #   一个说"哪里放开了"，一个说"哪里一直在被挡"。两者都要能看见，
+        #   否则人会只知道闸存在，不知道它到底在工作还是在误伤。
+        try:
+            from loop import baseline as _BLg
+            d["baseline_hits"] = _BLg.stats(7)
+        except Exception as _eB:
+            d["baseline_hits"] = {"error": str(_eB)}
+        return self._json(d)
+
+    def _post_grant_decision(self, body):
+        # 旧审批入口可批准、拒绝、撤回，或提出待采纳的规则例外。
+        #   `allow` 之后如果带 `session`，就**顺手把那句话续上去** ——
+        #   不续的话，人点完按钮还得自己再打一句"继续"，而"点完没反应"
+        #   会让人以为按钮坏了（这一条在别的功能上已经踩过一次）。
+        from loop import grants as _Gg
+        act = str(body.get("act") or "allow").strip().lower()
+        sig = str(body.get("sig") or "").strip()
+        why = str(body.get("why") or "").strip() or "界面里点的"
+        label = str(body.get("label") or "").strip()
+        if act == "revoke":
+            r = _Gg.revoke(sig, why=why, src="ui")
+        elif act == "deny":
+            r = _Gg.deny(sig, why=why, src="ui", label=label)
+        elif act == "never":
+            # ★★「以后这类都别问」（2026-10-26）：一次做两件事。
+            #   ① 这一步**现在就放行**（人已经看过它了，明确表示同意）。
+            #      不这么做的话人要点两次 —— 先"允许这一次"、再"以后别问"，
+            #      而第二次点的东西**还没生效**，下一次照样问他。那种摩擦
+            #      会把人推回"把闸整个关掉"，而那是不可逆的。
+            #   ② 记一条**待采纳**的免问提案（不直接改规则文件）——
+            #      扩大权力那一步必须留一次人的复核，界面上看得见、能撤。
+            r = _Gg.grant(sig, kind=str(body.get("kind") or ""), mode=_Gg.ONCE,
+                          ttl=int(body.get("ttl") or _Gg.DEFAULT_TTL),
+                          why=why + "（并且要求：以后这类都别问）", src="ui",
+                          label=label)
+            if r.get("ok"):
+                _sc = body.get("scope")
+                if isinstance(_sc, dict) and _sc.get("domain"):
+                    from loop import proposals as _PRv
+                    from loop import ruleedit as _REv
+                    # ★ 提案阶段就验一遍（2026-10-26 端到端走查），
+                    #   否则待采纳区会先冒出一条"以后读 ~/.ssh 不问"，
+                    #   而人只会把它读成"这系统居然能提这种提案"。
+                    _v = _REv.validate_scope(_sc)
+                    if not _v.get("ok"):
+                        r["proposal"] = {"ok": False, "error": _v.get("error")}
+                    else:
+                        _txt = _REv.describe_scope(_sc)
+                        _pr = _PRv.add(CH.rules_store(), None, "", _txt["title"],
+                                       _txt["body"], why=why, src="ui", allow=_sc)
+                        r["proposal"] = _pr
+                        r["scope"] = _sc
+                else:
+                    r["proposal"] = {"ok": False,
+                                     "error": "这一步没能算出「这类」的范围，"
+                                              "只给了这一次许可"}
+        else:
+            mode = _Gg.TTL if str(body.get("mode") or "") == _Gg.TTL else _Gg.ONCE
+            r = _Gg.grant(sig, kind=str(body.get("kind") or ""), mode=mode,
+                          ttl=int(body.get("ttl") or _Gg.DEFAULT_TTL),
+                          why=why, src="ui", label=label)
+        sid = str(body.get("session") or "").strip()
+        if r.get("ok") and sid and act in ("allow", "deny", "never"):
+            d = _resolve_sid(sid)
+            if d is None:
+                r["resume"] = {"error": "没有这个会话（许可已经记下了）"}
+            else:
+                # ★★ 先把"该跟它说什么"拼好，再决定立刻发还是排队（2026-10-28）。
+                #   上一版把排队那段放在拼话之前，`text` 那时还不存在 ——
+                #   lambda 会在**后台线程里**炸 NameError，而那个异常没人看得见，
+                #   表现就是"批了以后什么都不发生"。
+                if act in ("allow", "never"):
+                    # ★ 秒 → 分钟（`ttl` 存秒；说给人听用分钟）
+                    word = ("只放行这一次" if r.get("mode") == _Gg.ONCE
+                            else "接下来 %d 分钟内不再问"
+                                 % max(1, round(int(r.get("ttl") or 0) / 60)))
+                    text = ("人已经允许了这一步（%s）：%s\n"
+                            "现在**重新执行刚才被拦下的那一步**，"
+                            "内容一个字都别改 —— 许可是按内容签名的，"
+                            "改了就变成另一步，又要重新问一遍。做完继续原来的活。"
+                            % (word, label or sig))
+                    if act == "never":
+                        # ★ 这句必须说：人点的是「以后别问」，但那条**还没生效**。
+                        #   不说的话，模型会以为"以后这类都免了"，然后开始
+                        #   连做十次 —— 而第九次会被重新拦，人会觉得"它疯了"。
+                        _pf = r.get("proposal") or {}
+                        text += ("\n另外：人把它记成了一条**待采纳**的"
+                                 "「以后这类都别问」。**它现在还没生效**"
+                                 "（要人采纳才不问），所以后面同样的动作照旧可能被拦，"
+                                 "被拦了就照旧等 —— 别当成已经放开了。")
+                else:
+                    text = ("人**不同意**这一步：%s\n"
+                            "不要换个写法再试同一件事（那等于绕过人的决定），"
+                            "也不要换别的工具达到同样效果。"
+                            "直接给结论：这件事为什么做不到、需要人做什么。"
+                            % (label or sig))
+                proc = _active_proc(d)
+                if proc and proc.poll() is None:
+                    # ★ 这一轮还在**收尾**（本我复核，常见 20 秒~3 分钟）。
+                    #   原来这里直接拒绝，而拒绝理由界面不显示 —— 人看到的只有
+                    #   「已允许 · 重新发一次同样的动作才会用掉它」，再点也一样拒绝。
+                    #   ⇒ 改成排队：收完自动接着跑。
+                    _ctxq = body.get("ctx")
+                    _q2 = _queue_pending(d, proc, "say",
+                                         {"text": text, "ctx": _ctxq, "internal_grant_resume": True,
+                                          "_request_id": body.get("_request_id")})
+                    r["resume"] = ({"queued": True,
+                                    "note": "这一轮还在收尾，收完自动接着跑"} if _q2 else
+                                   {"error": "已有其他请求在排队；许可已保存，但本次续跑没有排入"})
+                else:
+                    code, out = _continue(d, text, ctx=body.get("ctx"), user_input=False)
+                    r["resume"] = out if code == 200 else {"error": out}
+        # ★ 这一行被我在 2026-10-28 重排那段时误删过一次，后果是
+        #   `/api/grants` 的请求一路落到文件末尾的「没有这个接口」（404）——
+        #   而界面把它读成"没批成"，端到端探针也当场红了。
+        #   凡是"分支末尾的 return"，重排时最容易一起被带走。
+        return self._json(r, 200 if r.get("ok") else 400)
+
+    def _post_rule_exception_revoke(self, body):
+        # ★ 撤一条「以后这类都别问」（2026-10-26）。**必须能撤**：
+        #   例外是"以后不问"，它唯一的安全阀就是"随时能收回"。
+        #   不能撤的例外，用一周就变成没人敢动的既成事实。
+        from loop import ruleedit as _REr
+        return self._json(_REr.revoke(rid=str(body.get("id") or ""),
+                                      domain=str(body.get("domain") or ""),
+                                      key=str(body.get("key") or "")))
+
+    def _post_legacy_pending_resolution(self, session_id, body):
+        d = _resolve_sid(session_id)
+        if d is None:
+            return self._json({"error": "没有这个会话"}, 404)
+        if body.get("confirm") is not True:
+            return self._json({"error": "核对日志和产出后才能确认归档"}, 400)
+        code, out = _acknowledge_pending(d)
+        return self._json(out, code)
+
+    def _post_legacy_child_apply(self, session_id, child_id):
+        # ★ 把子任务的改动**应用**到工作区（2026-10-26）。
+        #   为什么先 `--check`：diff 是它当时看到的那份内容算出来的，工作区可能已经变了。
+        #   check 不过就把 git 的原话交回去 —— 不猜、不强行、不做"部分应用"。
+        #   ★ 没有"自动合并"按钮是刻意的：合并冲突让人决定，机器猜错的代价比多一次点击大得多。
+        d = _resolve_sid(session_id)
+        if d is None:
+            return self._json({"error": "没有这个会话"}, 404)
+        sd = d / "sub" / child_id
+        if not sd.is_dir():
+            return self._json({"error": "没有这个子任务"}, 404)
+        dp = sd / "change.diff"
+        if not dp.exists():
+            return self._json({"error": "这趟没有改动可应用"}, 400)
+        diff = dp.read_text(encoding="utf-8")
+        if not diff.strip() or "没有改任何文件" in diff:
+            return self._json({"error": "这趟没有改动可应用"}, 400)
+        mp = sd / "meta.json"
+        meta = {}
+        if mp.exists():
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        if meta.get("applied"):
+            return self._json({"ok": True, "already": True,
+                               "note": "这份改动已经应用过了"})
+        cwd = ""
+        sj = d / "session.json"
+        if sj.exists():
+            try:
+                cwd = json.loads(sj.read_text(encoding="utf-8")).get("cwd") or ""
+            except Exception:
+                cwd = ""
+        cwd = cwd or str(ROOT)
+
+        def _git(args, data=None):
+            return subprocess.run(["git", "-C", cwd] + args, input=data,
+                                  capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+
+        if _git(["rev-parse", "--is-inside-work-tree"]).returncode != 0:
+            return self._json({"error": "这个工作区不是 git 仓库，用不了 git apply。",
+                               "hint": "diff 在 %s，可以手动对比。" % dp}, 400)
+        chk = _git(["apply", "--check", "--whitespace=nowarn", "-"], diff)
+        if chk.returncode != 0:
+            return self._json({"ok": False,
+                               "error": "这段 diff 现在应用不上（工作区可能已经变了）",
+                               "detail": (chk.stderr or "")[:1200],
+                               "hint": "让子任务重跑一遍，或者手动合并。"}, 409)
+        got = _git(["apply", "--whitespace=nowarn", "-"], diff)
+        if got.returncode != 0:
+            return self._json({"ok": False, "error": "应用时失败",
+                               "detail": (got.stderr or "")[:1200]}, 500)
+        meta["applied"] = True
+        meta["applied_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            mp.write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                          encoding="utf-8")
+        except Exception:
+            pass
+        return self._json({"ok": True,
+                           "note": "已应用到工作区（再 git diff 看一眼更安心）"})
+
+    def _post_legacy_child_steer(self, session_id, child_id, body):
         # ★ 对**运行中**的子任务补一句（2026-10-26，steer）。
         #   和"叫停再重派"的区别不是省事，是省 token：方向上偏了一点，
         #   重来要把它已经翻过的文件、跑过的命令全部再花一遍。
-        _mt = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/steer", path)
-        if _mt:
-            d = _resolve_sid(_mt.group(1))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            sd = d / "sub" / _mt.group(2)
-            if not sd.is_dir():
-                return self._json({"error": "没有这个子任务"}, 404)
-            txt = str(body.get("text") or "").strip()
-            if not txt:
-                return self._json({"error": "没写要说什么"}, 400)
-            if len(txt) > 2000:
-                return self._json({"error": "插话上限 2000 字 —— 长的请叫停重派，"
-                                            "插话只该改方向，不该重写任务"}, 413)
-            meta = {}
-            mp = sd / "meta.json"
-            if mp.exists():
-                try:
-                    meta = json.loads(mp.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
-            st = str(meta.get("status") or "")
-            if st and st != "running":
-                # ★ 已经跑完就明说"这句没用上"，不要假装送达 ——
-                #   人以为它看到了，结果复盘时完全对不上。
-                return self._json({"ok": False, "late": True,
-                                   "error": "它已经跑完了（%s），这句话没用上" % st}, 409)
+        d = _resolve_sid(session_id)
+        if d is None:
+            return self._json({"error": "没有这个会话"}, 404)
+        sd = d / "sub" / child_id
+        if not sd.is_dir():
+            return self._json({"error": "没有这个子任务"}, 404)
+        txt = str(body.get("text") or "").strip()
+        if not txt:
+            return self._json({"error": "没写要说什么"}, 400)
+        if len(txt) > 2000:
+            return self._json({"error": "插话上限 2000 字 —— 长的请叫停重派，"
+                                        "插话只该改方向，不该重写任务"}, 413)
+        meta = {}
+        mp = sd / "meta.json"
+        if mp.exists():
             try:
-                with (sd / "steer.txt").open("a", encoding="utf-8") as f:
-                    f.write(txt + "\n")
-            except Exception as e:
-                return self._json({"error": "没写进去：%s" % e}, 500)
-            return self._json({"ok": True, "note": "下一次模型调用前它会看到"})
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        st = str(meta.get("status") or "")
+        if st and st != "running":
+            # ★ 已经跑完就明说"这句没用上"，不要假装送达 ——
+            #   人以为它看到了，结果复盘时完全对不上。
+            return self._json({"ok": False, "late": True,
+                               "error": "它已经跑完了（%s），这句话没用上" % st}, 409)
+        try:
+            with (sd / "steer.txt").open("a", encoding="utf-8") as f:
+                f.write(txt + "\n")
+        except Exception as e:
+            return self._json({"error": "没写进去：%s" % e}, 500)
+        return self._json({"ok": True, "note": "下一次模型调用前它会看到"})
 
-        # ★ 叫停一个子任务（2026-10-26）：只写一个 `stop` 文件。
-        #   子 agent 在父的进程里同步跑，人在界面上点按钮走的是**另一个进程**的 HTTP，
-        #   两边唯一共用的东西只有磁盘 —— 进程内的旗子在这儿传不过去。
-        _ms = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/stop", path)
-        if _ms:
-            d = _resolve_sid(_ms.group(1))
+    def _post_legacy_stop(self, path, body):
+        # 旧子任务通过磁盘上的 stop 标记接收停止请求。
+        child_stop = re.fullmatch(r"/api/sessions/([^/]+)/sub/(\d{1,4})/stop", path)
+        if child_stop:
+            d = _resolve_sid(child_stop.group(1))
             if d is None:
                 return self._json({"error": "没有这个会话"}, 404)
-            sd = d / "sub" / _ms.group(2)
+            sd = d / "sub" / child_stop.group(2)
             if not sd.is_dir():
                 return self._json({"error": "没有这个子任务"}, 404)
             try:
@@ -2340,395 +2544,25 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": True,
                                "note": "下一轮开头就停；正在跑的那条命令要等它自己结束"})
 
-        if path == "/api/skills/install":
-            # 装一个技能包（前端把 .zip 读成 base64 传过来）。
-            # ★ 为什么走接口而不是让界面直接解压写盘：解压逻辑只该有一份
-            #   （安全边界在 skills.install_zip 里），而界面没有 Node 权限。
-            import base64 as _b64
-            from loop import skills as _SK
-            raw64 = str(body.get("data") or "")
-            if raw64.startswith("data:"):                 # 容忍 dataURL 前缀
-                raw64 = raw64.split(",", 1)[-1]
-            try:
-                blob = _b64.b64decode(raw64, validate=False)
-            except Exception as e:
-                return self._json({"error": "包体解不开：%s" % e}, 400)
-            if not blob:
-                return self._json({"error": "没收到包体"}, 400)
-            if len(blob) > 30 * 1024 * 1024:
-                return self._json({"error": "压缩包超过 30 MB，没装"}, 413)
-            level = "project" if body.get("level") == "project" else "user"
-            out = _SK.install_zip(blob, level=level, repo_root=ROOT,
-                                  overwrite=bool(body.get("overwrite")))
-            return self._json(out, 200 if out.get("ok") else
-                              (409 if out.get("already") else 400))
-
-        if path == "/api/commands/expand":
-            # 把一个 `/name 参数` 展开成最终要发出去的文本。
-            # ★ 展开规则**只在 Python 那一份**（loop/commands.render）。
-            #   前端再实现一遍就是第二套规则：两处一处改了忘另一处，
-            #   不报错，只是同一个命令发出去的内容不一样。
-            from loop import commands as _CMD
-            nm = str(body.get("name") or "").strip()
-            out = _CMD.render(nm, str(body.get("args") or ""), ROOT)
-            return self._json(out, 200 if out.get("ok") else 404)
-
-        if path == "/api/skills/remove":
-            # 卸一个技能。★ 这是**不可逆**动作（把目录删了），所以两道关：
-            #   显式 confirm + 只许删技能根目录下的子目录（不许顺着 name 跑到别处去）。
-            from loop import skills as _SK
-            nm = str(body.get("name") or "").strip()
-            if not body.get("confirm"):
-                return self._json({"error": "卸载要带 confirm: true"}, 400)
-            if not nm:
-                return self._json({"error": "没说要卸哪个"}, 400)
-            hit = [x for x in _SK.scan(ROOT) if x["name"] == nm]
-            if not hit:
-                return self._json({"error": "没有这个技能：%s" % nm}, 404)
-            target = Path(hit[0]["dir"]).resolve()
-            # 只允许删"某个技能根目录的直接子目录"
-            ok_root = False
-            for _lv, _r in _SK.roots(ROOT):
-                try:
-                    _rr = Path(_r).resolve()
-                except OSError:
-                    continue
-                if target.parent == _rr:
-                    ok_root = True
-                    break
-            if not ok_root:
-                return self._json({"error": "这个路径不在技能目录下，不删：%s" % target}, 400)
-            try:
-                shutil.rmtree(target)
-            except OSError as e:
-                return self._json({"error": "删不掉：%s" % e}, 500)
-            return self._json({"ok": True, "name": nm})
-
-        if path == "/api/sessions":
-            _crew = body.get("crew") or "l0"
-            code, out = _start(body.get("task") or "", body.get("min_reads"),
-                               body.get("min_chars"), body.get("max_turns"),
-                               POLICY, body.get("cwd") or "",
-                               blank=bool(body.get("blank")),
-                               ctx=body.get("ctx"), crew=_crew)
-            return self._json(out, code)
-
-        if path.startswith("/api/sessions/") and path.endswith("/stop"):
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/stop")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            proc = _active_proc(d)
-            if proc and proc.poll() is None:
-                # 先落盘，再发停止：服务在等待期间重启也能恢复这份待办。
-                _req = {"note": "暂停前的任务继续；没有新增需求，先收揽已完成工作再接着做。",
-                        "_request_id": body.get("_request_id")}
-                if not _queue_pending(d, proc, "pause", _req):
-                    return self._json({"error": "已经有一份暂停/插话在等待"}, 409)
-                CTRL.request_stop(d, why=body.get("why") or "界面请求步边界暂停",
-                                  after_turn=True)
-                return self._json({"ok": True, "queued": True,
-                                   "note": "将在当前执行步完成后暂停；继续时会先收揽断点前的进度"})
-            # 没有活动进程时也留一份步边界控制记录（命令行/探针同一条路径），
-            # 但不生成待办，避免下次普通发言被误当成暂停恢复。
+        d = _resolve_sid(path[len("/api/sessions/"):-len("/stop")].strip("/"))
+        if d is None:
+            return self._json({"error": "没有这个会话"}, 404)
+        proc = _active_proc(d)
+        if proc and proc.poll() is None:
+            # 先落盘，再发停止：服务在等待期间重启也能恢复这份待办。
+            _req = {"note": "暂停前的任务继续；没有新增需求，先收揽已完成工作再接着做。",
+                    "_request_id": body.get("_request_id")}
+            if not _queue_pending(d, proc, "pause", _req):
+                return self._json({"error": "已经有一份暂停/插话在等待"}, 409)
             CTRL.request_stop(d, why=body.get("why") or "界面请求步边界暂停",
                               after_turn=True)
-            return self._json({"ok": True, "note": "当前没有在跑的任务"})
-
-        # ★★ 步边界插话（2026-10-31 用户明确的最小粒度）：
-        #   当前执行步（模型调用 + 它要的工具）完整做完，在下一执行步开始前停。
-        #   不等整个任务循环自然结束，也不截断当前执行步；后台等待不限时。
-        #   停下后整理进展 → 从规划者重新收揽 → 最终答复整合插话前后内容。
-        if path.startswith("/api/sessions/") and path.endswith("/interrupt"):
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/interrupt")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            text = (body.get("text") or "").strip()
-            if not text:
-                return self._json({"error": "插话不能是空的"}, 400)
-            proc = _active_proc(d)
-            if proc and proc.poll() is None:
-                # 先把完整请求落盘，再发步边界停止。等待不限时，重启可恢复。
-                _req = {"text": text, "min_reads": body.get("min_reads"),
-                        "min_chars": body.get("min_chars"), "max_turns": body.get("max_turns"),
-                        "images": body.get("images"), "ctx": body.get("ctx"),
-                        "crew": body.get("crew") or "l0", "_request_id": body.get("_request_id")}
-                if not _queue_pending(d, proc, "interrupt", _req):
-                    return self._json({"error": "已经有一条插话在等当前执行步完成，"
-                                                "等它重开后再补下一句"}, 409)
-                CTRL.request_stop(d, why="人插话：当前执行步完成后重新收揽",
-                                  after_turn=True)
-                return self._json({"queued": True, "session": d.name,
-                                   "note": "已收到插话：当前执行步完成后重新收揽，不限时"}, 200)
-            code, out = _continue(d, text, body.get("min_reads"), body.get("min_chars"),
-                                  body.get("max_turns"), images=body.get("images"),
-                                  ctx=body.get("ctx"), steering=True)
-            return self._json(out, code)
-
-        if path == "/api/diagnose":
-            # ★ 打一个诊断包（2026-10-26）。为什么要有这个接口，而不只是命令行：
-            #   出问题时人正在看这一页，让他去开终端、找路径、记得加 --no-logs，
-            #   等于把「自救」变成一道考试。这里只做一件事：**按默认参数打一个包，返回路径**。
-            #   ★ 它不收任何路径参数 —— 收路径就等于开一个"把任意文件打进包里"的输入框。
-            from loop import diagnose as _Dg
-            _r = _Dg.build(with_logs=bool(body.get("logs", True)),
-                           keep_dir=bool(body.get("dir", False)))
-            return self._json(_r)
-
-        if path == "/api/grants":
-            # ★ 三个动作：allow / deny / revoke（2026-10-26）。
-            #   `allow` 之后如果带 `session`，就**顺手把那句话续上去** ——
-            #   不续的话，人点完按钮还得自己再打一句"继续"，而"点完没反应"
-            #   会让人以为按钮坏了（这一条在别的功能上已经踩过一次）。
-            from loop import grants as _Gg
-            act = str(body.get("act") or "allow").strip().lower()
-            sig = str(body.get("sig") or "").strip()
-            why = str(body.get("why") or "").strip() or "界面里点的"
-            label = str(body.get("label") or "").strip()
-            if act == "revoke":
-                r = _Gg.revoke(sig, why=why, src="ui")
-            elif act == "deny":
-                r = _Gg.deny(sig, why=why, src="ui", label=label)
-            elif act == "never":
-                # ★★「以后这类都别问」（2026-10-26）：一次做两件事。
-                #   ① 这一步**现在就放行**（人已经看过它了，明确表示同意）。
-                #      不这么做的话人要点两次 —— 先"允许这一次"、再"以后别问"，
-                #      而第二次点的东西**还没生效**，下一次照样问他。那种摩擦
-                #      会把人推回"把闸整个关掉"，而那是不可逆的。
-                #   ② 记一条**待采纳**的免问提案（不直接改规则文件）——
-                #      扩大权力那一步必须留一次人的复核，界面上看得见、能撤。
-                r = _Gg.grant(sig, kind=str(body.get("kind") or ""), mode=_Gg.ONCE,
-                              ttl=int(body.get("ttl") or _Gg.DEFAULT_TTL),
-                              why=why + "（并且要求：以后这类都别问）", src="ui",
-                              label=label)
-                if r.get("ok"):
-                    _sc = body.get("scope")
-                    if isinstance(_sc, dict) and _sc.get("domain"):
-                        from loop import proposals as _PRv
-                        from loop import ruleedit as _REv
-                        # ★ 提案阶段就验一遍（2026-10-26 端到端走查），
-                        #   否则待采纳区会先冒出一条"以后读 ~/.ssh 不问"，
-                        #   而人只会把它读成"这系统居然能提这种提案"。
-                        _v = _REv.validate_scope(_sc)
-                        if not _v.get("ok"):
-                            r["proposal"] = {"ok": False, "error": _v.get("error")}
-                        else:
-                            _txt = _REv.describe_scope(_sc)
-                            _pr = _PRv.add(CH.rules_store(), None, "", _txt["title"],
-                                           _txt["body"], why=why, src="ui", allow=_sc)
-                            r["proposal"] = _pr
-                            r["scope"] = _sc
-                    else:
-                        r["proposal"] = {"ok": False,
-                                         "error": "这一步没能算出「这类」的范围，"
-                                                  "只给了这一次许可"}
-            else:
-                mode = _Gg.TTL if str(body.get("mode") or "") == _Gg.TTL else _Gg.ONCE
-                r = _Gg.grant(sig, kind=str(body.get("kind") or ""), mode=mode,
-                              ttl=int(body.get("ttl") or _Gg.DEFAULT_TTL),
-                              why=why, src="ui", label=label)
-            sid = str(body.get("session") or "").strip()
-            if r.get("ok") and sid and act in ("allow", "deny", "never"):
-                d = _resolve_sid(sid)
-                if d is None:
-                    r["resume"] = {"error": "没有这个会话（许可已经记下了）"}
-                else:
-                    # ★★ 先把"该跟它说什么"拼好，再决定立刻发还是排队（2026-10-28）。
-                    #   上一版把排队那段放在拼话之前，`text` 那时还不存在 ——
-                    #   lambda 会在**后台线程里**炸 NameError，而那个异常没人看得见，
-                    #   表现就是"批了以后什么都不发生"。
-                    if act in ("allow", "never"):
-                        # ★ 秒 → 分钟（`ttl` 存秒；说给人听用分钟）
-                        word = ("只放行这一次" if r.get("mode") == _Gg.ONCE
-                                else "接下来 %d 分钟内不再问"
-                                     % max(1, round(int(r.get("ttl") or 0) / 60)))
-                        text = ("人已经允许了这一步（%s）：%s\n"
-                                "现在**重新执行刚才被拦下的那一步**，"
-                                "内容一个字都别改 —— 许可是按内容签名的，"
-                                "改了就变成另一步，又要重新问一遍。做完继续原来的活。"
-                                % (word, label or sig))
-                        if act == "never":
-                            # ★ 这句必须说：人点的是「以后别问」，但那条**还没生效**。
-                            #   不说的话，模型会以为"以后这类都免了"，然后开始
-                            #   连做十次 —— 而第九次会被重新拦，人会觉得"它疯了"。
-                            _pf = r.get("proposal") or {}
-                            text += ("\n另外：人把它记成了一条**待采纳**的"
-                                     "「以后这类都别问」。**它现在还没生效**"
-                                     "（要人采纳才不问），所以后面同样的动作照旧可能被拦，"
-                                     "被拦了就照旧等 —— 别当成已经放开了。")
-                    else:
-                        text = ("人**不同意**这一步：%s\n"
-                                "不要换个写法再试同一件事（那等于绕过人的决定），"
-                                "也不要换别的工具达到同样效果。"
-                                "直接给结论：这件事为什么做不到、需要人做什么。"
-                                % (label or sig))
-                    proc = _active_proc(d)
-                    if proc and proc.poll() is None:
-                        # ★ 这一轮还在**收尾**（本我复核，常见 20 秒~3 分钟）。
-                        #   原来这里直接拒绝，而拒绝理由界面不显示 —— 人看到的只有
-                        #   「已允许 · 重新发一次同样的动作才会用掉它」，再点也一样拒绝。
-                        #   ⇒ 改成排队：收完自动接着跑。
-                        _ctxq = body.get("ctx")
-                        _q2 = _queue_pending(d, proc, "say",
-                                             {"text": text, "ctx": _ctxq, "internal_grant_resume": True,
-                                              "_request_id": body.get("_request_id")})
-                        r["resume"] = ({"queued": True,
-                                        "note": "这一轮还在收尾，收完自动接着跑"} if _q2 else
-                                       {"error": "已有其他请求在排队；许可已保存，但本次续跑没有排入"})
-                    else:
-                        code, out = _continue(d, text, ctx=body.get("ctx"), user_input=False)
-                        r["resume"] = out if code == 200 else {"error": out}
-            # ★ 这一行被我在 2026-10-28 重排那段时误删过一次，后果是
-            #   `/api/grants` 的请求一路落到文件末尾的「没有这个接口」（404）——
-            #   而界面把它读成"没批成"，端到端探针也当场红了。
-            #   凡是"分支末尾的 return"，重排时最容易一起被带走。
-            return self._json(r, 200 if r.get("ok") else 400)
-
-        if path in ("/api/facts/drop", "/api/facts/edit", "/api/facts/prune"):
-            # ★ 三个改事实的动作。**删/改都先备份**，且都是"人按的"——
-            #   所以这里不做"要不要人确认"的判断，界面那一侧用两次点击上膛。
-            from loop import facts as _Ff
-            sc = str(body.get("scope") or "project")
-            kd = str(body.get("kind") or "")
-            if not kd:
-                return self._json({"ok": False, "error": "要指明是哪个类型的事实"}, 400)
-            if path.endswith("/drop"):
-                r = _Ff.drop(sc, kd, int(body.get("n") or 0), ROOT)
-            elif path.endswith("/edit"):
-                r = _Ff.edit_entry(sc, kd, int(body.get("n") or 0),
-                                   str(body.get("text") or ""), ROOT)
-            else:
-                _d = body.get("days")
-                r = _Ff.prune(sc, kd, int(_d) if _d not in (None, "") else None, ROOT)
-            return self._json(r, 200 if r.get("ok") else 400)
-
-        if path == "/api/memory/revert":
-            # ★ 回退：拿一份备份盖回记忆文件（2026-10-26）。
-            #   这是**唯一**能覆盖记忆文件的接口，所以它的边界校验收在最里面
-            #   （`memperms.target_ok`）：只认 HABITS.md / tree/*.md / agent-memory*/MEMORY.md。
-            from loop import memperms as _MPr
-            r = _MPr.revert(str(body.get("region") or ""), str(body.get("file") or ""),
-                            str(body.get("backup") or ""),
-                            str(body.get("why") or ""), ROOT)
-            return self._json(r, 200 if r.get("ok") else 400)
-
-        if path.startswith("/api/sessions/") and path.endswith("/say"):
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/say")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            text = (body.get("text") or "").strip()
-            if not text:
-                return self._json({"error": "说点什么呢"}, 400)
-            # ★ 旧格式会话（只有 trace.jsonl、没有 session.json）续不了。
-            #   拦在这里说人话：不拦的话，报错来自深层的 `--resume`，
-            #   人会以为是"服务坏了" —— 而真实原因只是"这一轮没留下可续的存档"。
-            if (d / "events.jsonl").exists() is False and (d / "trace.jsonl").exists() \
-                    and not (d / "session.json").exists():
-                return self._json({"error": "这是旧格式的会话（轨迹只留了一份、没留可续的存档），"
-                                            "能翻着看，但不能接着跑。想继续就在新会话里重说一遍。"}, 409)
-            _imgs = body.get("images")
-            _ctx = body.get("ctx")
-            proc = _active_proc(d)
-            if proc and proc.poll() is None:
-                # ★ 排队，不拒绝（2026-10-28）：见 _queue_after 的说明。
-                _q = _queue_pending(d, proc, "say", dict(body, text=text))
-                if not _q:
-                    return self._json({"error": "已有请求在排队，这条消息尚未接收，请保留后重试",
-                                       "accepted": False, "queued": False}, 409)
-                return self._json({"queued": True, "accepted": True, "session": d.name,
-                                   "note": "这一轮还在收尾，收完自动接着跑"}, 200)
-            code, out = _continue(d, text, body.get("min_reads"),
-                                  body.get("min_chars"), body.get("max_turns"),
-                                  images=_imgs, ctx=_ctx, crew=(body.get("crew") or "l0"))
-            return self._json(out, code)
-
-        if path.startswith("/api/sessions/") and path.endswith("/pin"):
-            # 置顶/取消置顶。可逆、无害，所以只有一道关：会话得存在。
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/pin")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            want = bool(body.get("pinned"))
-            mark = d / "pinned"
-            try:
-                if want:
-                    mark.write_text("", encoding="utf-8")
-                elif mark.exists():
-                    mark.unlink()
-            except OSError as e:
-                return self._json({"error": "写不进去：%s" % e}, 500)
-            return self._json({"ok": True, "pinned": want})
-
-        if path.startswith("/api/sessions/") and path.endswith("/rename"):
-            # 改名是可逆动作（再改回来就行），所以只要一道关：标题别为空、别太长。
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/rename")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            # 压掉换行和多余空格：标题是一行，带换行会把左栏撑开
-            title = " ".join(str(body.get("title") or "").split())[:40]
-            nf = d / "title.txt"
-            try:
-                if title:
-                    nf.write_text(title, encoding="utf-8")
-                elif nf.exists():
-                    nf.unlink()          # 空标题 = 恢复成 task.md 第一行
-            except OSError as e:
-                return self._json({"error": "写不进去：%s" % e}, 500)
-            return self._json({"ok": True, "title": title})
-
-        if path.startswith("/api/sessions/") and path.endswith("/delete"):
-            # ★ 删目录是**不可逆**的，所以两道关：显式 confirm，且不许删正在跑的。
-            #   和"不可逆动作先停"是同一条道理 —— 只是这里人已经在界面上点了确认。
-            d = _resolve_sid(path[len("/api/sessions/"):-len("/delete")].strip("/"))
-            if d is None:
-                return self._json({"error": "没有这个会话"}, 404)
-            if not body.get("confirm"):
-                return self._json({"error": "删除要带 confirm: true"}, 400)
-            proc = _active_proc(d)
-            if proc and proc.poll() is None:
-                return self._json({"error": "这个会话还在跑，别删"}, 409)
-            from loop import workbench as _WB, debugging as _DBG
-            if _WB.registry()["threads"].get(d.name, {}).get("projectless"):
-                _DBG.stop_conversation(d.name)
-            try:
-                shutil.rmtree(d)
-            except OSError as e:
-                return self._json({"error": "删除未完成：%s" % e}, 500)
-            return self._json({"ok": True, "deleted": d.name})
-
-        if path == "/api/policy":
-            # ★ 改门禁档位（2026-10-27 用户：「权限这个按钮能不能直接出下拉选」）。
-            #   原来是启动参数，进程起来就定了，界面上只能看不能改。
-            #   ★ 这条是**人的入口**：要带钥匙（默认拒绝那一层已经挡住 agent），
-            #     而且改到 trusted 必须显式带 confirm —— 它意味着「不再逐条问你」。
-            want = str(body.get("policy") or "").strip()
-            if want not in POLICY_CHOICES:
-                return self._json({"ok": False,
-                                   "error": "不认识的档位：%s（只认 %s）"
-                                            % (want or "空", " / ".join(POLICY_CHOICES))}, 400)
-            if want == "trusted" and not body.get("confirm"):
-                return self._json({"ok": False, "need_confirm": True,
-                                   "why": "trusted = 不再逐条问你。底线清单仍然拦凭据读写、"
-                                          "写系统目录、改放权配置这三类 —— 但其余都不问了。"})
-            if want == POLICY:
-                return self._json({"ok": True, "policy": POLICY,
-                                   "note": "本来就是「%s」" % POLICY_CN[want]})
-            _bad = _save_policy(want)
-            if _bad:
-                return self._json({"ok":False,"error":_bad,"policy":POLICY,"note":"保存失败，旧有效权限保留"},503)
-            POLICY = want
-            return self._json({"ok": True, "policy": POLICY,
-                               "note": "已改成「%s」，只影响**后面开始**的轮次" % POLICY_CN[want]
-                                       + ("；" + _bad if _bad else "")})
-
-        if path == "/api/models":
-            # ★ 五个动作（2026-10-26）：save / del / select / swap / import_env。
-            #   ★ 这里**没有**「把 key 读出来给我」这一类动作 —— 只有写和掩码。
-            from loop import models as _MD
-            r = _MD.user_action(body)
-            if r.get("ok"):
-                r["state"] = _MD.public()
-            return self._json(r)
-
-        return self._json({"error": "没有这个接口"}, 404)
+            return self._json({"ok": True, "queued": True,
+                               "note": "将在当前执行步完成后暂停；继续时会先收揽断点前的进度"})
+        # 没有活动进程时也留一份步边界控制记录（命令行/探针同一条路径），
+        # 但不生成待办，避免下次普通发言被误当成暂停恢复。
+        CTRL.request_stop(d, why=body.get("why") or "界面请求步边界暂停",
+                          after_turn=True)
+        return self._json({"ok": True, "note": "当前没有在跑的任务"})
 
     def log_message(self, *a):
         return
@@ -2809,10 +2643,11 @@ def main(argv=None) -> int:
     srv = WorkbenchHTTPServer(("127.0.0.1", a.port), H)
     from loop import agent_gateway
     agent_gateway.origin = "http://127.0.0.1:%d" % srv.server_address[1]
-    from loop import conversation_record, repository_staging, scheduled_tasks, subtasks
+    from loop import conversation_record, imagine_jobs, repository_staging, scheduled_tasks, subtasks
     SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
     SCHEDULED_TASKS.start()
     threading.Thread(target=subtasks.recover,args=(sys.modules[__name__],),daemon=True).start()
+    threading.Thread(target=imagine_jobs.recover, args=(_resolve_sid,), daemon=True).start()
     threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
     threading.Thread(target=repository_staging.recover, name="repository-staging-recovery", daemon=True).start()
     from loop import project_task_view, project_transaction
@@ -2830,6 +2665,7 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         print("\n停了。")
     finally:
+        imagine_jobs.close()
         SCHEDULED_TASKS.close()
         srv.server_close()
         from loop import verification_workspace
