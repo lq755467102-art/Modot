@@ -23,16 +23,28 @@ def _check_office_archive(archive, label):
         raise ValueError("不是有效的 " + label + " 包")
 
 
+def _delimited_rows(lines, delimiter):
+    import csv
+
+    def checked_lines():
+        for line in lines:
+            if "\x00" in line:
+                raise ValueError("表格文本包含二进制内容")
+            yield line
+
+    return csv.reader(checked_lines(), delimiter=delimiter, strict=True)
+
+
 def _read_table(data, file_format, source_hash):
     import csv
-    from io import BytesIO, StringIO
+    from io import BytesIO, StringIO, TextIOWrapper
 
-    workbook = None
     if file_format == "xlsx":
         import os
         from zipfile import ZipFile
 
-        with ZipFile(BytesIO(data)) as archive:
+        source = BytesIO(data) if isinstance(data, bytes) else data
+        with ZipFile(source) as archive:
             _check_office_archive(archive, "XLSX")
         os.environ["OPENPYXL_LXML"] = "False"
         os.environ["OPENPYXL_DEFUSEDXML"] = "True"
@@ -41,13 +53,19 @@ def _read_table(data, file_format, source_hash):
 
         if not DEFUSEDXML:
             raise ValueError("缺少 XLSX 安全 XML 解析器")
-        workbook = openpyxl.load_workbook(BytesIO(data), read_only=True, keep_links=False)
+        source.seek(0)
+        workbook = openpyxl.load_workbook(source, read_only=True, keep_links=False)
         parser = "openpyxl-" + openpyxl.__version__
         notes = ["单元格按工作表行号定位。公式显示原式，未执行计算。"]
         for sheet in workbook.worksheets[:TABLE_MAX_SHEETS]:
             sheet.reset_dimensions()
         tables = ((sheet.title, sheet.iter_rows(values_only=True)) for sheet in workbook.worksheets)
-    else:
+        return _collect_tables(tables, source_hash, parser, notes, workbook)
+
+    delimiter = "," if file_format == "csv" else "\t"
+    parser = "delimited-text-v1"
+    notes = ["行号按表格记录计数，带引号的跨行单元格仍属于同一行。"]
+    if isinstance(data, bytes):
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -55,11 +73,24 @@ def _read_table(data, file_format, source_hash):
         if "\x00" in text:
             raise ValueError("表格文本包含二进制内容")
         csv.field_size_limit(len(data))
-        delimiter = "," if file_format == "csv" else "\t"
-        tables = [(file_format.upper(), csv.reader(StringIO(text, newline=""), delimiter=delimiter, strict=True))]
-        parser = "delimited-text-v1"
-        notes = ["行号按表格记录计数，带引号的跨行单元格仍属于同一行。"]
+        rows = _delimited_rows(StringIO(text, newline=""), delimiter)
+        return _collect_tables([(file_format.upper(), rows)], source_hash, parser, notes)
 
+    csv.field_size_limit(data.seek(0, 2))
+    for encoding in ("utf-8-sig", "gb18030"):
+        data.seek(0)
+        text_stream = TextIOWrapper(data, encoding=encoding, newline="")
+        try:
+            rows = _delimited_rows(text_stream, delimiter)
+            return _collect_tables([(file_format.upper(), rows)], source_hash, parser, notes)
+        except UnicodeDecodeError:
+            if encoding == "gb18030":
+                raise
+        finally:
+            text_stream.detach()
+
+
+def _collect_tables(tables, source_hash, parser, notes, workbook=None):
     sheets, segments, warnings = [], [], []
     remaining = TEXT_BUDGET
     try:
@@ -99,21 +130,27 @@ def _read_table(data, file_format, source_hash):
                 notes=notes, total=len(segments))
 
 
-# `parser_process.py` 提供隔离目录中的输入副本。
-# 先核对内容哈希，再按 PDF 或文档结构提取带位置的文本段。
+# 小文件使用隔离目录中的副本；分块导入的附件由宿主核对后提供只读句柄。
 def parse(request):
     from pathlib import Path
     import hashlib
     from io import BytesIO
 
+    if request.get("file_input"):
+        return _parse_source(request, sys.stdin.buffer)
     data = Path(request["path"]).read_bytes()
     if (
         len(data) > 2 * 1024 * 1024
         or hashlib.sha256(data).hexdigest() != request["hash"]
     ):
         raise ValueError("Source changed")
+    return _parse_source(request, BytesIO(data), table_bytes=data)
+
+
+def _parse_source(request, source, *, table_bytes=None):
     if request["format"] in {"csv", "tsv", "xlsx"}:
-        return _read_table(data, request["format"], request["hash"])
+        return _read_table(table_bytes if table_bytes is not None else source,
+                           request["format"], request["hash"])
     segments = []
     warnings = []
     remaining = TEXT_BUDGET
@@ -132,7 +169,7 @@ def parse(request):
         import pypdf
 
         parser = "pypdf-" + pypdf.__version__
-        reader = pypdf.PdfReader(BytesIO(data), strict=True)
+        reader = pypdf.PdfReader(source, strict=True)
         if reader.is_encrypted:
             raise ValueError("PDF 受密码保护，尚未解析")
         total = len(reader.pages)
@@ -154,7 +191,7 @@ def parse(request):
         from xml.etree import ElementTree as ET
 
         parser = "docx-xml-v1-python-" + sys.version.split()[0]
-        with ZipFile(BytesIO(data)) as archive:
+        with ZipFile(source) as archive:
             _check_office_archive(archive, "DOCX")
             xml = archive.read("word/document.xml")
             if b"<!DOCTYPE" in xml.upper() or b"<!ENTITY" in xml.upper():

@@ -1,4 +1,5 @@
 """Verify the backing files independently of staged reads and command receipts."""
+import errno
 import os
 import subprocess
 import sys
@@ -6,8 +7,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from loop import project_task_view
 from loop import project_transaction as transactions
 from loop import workbench as W
+from loop.windows_paths import io_path
 from tools.test_conversations import ConversationFixture
 
 
@@ -23,6 +26,65 @@ class ProjectTransactions(ConversationFixture, unittest.TestCase):
 
     def view(self, name="one"):
         return transactions.View.create(self.store, self.project, name)
+
+    def deep_data_root(self):
+        # 150 UTF-16 units leaves the stage directory reachable but places the
+        # two UUIDs and ".pending" at the Win32 path boundary without the NUL.
+        padding = 150 - len(str(self.root).encode("utf-16-le")) // 2
+        data = self.root / ("暂" * max(1, padding - 1)) if padding > 0 else self.root
+        io_path(data).mkdir(exist_ok=True)
+        return data
+
+    def test_deep_data_edit_stages_and_publishes(self):
+        for kind, data in (("short", self.root), ("deep", self.deep_data_root())):
+            with self.subTest(kind=kind, data=data), patch.object(W.P, "data_root", return_value=data):
+                self.source.write_bytes(b"original")
+                view = transactions.View.create(project_task_view.store(), self.project, "edit")
+                try:
+                    view.edit("source.txt", "first", b"original", b"candidate")
+                    entry = view.entries["source.txt"]
+                    pending = view.directory / (entry["id"] + ".pending")
+                    if kind == "deep":
+                        self.assertGreaterEqual(len(str(pending).encode("utf-16-le")) // 2, 260)
+                    self.assertFalse(io_path(pending).exists())
+                    self.assertEqual(view.read("source.txt", 0, 20), b"candidate")
+                    self.assertEqual(self.source.read_bytes(), b"original")
+                    self.assertEqual(view.publish(lambda: None), ["source.txt"])
+                    self.assertEqual(self.source.read_bytes(), b"candidate")
+                    self.assertFalse(io_path(view.directory).exists())
+                finally:
+                    if io_path(view.directory).exists():
+                        view.discard()
+
+    def test_failed_deep_data_handoff_keeps_existing_draft_and_original(self):
+        with patch.object(W.P, "data_root", return_value=self.deep_data_root()):
+            view = transactions.View.create(project_task_view.store(), self.project, "edit")
+            try:
+                view.edit("source.txt", "first", b"original", b"first draft")
+                entry = view.entries["source.txt"]
+                pending = view.directory / (entry["id"] + ".pending")
+                upper = view.directory / (entry["id"] + ".upper")
+                self.assertGreaterEqual(len(str(pending).encode("utf-16-le")) // 2, 260)
+                revision = view.revision()
+                actual_replace = os.replace
+                attempted = []
+
+                def reject_pending(source, destination, *args, **kwargs):
+                    if Path(source).name == pending.name and Path(destination).name == upper.name:
+                        attempted.append(io_path(Path(source)).read_bytes())
+                        raise OSError(errno.EACCES, "forced pending handoff failure")
+                    return actual_replace(source, destination, *args, **kwargs)
+
+                with patch.object(transactions.os, "replace", side_effect=reject_pending):
+                    with self.assertRaisesRegex(OSError, "forced pending handoff failure"):
+                        view.edit("source.txt", "rejected", b"first draft", b"second draft")
+                self.assertEqual(attempted, [b"second draft"])
+                self.assertFalse(io_path(pending).exists())
+                self.assertEqual(view.revision(), revision)
+                self.assertEqual(view.read("source.txt", 0, 20), b"first draft")
+                self.assertEqual(self.source.read_bytes(), b"original")
+            finally:
+                view.discard()
 
     def test_read_through_and_byte_writes_touch_only_the_selected_files(self):
         big = self.project / "unused.bin"

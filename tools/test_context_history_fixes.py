@@ -73,7 +73,7 @@ class BudgetAndSummary(unittest.TestCase):
         self.assertFalse(list((self.session.dir/'context-checkpoints').glob('p-*-latest.json')),
                          'native view must not publish a second independent pointer')
         row=json.loads(previous);self.assertEqual(len(row['checkpointId']),32)
-        cp=json.loads((self.session.dir/'context-checkpoints'/('cp-'+row['checkpointId']+'.json')).read_text())
+        cp=json.loads((self.session.dir/'context-checkpoints'/('cp-'+row['checkpointId']+'.json')).read_text(encoding='utf-8'))
         self.assertEqual(row['candidateVersion'],cp['candidateVersion'])
         real=C.atomic_json
         def fail(path,value):
@@ -96,8 +96,8 @@ class BudgetAndSummary(unittest.TestCase):
         source=self.source()
         with request_owner(self.session,'executor'),patch.object(self.provider,'chat',return_value=Reply(SUMMARY)),patch.object(C,'atomic_json',side_effect=crash_after_commit):
             with self.assertRaises(SystemExit):C.prepare(self.provider,source)
-        row=json.loads(V.summary_path(self.session).read_text())
-        cp=json.loads((self.session.dir/'context-checkpoints'/('cp-'+row['checkpointId']+'.json')).read_text())
+        row=json.loads(V.summary_path(self.session).read_text(encoding='utf-8'))
+        cp=json.loads((self.session.dir/'context-checkpoints'/('cp-'+row['checkpointId']+'.json')).read_text(encoding='utf-8'))
         self.assertEqual(row,cp['workSummary'])
         resumed=V.project(SimpleNamespace(**vars(self.session)),'executor',source)
         self.assertEqual(C.fingerprint(resumed),cp['candidateVersion'])

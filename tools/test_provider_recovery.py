@@ -174,8 +174,24 @@ class RecoveryTests(unittest.TestCase):
         final = dict(choices=[dict(message=dict(content='recovered'), finish_reason='stop')])
         with patch.object(provider, '_once', return_value=final) as transport:
             self.assertEqual(provider.chat(history, []).text, 'recovered')
-        sent = json.loads(transport.call_args.args[0].data)['messages']
+        from loop.context_inspection import model_request_parameters
+
+        packet = json.loads(transport.call_args.args[0].data)
+        sent = packet['messages']
         self.assertEqual(sent[-2]['reasoning_content'], 'retained')
         self.assertEqual(sent[-1], dict(role='assistant',content=summary,reasoning_content=''))
+        self.assertEqual(model_request_parameters(packet), {
+            "protocol": "chat_completions", "reasoningEffort": "low", "thinkingMode": "enabled",
+            "maxOutputTokens": provider.max_tokens,
+        })
+
+        provider.reasoning_effort = "none"
+        packet = provider._body(history, [])
+        self.assertEqual(packet["thinking"], {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", packet)
+        self.assertEqual(model_request_parameters(packet)["thinkingMode"], "disabled")
+
+        provider.reasoning_effort = ""
+        self.assertNotIn("thinkingMode", model_request_parameters(provider._body(history, [])))
 
 if __name__=='__main__': unittest.main()

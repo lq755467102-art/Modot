@@ -93,11 +93,11 @@ function FileActions({path,before,after,onSource,onDiff,related}:{path:string;be
 /** Opening is owned by an explicit user action. Background refresh never chooses a new version. */
 export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,onRemember,onClose,onEvidence,onFeedback,onDisplayedFrames,allowCorrections=false,activation}:{bookmark?:ReviewBookmark;onRemember?:(value:ReviewBookmark)=>void;conversationId:string;runId?:string;running?:boolean;initial?:ReviewLocation;allowCorrections?:boolean;activation?:number;
   onDisplayedFrames?:(owner:string,run:string,frames:string[])=>void;
-  onClose:()=>void;onEvidence:(owner:string,action:string|null,run?:string)=>void;onFeedback:(text:string)=>void}) {
+  onClose:()=>void;onEvidence:(owner:string,action:string|null,run?:string)=>void;onFeedback?:(text:string)=>void}) {
   const base=`/api/v2/conversations/threads/${queryString(conversationId)}`;
   const openWorkroomMenu = useWorkroomChangeMenu();
   const visible = activation !== undefined;
-  const [scopeChoice,setScope]=useState(bookmark?.scope ?? (initial?.kind==="range"?"run":initial?"operation":""));
+  const [scopeChoice,setScope]=useState(bookmark?.scope ?? initial?.scope ?? (initial?.kind==="range"?"run":initial?"operation":""));
   const [resource,setResource]=useState(bookmark?.resource ?? initial?.resourceId ?? "");const [run,setRun]=useState(bookmark?.run ?? initial?.runId ?? runId ?? "");
   const [operation,setOperation]=useState(bookmark?.operation ?? initial?.changeId ?? "");
   const [frozen,setFrozen]=useState<PinnedReview|undefined>(bookmark ? bookmark.frozen :
@@ -382,7 +382,7 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
           setSelection({kind:'code',conversationId,sourceKind:viewer.kind,id:viewer.id,revision:viewer.revision,fileIndex:viewer.index,path:viewer.file.path,side:selectedSide,line,endLine:line,hash:viewer.file[selectedSide]?.hash||undefined});}}/></div>}
       {selection&&<section className="code-selection-feedback" aria-label="所选代码反馈"><p>选中 {selection.path} · {selection.side==="before"?sideTitle.before:selection.side==="staged"?sideTitle.staged:sideTitle.after} 第 {selection.line} 行</p>
         {selection.id!==viewer?.id||selection.fileIndex!==viewer?.index||selection.revision!==viewer?.revision?<p>当前阅读位置已变化，下面意见仍绑定先前选中的保留版本。</p>:null}
-        <button onClick={()=>onFeedback(`请解释这个明确保留的代码版本，先用 read_code_history 只读核对：\n${JSON.stringify(selection)}\n历史不是当前文件；请说明这行的作用和可能的问题，不要自动改动。`)}>将此版本交给 Agent 解释</button>
+        {onFeedback && <button onClick={()=>onFeedback(`请解释这个明确保留的代码版本，先用 read_code_history 只读核对：\n${JSON.stringify(selection)}\n历史不是当前文件；请说明这行的作用和可能的问题，不要自动改动。`)}>将此版本交给 Agent 解释</button>}
         {allowCorrections&&<CorrectionForm conversationId={conversationId} target={selection}/>}
         <button onClick={()=>setSelection(undefined)}>取消代码选择</button></section>}
     </>}

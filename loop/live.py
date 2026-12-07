@@ -51,7 +51,7 @@
     ★ 封顶是**成本闸**，不是判据 —— 它拦的是"这个任务烧太多钱"，
       不是"活干完没有"。到顶之后会**明说**（emit 一条），不是静默降级。
 """
-# 主要引用方包括 `legacy_entry.py` 和 `bin/accept.py`。
+# 主要引用方包括 `bin/run-task.py` 和 `bin/accept.py`。
 from __future__ import annotations
 
 import json
@@ -442,3 +442,31 @@ class Watcher:
         return {"calls": self._calls, "says": self._says,
                 "notes": self._notes_total, "capped": self._capped,
                 "actions": len(self._actions)}
+
+
+def cli_watcher(session, root, task):
+    """Attach optional live checks to a standalone CLI run."""
+    from . import tools
+
+    provider = None
+    attempted = False
+    lock = threading.Lock()
+
+    def review_provider():
+        nonlocal provider, attempted
+        with lock:
+            if not attempted:
+                attempted = True
+                try:
+                    from .provider import OpenAICompatProvider
+
+                    provider = OpenAICompatProvider(profile="HARNESS_REVIEW")
+                except Exception:
+                    pass
+            return provider
+
+    def recheck(command, timeout=120):
+        return tools.exec_readonly(command, timeout=timeout, skip_if_busy=True, root=root)
+
+    return Watcher(session, task=task, prov_get=review_provider, exec_fn=recheck,
+                   recheck_fn=lambda event: tools.recheck_argv(event, root))

@@ -1,0 +1,59 @@
+.workroom-atlas {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--app-bg);
+  color: var(--app-ink);
+}
+.workroom-atlas-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+  flex: none;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--app-line);
+  font-size: 12px;
+}
+.workroom-atlas-controls label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.workroom-atlas-controls select { font: inherit; max-width: min(260px, 52vw); }
+.workroom-atlas-controls button { font: inherit; }
+.workroom-atlas-message { margin: 4px 12px; font-size: 12px; overflow-wrap: anywhere; }
+.workroom-atlas-viewer { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
+.workroom-atlas-inspect {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--app-panel);
+}
+.workroom-atlas-inspect > .code-review-drawer,
+.workroom-atlas-inspect > .evidence-inspector {
+  position: static;
+  width: auto;
+  flex: 1;
+  min-height: 0;
+}
+.workroom-atlas-history {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex: none;
+  overflow-x: auto;
+  padding: 6px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.workroom-atlas-history button { flex: none; font: inherit; }
+.workroom-atlas-history button[aria-pressed="true"] {
+  background: var(--app-selected);
+  color: var(--app-accent);
+}
+.workroom-atlas-open[aria-pressed="true"] { color: var(--app-accent); background: var(--app-selected); }
+.workroom-workspace .nav-tabs:has([data-workroom-atlas-nav]) { flex-wrap: wrap; }

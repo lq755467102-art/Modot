@@ -2,7 +2,7 @@
 // 执行和授权结果由后端提供，本地存储保留界面状态及用户尚未提交的内容。
 // 主要引用方包括 `main.tsx` 和 `AgentHome.tsx`。
 
-import {lazy,Suspense,useEffect,useRef,useState} from "react";
+import { useCallback, lazy,Suspense,useEffect,useRef,useState} from "react";
 import {useQueryClient} from '@tanstack/react-query';
 import {loadJSON,saveJSON} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
@@ -28,6 +28,7 @@ import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLi
 import {ResourceLinks, type ImageArtifactPage, type LinkedFileTarget, type ResourceSidePage, type WebLinkPage} from "./ResourceLinks";
 import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
+import type { AtlasActivity } from "./workroomAtlasData";
 import "./workroom-link-pages.css";
 const WorkroomPage=lazy(()=>import("./WorkroomPage"));
 const PluginManagementShell=lazy(()=>import('./PluginManagementShell'));
@@ -44,7 +45,10 @@ const helpPages = {shortcuts:"快捷键", about:"关于 Modot"} as const;
 // 冷启动进入新聊天，将用户在当前窗口选中的会话同步给设置和工作间。
 export function App() {
   const [conversationId,setConversationId]=useState("");
-  return <UiLanguageProvider><ApplicationSettings conversationId={conversationId}><ConversationDockProvider owner={conversationId}>
+  function clearDeletedConversation(id:string) {
+    setConversationId(current=>current===id?"":current);
+  }
+  return <UiLanguageProvider><ApplicationSettings conversationId={conversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
     <ApplicationShell conversationId={conversationId} onSelection={setConversationId}/>
   </ConversationDockProvider></ApplicationSettings></UiLanguageProvider>;
 }
@@ -60,6 +64,13 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
   const [draftTarget,setDraftTarget] = useState<DraftTarget>();
   const draftWriter = useRef<WriteActiveDraft>(null);
   const [workroomFile, setWorkroomFile] = useState<WorkroomFileRequest>();
+  const [atlasWatchOwner, setAtlasWatchOwner] = useState("");
+  const [atlasActivity, setAtlasActivity] = useState<AtlasActivity>();
+  const updateAtlasActivity = useCallback((activity: AtlasActivity) => {
+    setAtlasActivity(old => old?.owner === activity.owner && old.latest === activity.latest &&
+      JSON.stringify(old.revisions) === JSON.stringify(activity.revisions) &&
+      JSON.stringify(old.runs) === JSON.stringify(activity.runs) ? old : activity);
+  }, []);
   const [sidebarPages,setSidebarPages]=useState<ResourceSidePage[]>([]);
   const [workroomPages,setWorkroomPages]=useState<WebLinkPage[]>([]);
   const [workroomTabs,setWorkroomTabs]=useState<Record<string,string>>({});
@@ -269,9 +280,9 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
       <AgentHome chatActive={surface==="agent"} schedulesActive={surface==="schedules"}
           onOpenSchedules={()=>switchSurface("schedules")} onOpenChat={()=>switchSurface("agent")} sidebarOpen={leftOpen} onHideSidebar={()=>setLeftOpen(false)} chromeCommand={command} onWorkbench={() => switchSurface("workbench")} onOpenWorkroomFile={openWorkroomFile} handoff={handoff}
           linkPages={sidebarPages} onCloseLinkPage={id=>setSidebarPages(old=>old.filter(page=>page.id!==id))}
-          onOpenImageArtifact={openImageArtifact}
+          onOpenImageArtifact={openImageArtifact} atlasWatchOwner={atlasWatchOwner} onAtlasActivity={updateAtlasActivity}
           onOpenWeb={(owner,url)=>{if(owner===conversationId)openWebPage({kind:"web",href:url.href,label:url.host,conversationId:owner},"sidebar");}}
-          onHandoffHandled={() => setHandoff(undefined)} onSelection={onSelection}
+          onHandoffHandled={() => setHandoff(undefined)} selected={conversationId} onSelection={onSelection}
           onDraftTarget={setDraftTarget} draftWriter={draftWriter} onNewChatBlockedReason={setNewChatBlockedReason} />
       {memoryVisited&&<div className="application-surface" inert={!!settingsPage} data-surface="memory" hidden={surface!=='memory'}><MemoryPage visible={surface==='memory'} conversationId={conversationId} onManageMemory={()=>openCatalog({page:'memory'})}/></div>}
       {extensionsVisited&&<div className="application-surface" inert={!!settingsPage} data-surface="extensions" hidden={surface!=='extensions'}>
@@ -293,6 +304,7 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
         <div className="workroom-file-view" hidden={!!activeWorkroomPage}>
         <PanelBoundary><Suspense fallback={<p role="status">正在打开工作间…</p>}><WorkroomPage conversationId={conversationId} chromeCommand={command}
           fileRequest={workroomFile} onClearFileRequest={()=>setWorkroomFile(undefined)} onOpenConversation={()=>switchSurface('agent')}
+          onOpenFile={openWorkroomFile} onAtlasWatch={setAtlasWatchOwner} atlasActivity={atlasActivity}
           visible={inWorkroom && !activeWorkroomPage} onHandoff={(value,newDraft,stayInWorkroom)=>{
           setHandoff({...value,id:++handoffSerial.current,owner:newDraft?"":conversationId});
           if(newDraft || !stayInWorkroom)switchSurface("agent");

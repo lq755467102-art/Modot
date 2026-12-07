@@ -6,9 +6,49 @@ import { api, loadJSON, saveJSON } from "./client";
 import { Message } from "./Panels";
 import { CorrectionForm } from "./Corrections";
 import type { Artifact, ArtifactRead } from "./generated";
+import { useUiLanguage } from "./UiLanguage";
 
-// 正文由成果版本接口给出，图片用已授权的预览数据，Markdown 交给 `Panels.tsx` 的消息渲染。
-function Preview({ value }: { value: ArtifactRead }) {
+function ArtifactVideo({conversationId, artifactId, versionId, title}: {
+  conversationId: string;
+  artifactId: string;
+  versionId: string;
+  title: string;
+}) {
+  const { t } = useUiLanguage();
+  const [url, setUrl] = useState<string>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | undefined;
+    setUrl(undefined);
+    setError("");
+    window.workbench.artifactVideo({conversationId, artifactId, versionId}).then(bytes => {
+      if (!active) return;
+      objectUrl = URL.createObjectURL(new Blob([bytes], {type: "video/mp4"}));
+      setUrl(objectUrl);
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof Error ? reason.message : String(reason));
+    });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [conversationId, artifactId, versionId]);
+
+  if (error) return <p role="alert">{error}</p>;
+  if (!url) return <p role="status">{t("正在加载视频…")}</p>;
+  return <video aria-label={title} src={url} controls playsInline preload="metadata"
+    style={{maxWidth: "100%", maxHeight: "65vh"}}
+    onError={() => setError(t("视频无法播放，可导出此版本查看。"))}/>;
+}
+
+// 视频走宿主分块读取，图片和文本沿用已授权版本的预览数据。
+function Preview({ conversationId, value }: { conversationId: string; value: ArtifactRead }) {
+  if (value.version.mime === "video/mp4") {
+    return <ArtifactVideo conversationId={conversationId} artifactId={value.id}
+      versionId={value.version.id} title={value.title}/>;
+  }
   if (value.dataUrl)
     return (
       <img
@@ -67,7 +107,7 @@ function ArtifactVersionView({
           <button onClick={() => view.refetch()}>重新核对成果</button>
         </p>
       )}
-      {view.data && (
+      {view.data && !view.error && (
         <>
           <CorrectionForm
             key={versionId}
@@ -93,7 +133,7 @@ function ArtifactVersionView({
               )}
             </p>
           )}
-          <Preview value={view.data} />
+          <Preview conversationId={conversationId} value={view.data} />
         </>
       )}
       {offset > 0 && (
@@ -107,7 +147,7 @@ function ArtifactVersionView({
         </button>
       )}
       <button
-        disabled={!view.data}
+        disabled={!view.data || !!view.error}
         onClick={() =>
           window.workbench
             .exportOutput({ conversationId, artifactId: item.id, versionId })
@@ -192,10 +232,11 @@ function ArtifactVersionView({
               ? "两版内容相同"
               : "两版内容不同"}
           </p>
-          {comparison.left.dataUrl || comparison.right.dataUrl ? (
+          {[comparison.left, comparison.right].some(value =>
+            value.dataUrl || value.version.mime === "video/mp4") ? (
             <div className="artifact-image-comparison">
-              <Preview value={comparison.left} />
-              <Preview value={comparison.right} />
+              <Preview conversationId={conversationId} value={comparison.left} />
+              <Preview conversationId={conversationId} value={comparison.right} />
             </div>
           ) : (
             <pre>{comparison.diff}</pre>

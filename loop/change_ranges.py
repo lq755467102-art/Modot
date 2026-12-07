@@ -82,7 +82,6 @@ def materialize(ident,rid,scope,run_id=None):
     with FileLock(W.home()/'change-store.lock'),H.database() as db:
         baseline=(db.execute('SELECT snapshot FROM run_baselines WHERE thread=? AND resource=? AND run=?',(ident,rid,run_id)).fetchone()
             if scope=='run' else db.execute('SELECT snapshot FROM baselines WHERE thread=? AND resource=?',(ident,rid)).fetchone())
-        if not baseline:raise W.Problem('baseline_missing','此范围尚无已保留基线；不会用当前文件冒充操作前版本',404)
         filters = " AND json_extract(data,'$.source.runId')=?" if scope == "run" else ""
         parameters = (ident, rid, run_id) if scope == "run" else (ident, rid)
         rows=db.execute("SELECT data FROM changes WHERE thread=? AND json_extract(data,'$.resourceId')=?"+filters+" ORDER BY seq LIMIT 4097",parameters).fetchall()
@@ -92,12 +91,24 @@ def materialize(ident,rid,scope,run_id=None):
             H.authorize(ident,r)
             if r.get('revision') and H.version({k:v for k,v in r.items() if k!='revision'})!=r['revision']:
                 raise W.Problem('history_changed','累计差异引用的原操作记录发生变化',409)
+        if baseline:
+            baseline_id = baseline[0]
+        else:
+            # A staged writeback can retain exact touched files without copying
+            # the project. Replay those originals and declare incomplete coverage.
+            retained = any(row.get('capturePaths') and row['state'] == 'observed' and row.get('after')
+                           and any(file.get('attribution') == 'verified_file_write' for file in row['files'])
+                           for row in changes)
+            if not retained:
+                raise W.Problem('baseline_missing','此范围尚无已保留基线；不会用当前文件冒充操作前版本',404)
+            baseline_id = H.store_snapshot(db, dict(version=1, coverage='baseline-unavailable', files={},
+                                                   reason='仅保留了实际写回文件的前后版本。'))
         signature=dict(format=1,conversationId=ident,resourceId=rid,scope=scope,runId=run_id if scope=='run' else None,
-            baseline=baseline[0],sources=[dict(id=r['id'],revision=r.get('revision'),state=r['state']) for r in changes])
+            baseline=baseline_id,sources=[dict(id=r['id'],revision=r.get('revision'),state=r['state']) for r in changes])
         version=H.version(signature)
         if db.execute('SELECT 1 FROM ranges WHERE thread=? AND id=?',(ident,version)).fetchone():return load(db,ident,version)
         H.metadata_capacity(db,8*1024*1024)
-        snapshot = H.load_snapshot(db, baseline[0])
+        snapshot = H.load_snapshot(db, baseline_id)
         scoped = snapshot["coverage"] == "baseline-unavailable"
         initial = dict(snapshot["files"])
         current=dict(initial);issues={};attributions={};links={};unresolved=set();external=[]
@@ -149,7 +160,7 @@ def materialize(ident,rid,scope,run_id=None):
                 attribution='derived_verified_writes' if attributions.get(path)=={'verified_file_write'} else 'observed_during_actions',
                 sourceIds=list(dict.fromkeys(links.get(path,[])))))
         result=dict(id=version,conversationId=ident,resourceId=rid,resourcePath=value['path'],scope=scope,
-            runId=signature['runId'],baseline=baseline[0],sourceVersions=signature['sources'],
+            runId=signature['runId'],baseline=baseline_id,sourceVersions=signature['sources'],
             files=files,issues=list(issues.values()),incomplete=bool(issues),derived=True,
             externalEditsSeparated=external,created=time.time(),
             notice='累计版本由保留的前后版本技术合成，排除可分离的外部编辑；不是当前磁盘文件。命令期间观测变化不自动归功于 Agent。重叠、缺失和未结束动作明确列出。')

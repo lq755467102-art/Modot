@@ -12,7 +12,7 @@ import {AnswerCitations} from "./AnswerCitation";
 import { Message } from "./Panels";
 import { parentEvent, projectConversation, roleLabel, type ConversationItem } from "./conversationProjection";
 import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment,SubtaskOverviewItem } from "./generated";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api,queryString } from "./client";
 import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
 import { RunChangeCard } from "./RunChanges";
@@ -300,6 +300,15 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
   const items=useMemo(()=>projectConversation(events),[events]);
+  const queryClient = useQueryClient();
+  const newestVideo = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--)
+      if (items[i].event.act === "video_generation_result") return items[i].id;
+  }, [items]);
+  useEffect(() => {
+    if (conversationId && newestVideo)
+      void queryClient.invalidateQueries({queryKey: ["artifacts", conversationId]});
+  }, [conversationId, newestVideo, queryClient]);
   const subtasksByRun = useMemo(() => {
     const grouped = new Map<string, SubtaskOverviewItem[]>();
     for (const task of subtasks ?? []) {
@@ -322,7 +331,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   }));
   const detailOpen=(item:ConversationItem)=>disclosureOpen(item.id,
     !!item.thoughtOnly && look.think==="expand");
-  const candidate=(item:typeof items[number])=>item.kind==="activity"
+  const candidate=(item:typeof items[number])=>item.event.act === "video_generation_result" ? undefined : item.kind==="activity"
     ? look.think!=="hide"&&detailOpen(item)?item.explanation:undefined
     : item.kind==="message"&&item.role!=="user"&&look.output==="type"?item.text:undefined;
   // Preserve the playback order of recorded multi-role runs.
@@ -356,6 +365,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       if (!run || !isNative(item) || !isLive(item)) continue;
       if (unfinishedThoughts.has(item.id)) waitingRuns.add(run);
       if (item.kind !== "message" || item.role === "user" ||
+          item.event.act === "video_generation_result" ||
           item.event.act === "ask_human" || item.event.act === "needs_human") continue;
       const boundary = item.thoughtBoundaries?.find(part => unfinishedThoughts.has(part.thoughtId));
       if (waitingRuns.has(run)) bodyLimits.set(item.id, 0);
@@ -363,7 +373,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     }
   }
   const visible = items.filter((item, index) => bodyLimits.get(item.id) !== 0 &&
-    (barrier < 0 || isNative(item) || index <= visibleThrough));
+    (barrier < 0 || item.event.act === "video_generation_result" || isNative(item) || index <= visibleThrough));
   const lastActiveRun=useRef<string>(undefined);
   useLayoutEffect(()=>{
     if(active&&runId)lastActiveRun.current=runId;
@@ -555,7 +565,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   for(const group of groups) {
     const item=group.items.at(-1)!;
     const run=item.event.run_id;
-    if(!run||!outcomes.has(run))continue;
+    if(!run||!outcomes.has(run)||item.event.act==="video_generation_result")continue;
     const previous=cardAnchors.get(run);
     cardAnchors.set(run,{fallback:group.items[0].id,summary:item.role==="executor"&&item.roleSummary?group.items[0].id:previous?.summary});
   }
@@ -564,7 +574,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   for(const group of groups){
     const first = group.items[0], event = first.event;
     // The projection also supplies the role for older executor records.
-    const role = ["planner","executor","reviewer"].includes(first.role)
+    const role = event.act !== "video_generation_result" && ["planner","executor","reviewer"].includes(first.role)
       ? first.role : undefined;
     const scope = role ? JSON.stringify([event.run_id??null,role,event.childId||event.agent_id]) : undefined;
     const previous = segments.at(-1);

@@ -41,6 +41,7 @@ import os
 import time
 from pathlib import Path
 
+from . import model_capabilities
 from .model_catalog import PROVIDERS, model_source, request_headers
 
 # 角色名 → 环境变量前缀（和 provider 里那套保持一致）
@@ -98,6 +99,8 @@ def load() -> dict:
         out["error"] = "models.json 结构或版本不兼容，原文件保留；禁止覆盖写入"
         return out
     out["profiles"] = profiles
+    if isinstance(d.get("runtimeCapabilities"), dict):
+        out["runtimeCapabilities"] = d["runtimeCapabilities"]
     out.update({role: str(d.get(role) or "") for role in ROLES})
     return out
 
@@ -191,6 +194,8 @@ def public() -> dict:
                 "key_masked": _mask(x.get("api_key")),
                 "has_key": bool(x.get("api_key")),
                 "at": x.get("at") or "",
+                "capabilityDiscovery": bool(model_capabilities.family(x.get("base_url", ""))),
+                **model_capabilities.selection(x),
             }
         )
     eff = {}
@@ -208,6 +213,10 @@ def public() -> dict:
                 "none": "没配",
             }.get(r.get("source") or "none", "?"),
             "overridden": r.get("overridden") or [],
+            "profileId": r.get("profileId", ""),
+            "capabilityDiscovery": r.get("capabilityDiscovery", False),
+            **model_capabilities.selection(r),
+            **({"reasoningSource": r["reasoningSource"]} if r.get("reasoningSource") else {}),
         }
     return {
         "ok": True,
@@ -247,6 +256,8 @@ def user_action(body):
             pid=str(body.get("id") or ""),
             role=str(body.get("role") or "main"),
         )
+    if act == "capabilities":
+        return refresh_capabilities(str(body.get("id") or ""), body.get("expectedRevision"))
     with FileLock(path().with_suffix(".lock")):
         if (
             body.get("expectedRevision") is not None
@@ -270,6 +281,8 @@ def user_action(body):
                 max_tokens=body.get("max_tokens"),
                 max_output_tokens=body.get("max_output_tokens"),
             )
+        if act == "reasoning":
+            return set_reasoning(str(body.get("id") or ""), body.get("reasoningEffort"))
         if act == "del":
             return remove(str(body.get("id") or ""))
         if act == "select":
@@ -282,6 +295,70 @@ def user_action(body):
 
 
 # ── 改档案 ────────────────────────────────────────────────────────
+def _capability_binding(data, pid):
+    if pid:
+        profile = next((item for item in data["profiles"] if item["id"] == pid), None)
+        return profile, profile
+    route = resolve()
+    if route.get("profileId"):
+        return _capability_binding(data, route["profileId"])
+    identity = model_capabilities.binding(route)
+    stored = data.get("runtimeCapabilities", {})
+    if stored.get("binding") != identity:
+        stored = {"binding": identity}
+        data["runtimeCapabilities"] = stored
+    return route, stored
+
+
+def refresh_capabilities(pid, expected_revision=None):
+    """Fetch without holding the settings lock and apply only to the same connection."""
+    from .filelock import FileLock
+
+    current_revision = revision()
+    stale = dict(ok=False, code="stale_models", error="模型配置已变化，请刷新后重新探测")
+    if expected_revision is not None and expected_revision != current_revision:
+        return stale
+    route, _ = _capability_binding(load(), pid)
+    if not route or not route.get("model") or not model_capabilities.family(route.get("base_url", "")):
+        return dict(ok=False, code="capability_unavailable", error="当前连接没有可探测的模型能力目录")
+    if not route.get("capabilityDiscovery", True):
+        return dict(ok=False, code="capability_unavailable", error="请为当前端点配置同一连接的 API Key")
+    result = probe(base_url=route["base_url"], api_key=route["api_key"], selected_model=route["model"])
+    if not result.get("ok"):
+        return dict(ok=False, code="capability_probe_failed", error=result["why"])
+    if not result.get("selectedModelFound"):
+        return dict(ok=False, code="capability_model_missing", error="当前端点没有返回所选模型的目录信息")
+
+    with FileLock(path().with_suffix(".lock")):
+        if revision() != current_revision:
+            return stale
+        data = load()
+        current, record = _capability_binding(data, pid)
+        if not current or model_capabilities.binding(current) != model_capabilities.binding(route):
+            return stale
+        if caps := result.get("selectedCapabilities"):
+            record["capabilities"] = caps
+        else:
+            record.pop("capabilities", None)
+        saved = save(data)
+        return {**saved, "capabilities": caps} if saved.get("ok") and caps else saved
+
+
+def set_reasoning(pid, effort):
+    data = load()
+    route, record = _capability_binding(data, pid)
+    if not route or not route.get("model") or not record:
+        return dict(ok=False, error="当前模型连接不存在，请刷新后重选")
+    if not model_capabilities.family(route.get("base_url", "")) or not route.get("capabilityDiscovery", True):
+        return dict(ok=False, error="当前连接没有可用的思考档探测")
+    selected = model_capabilities.selection(record)
+    if not isinstance(effort, str) or (effort and effort not in
+                                      selected.get("capabilities", {}).get("reasoningEfforts", ())):
+        return dict(ok=False, code="reasoning_unsupported", error="这份连接未报告所选思考档，请刷新能力后重选")
+    record["reasoningEffort"] = effort
+    return save(data)
+
+
 def _clean_url(u: str) -> str:
     u = str(u or "").strip().rstrip("/")
     if u and not (u.startswith("http://") or u.startswith("https://")):
@@ -373,6 +450,11 @@ def upsert(
         # Explicitly rebind limits when changing the identity of a model profile.
         for field in ("max_tokens", "max_output_tokens"):
             cur.pop(field, None)
+    new_connection = dict(cur, base_url=url or cur["base_url"], model=model or cur["model"],
+                          api_key=str(api_key or "").strip() or cur["api_key"])
+    if model_capabilities.binding(new_connection) != model_capabilities.binding(cur):
+        cur.pop("capabilities", None)
+        cur.pop("reasoningEffort", None)
     if name:
         cur["name"] = name[:60]
     if url:
@@ -584,6 +666,25 @@ def resolve(role: str = "main") -> dict:
                     out[field] = output_limit(prof[field], minimum)
                 except ValueError:
                     pass
+    identity = model_capabilities.binding(out)
+    if prof and identity == model_capabilities.binding(prof):
+        out.update(model_capabilities.selection(prof), profileId=prof["id"])
+    else:
+        stored = d.get("runtimeCapabilities", {})
+        if stored.get("binding") == identity:
+            out.update(model_capabilities.selection(stored))
+    kind = model_capabilities.family(out["base_url"])
+    key_source = srcs.get("api_key")
+    key_base = (prof.get("base_url") if key_source == "models" and prof
+                else cred.get(pre + "BASE_URL") if key_source == "creds" else "")
+    out["capabilityDiscovery"] = bool(kind and out["api_key"] and
+        (not key_base or model_capabilities.family(key_base) == kind))
+    if os.environ.get(pre + "REASONING"):
+        out["reasoningSource"] = "env"
+    elif "reasoningEffort" in out:
+        out["reasoningSource"] = "profile"
+    elif cred.get(pre + "REASONING"):
+        out["reasoningSource"] = "credentials"
     # 整体来源按 **key** 算：没有 key，端点和模型名再齐也用不了。
     out["source"] = srcs.get("api_key") or (
         next(iter(srcs.values())) if srcs else "none"
@@ -597,8 +698,10 @@ def probe(
     pid: str = "",
     role: str = "main",
     timeout: float = 15.0,
+    *,
+    selected_model: str = "",
 ) -> dict:
-    """问端点「你有哪些模型」。**只回名字，绝不回 key。**
+    """回传可选模型及可识别的能力。凭据只用于端点请求。
 
     为什么要这个（2026-10-27 用户：「像 workbuddy 那样有清单可以选」）
         让人手填模型名，等于让他去猜对方的命名（`deepseek-chat` / `deepseek-flash` /
@@ -743,9 +846,41 @@ def probe(
             "source": src,
             "why": "端点没回任何模型名（可能这个网关不支持 /models）",
         }
+    kind = model_capabilities.family(base)
+    entries = {}
+    if kind:
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] in names:
+                if caps := model_capabilities.from_model(kind, item):
+                    entries.setdefault(item["id"], caps)
+    selected = model_capabilities.find_model(items, selected_model) if selected_model else {}
+    selected_caps = model_capabilities.from_model(kind, selected)
+    if kind == "grok" and selected_model and "reasoningEfforts" not in selected_caps:
+        # xAI's language catalogue can carry reasoning fields missing from /models.
+        try:
+            supplemental = urllib.request.Request(base + "/language-models", headers=request_headers(base, key))
+            with opener.open(supplemental, timeout=timeout) as response:
+                payload = response.read(1024 * 1024 + 1)
+            extra = json.loads(payload) if len(payload) <= 1024 * 1024 else {}
+            rows = extra.get("models", []) if isinstance(extra, dict) else []
+            if isinstance(rows, list):
+                detail = model_capabilities.find_model(rows, selected_model)
+                if not detail and selected.get("id"):
+                    detail = model_capabilities.find_model(rows, selected["id"])
+            else:
+                detail = {}
+            if detail:
+                selected = selected or detail
+                selected_caps = {**model_capabilities.from_model(kind, detail), **selected_caps}
+        except urllib.error.HTTPError as error:
+            error.close()
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
     return {
         "ok": True,
         "models": names,
+        **({"capabilitiesByModel": entries} if entries else {}),
+        **({"selectedModelFound": bool(selected), "selectedCapabilities": selected_caps} if selected_model else {}),
         "source": src,
         "count": len(names),
         "base_url": safe_reason(public_url(base)),

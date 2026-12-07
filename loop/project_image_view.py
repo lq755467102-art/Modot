@@ -48,7 +48,7 @@ def _parameters(value, gcode):
     return plane, layer, layer_index, align, object_id, rotation, mirror, crop
 
 
-def read(path, view, *, expected_hash=None, logical_path=None):
+def read(path, view, *, expected_hash=None, logical_path=None, opened=None):
     logical = logical_path or path
     is_gcode = logical.suffix.lower() in GCODE_SUFFIXES
     try:
@@ -66,7 +66,8 @@ def read(path, view, *, expected_hash=None, logical_path=None):
             image, geometry = gcode_preview.render(raw, plane, object_id, layer, layer_index, align)
             geometry.update(plane=plane, object_id=object_id, layer=layer, layer_index=layer_index, align=align)
         else:
-            source = image_evidence.read(path, limit=2 * 1024 * 1024, expected_hash=expected_hash, logical_path=logical)
+            source = image_evidence.read(path, limit=2 * 1024 * 1024, expected_hash=expected_hash,
+                                         logical_path=logical, opened=opened)
             source_hash = source["hash"]
             with Image.open(BytesIO(base64.b64decode(source["data_url"].split(",", 1)[1]))) as original:
                 image = ImageOps.exif_transpose(original).convert("RGBA")

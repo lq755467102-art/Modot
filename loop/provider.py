@@ -16,9 +16,11 @@
 # 主要引用方包括 `subtasks.py` 和 `execution_policy.py`。
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from http.client import IncompleteRead
 import json
 import os
+from pathlib import Path
 import queue
 import re
 import ssl
@@ -133,7 +135,7 @@ def _image_failure(error, status=None):
                          kind="image_input", status=status, can_fallback=False)
 
 
-def _http_failure(error):
+def _http_failure(error, *, native_video=False):
     kind,fallback=_kind_of(error.code)
     if retryable(error.code) and kind=='bad_request':kind='server'
     details=None
@@ -142,7 +144,10 @@ def _http_failure(error):
         try:
             detail=json.loads(error.read(65536)).get('error')
             details=_context_limit_error(detail)
-            if not details:media_error=_image_failure(detail,error.code)
+            if not details and native_video:
+                from .gemini_video import video_failure
+                media_error = video_failure(detail, error.code)
+            if not details and not media_error:media_error=_image_failure(detail,error.code)
         except (ValueError,AttributeError,OSError):pass
     result=media_error or ProviderError('模型接口 HTTP %s'%error.code,kind='context_limit' if details else kind,
                          status=error.code,can_fallback=False if details else fallback)
@@ -295,6 +300,7 @@ class Reply:
         self.finish_reason = finish_reason
         self.input_image_urls = None
         self.input_image_actions = None
+        self.video_deliveries = ()
         self.recovered_transport = None
 
     @property
@@ -327,6 +333,7 @@ def assistant_tool_calls(calls, turn: int = 0) -> list[dict]:
                 "arguments": (_args if isinstance(_args, str)
                               else json.dumps(_args or {}, ensure_ascii=False)),
             },
+            **({"extra_content": c["extra_content"]} if c.get("extra_content") else {}),
         })
     return out
 
@@ -424,6 +431,8 @@ class StreamAcc:
                 slot = self._calls.setdefault(i, {"id": "", "name": "", "args": ""})
                 if tc.get("id"):
                     slot["id"] = tc["id"]
+                if tc.get("extra_content"):
+                    slot["extra_content"] = tc["extra_content"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     slot["name"] += fn["name"]
@@ -450,7 +459,8 @@ class StreamAcc:
                     bad = "参数不是合法 JSON（%s）：%s" % (e, raw[:120])
                     args = {"_raw": raw}
             calls.append({"id": s["id"] or ("call_%d" % i), "name": s["name"], "args": args,
-                          **({"_bad_args": bad} if bad else {})})
+                          **({"_bad_args": bad} if bad else {}),
+                          **({"extra_content": s["extra_content"]} if s.get("extra_content") else {})})
         return Reply(text="".join(self._text), tool_calls=calls,
                      reasoning="".join(self._reason), usage=self._usage,
                      finish_reason=self._finish)
@@ -552,6 +562,14 @@ class MockProvider(Provider):
         return Reply(text=step.get("text", ""), finish_reason=step.get("finish_reason", ""))
 
 
+def supports_native_video(provider):
+    from .gemini_video import supports
+
+    return any(not getattr(item, "_native_video_rejected", False)
+               and supports(getattr(item, "base_url", ""), getattr(item, "model", ""))
+               for item in getattr(provider, "chain", (provider,)))
+
+
 class OpenAICompatProvider(Provider):
     """OpenAI 兼容端点（已用 DeepSeek 实测）。
 
@@ -632,13 +650,14 @@ class OpenAICompatProvider(Provider):
         try:self.request_context_limit=max(0,int(os.environ.get(pre+'CTX') or 0))
         except (ValueError,TypeError):self.request_context_limit=0
         self.model_name_cn = _m.get("name") or ""
-        # 思考档（实测智谱 glm-5.3-flash 默认思考很重：能把几千 token 全花在推理上）
-        self.reasoning_effort = (os.environ.get(pre + "REASONING")
-                                 or cred.get(pre + "REASONING", ""))
-        # Modot's default output budget is independent of input context.
-        from .models import output_limit
         matched_profile = (_m if self.model == _m.get("model")
                            and self.base_url == str(_m.get("base_url") or "").rstrip("/") else {})
+        reasoning_profile = matched_profile if self.api_key == matched_profile.get("api_key") else {}
+        self.reasoning_effort = (os.environ.get(pre + "REASONING")
+                                 or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
+        self.model_capabilities = reasoning_profile.get("capabilities") or {}
+        # Keep the Modot output budget independent of input context.
+        from .models import output_limit
         self.model_output_limit = matched_profile.get("max_output_tokens")
         self.max_tokens = 128000
         self.max_tokens_source = "service_default"
@@ -736,16 +755,31 @@ class OpenAICompatProvider(Provider):
             append_updates(*owner, messages)
         wire_messages = [private_keys.clean(m.to_dict()) for m in messages]
         service = model_source(self.base_url) or {}
-        if (service.get("id") == "deepseek" and self.model in {"deepseek-flash", "deepseek-v4-pro"}
-                and self.reasoning_effort != "none"):
+        video_frames = self._project_video(owner, wire_messages)
+        for message in wire_messages:
+            for call in message.get("tool_calls") or ():
+                extra = call.pop("extra_content", None)
+                google = extra.get("google") if isinstance(extra, dict) else None
+                if not isinstance(google, dict):
+                    continue
+                model = google.get("modot_model")
+                signature = google.get("thought_signature")
+                if (service.get("id") == "gemini" and model in (None, self.model)
+                        and isinstance(signature, str) and signature):
+                    call["extra_content"] = {"google": {"thought_signature": signature}}
+        deepseek_thinking = service.get("id") == "deepseek" and (
+            self.model in {"deepseek-flash", "deepseek-v4-pro"}
+            or bool(getattr(self, "model_capabilities", {}).get("reasoningEfforts"))
+        )
+        if deepseek_thinking and self.reasoning_effort != "none":
             # Injected working notes retain their assistant role. The thinking
             # endpoint also requires the field on those non-tool messages.
             for message in wire_messages:
                 if message["role"] == "assistant":
                     message.setdefault("reasoning_content", "")
         parts = {i: m.context_parts for i, m in enumerate(messages) if getattr(m, "context_parts", ())}
-        for i, m in enumerate(messages):
-            marker = getattr(m, "image_action", None)
+        for i, message in enumerate(messages):
+            marker = getattr(message, "image_action", None)
             if marker:
                 parts[i] = (*parts.get(i, ()), ("imageAction", marker["id"]))
         body = RequestBody({
@@ -759,10 +793,17 @@ class OpenAICompatProvider(Provider):
             capability = getattr(self, "model_output_limit", None)
             if capability and output > capability:
                 output = capability
+        from . import gemini_video, video_inputs
+        if any(video_inputs.marker(part) for message in wire_messages
+               for part in (message["content"] if isinstance(message.get("content"), list) else ())):
+            output = min(output, gemini_video.OUTPUT_LIMIT)
         if output > 0:
             body[service.get("completion_limit_field", "max_tokens")] = output
         if self.reasoning_effort:
-            body["reasoning_effort"] = self.reasoning_effort
+            if deepseek_thinking:
+                body["thinking"] = {"type": "disabled" if self.reasoning_effort == "none" else "enabled"}
+            if not deepseek_thinking or self.reasoning_effort != "none":
+                body["reasoning_effort"] = self.reasoning_effort
         if tools:
             body["tools"] = [{"type": "function", "function": t} for t in tools]
         if stream:
@@ -771,7 +812,106 @@ class OpenAICompatProvider(Provider):
             #   DeepSeek / OpenAI 都认；真遇到不认的服务端会 400 ——
             #   那时把这一行去掉，代价是流式下没有精确用量。
             body["stream_options"] = {"include_usage": True}
+        body.video_frames = video_frames
         return body
+
+    def _project_video(self, owner, messages):
+        """Translate fallback clips before budgeting; keep native markers local until dispatch."""
+        from . import video_inputs
+        from .workbench import Problem
+
+        native = supports_native_video(self)
+        summary = owner is None or getattr(owner[0], "context_summary_active", False)
+        frames = {}
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list) or not any(video_inputs.marker(part) for part in content):
+                continue
+            if summary:
+                message["content"] = video_inputs.summary_content(content)
+                continue
+            if native:
+                continue
+            parts = []
+            for part in content:
+                marker = video_inputs.marker(part)
+                if not marker:
+                    parts.append(part)
+                elif not marker["attachment"]:
+                    try:
+                        result = video_inputs.frames(Path(owner[0].dir).name, marker)
+                    except Problem as error:
+                        parts.append({"type": "text", "text": error.message})
+                        continue
+                    image = result["image"]
+                    url = image["data_url"]
+                    description = "本机抽帧「%s」，画面时间戳 %s" % (
+                        marker["name"], json.dumps(result["frames"], ensure_ascii=False))
+                    parts.extend([{"type": "text", "text": description},
+                                  {"type": "image_url", "image_url": {"url": url}}])
+                    frames[marker["id"]] = (marker, url, image["bytes"])
+            message["content"] = parts or "（视频附件可通过资料读取工具按时间定位。）"
+        return frames
+
+    @contextmanager
+    def _dispatch(self, body, source, should_stop):
+        from . import gemini_video, video_inputs
+        from .attachments import check_submission_access
+        from .context_inspection import active_request, capture
+        from .context_manager import ContextBlocked
+        from .image_evidence import request_image_urls
+        from .workbench import Problem
+
+        markers = [marker for message in body["messages"]
+                   for part in (message["content"] if isinstance(message.get("content"), list) else ())
+                   if (marker := video_inputs.marker(part))]
+        image_urls = request_image_urls(body["messages"])
+        frames = [value for value in getattr(source, "video_frames", {}).values()
+                  if value[1] in image_urls]
+        deliveries = [dict(marker, mode="local_frames", bytes=byte_count)
+                      for marker, _, byte_count in frames]
+        if not markers and not frames:
+            yield self._request(body), deliveries, False
+            return
+
+        owner = active_request.get()
+        if owner is None:
+            raise ContextBlocked("无法核对视频附件所属会话。")
+        ident = Path(owner[0].dir).name
+
+        def authorize(marker):
+            try:
+                video_inputs.authorize(ident, marker)
+            except Problem as error:
+                raise ContextBlocked(error.message) from error
+
+        for marker in markers + [value[0] for value in frames]:
+            authorize(marker)
+        if not markers:
+            yield self._request(body), deliveries, False
+            return
+
+        check_submission_access(body)
+        guard = getattr(self, "request_guard", None)
+        if guard is not None:
+            guard()
+
+        def resolve(marker):
+            try:
+                return video_inputs.resolve(ident, marker)
+            except Problem as error:
+                raise ContextBlocked(error.message) from error
+
+        with gemini_video.open_request(self, body, resolve, should_stop, authorize=authorize) as req:
+            check_submission_access(body)
+            if guard is not None:
+                guard()
+            from .completion_review import before_request
+            before_request()
+            req._context_observation = capture(self, body, request_parameters=req._model_request_parameters)
+            deliveries.extend(dict(marker, mode="native_video") for marker in markers
+                              if marker["id"] in req._gemini_video_ids)
+            yield req, deliveries, True
 
     def _request(self, body: dict) -> urllib.request.Request:
         from .attachments import check_submission_access
@@ -850,16 +990,22 @@ class OpenAICompatProvider(Provider):
         from .provider_recovery import Recovery
         from .model_observation import begin
         overrides = {} if max_tokens is None else dict(max_tokens=max_tokens)
-        body = prepare(self, self._body(messages, tools, **overrides), should_stop)
+        source = self._body(messages, tools, **overrides)
+        body = prepare(self, source, should_stop)
         context_attempt=0
         recovery = Recovery(self, should_stop)
         while True:
             recovery.check()
             observation = None
+            native = False
+            dispatch = ExitStack()
             try:
-                req = self._request(body)
+                req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
                 observation = begin(req, self, recovery, 'json')
                 d = self._once(req, recovery.check)
+                if native:
+                    from .gemini_video import normalize_response
+                    d = normalize_response(d, model=self.model)
                 observation.received(d)
                 if not isinstance(d, dict):
                     raise ProviderError('模型响应格式错误', kind='incomplete_stream')
@@ -887,7 +1033,7 @@ class OpenAICompatProvider(Provider):
                 recovery.emit('cancelled')
                 raise
             except urllib.error.HTTPError as e:
-                error=_http_failure(e)
+                error=_http_failure(e, native_video=native)
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
                 error = transport_failure(e)
             except (ValueError, KeyError, TypeError):
@@ -898,8 +1044,15 @@ class OpenAICompatProvider(Provider):
                 if observation is not None:
                     observation.finish(error=e)
                 raise
+            finally:
+                dispatch.close()
             if observation is not None:
                 observation.finish(error=error)
+            if error.kind == "video_input" and not getattr(self, "_native_video_rejected", False):
+                self._native_video_rejected = True
+                source = self._body(messages, tools, **overrides)
+                body = prepare(self, source, should_stop)
+                continue
             revised=_recover_context(self,body,error,context_attempt,recovery.check)
             if revised is not None:
                 body=revised;context_attempt+=1;continue
@@ -907,7 +1060,8 @@ class OpenAICompatProvider(Provider):
         m = (d.get("choices") or [{}])[0].get("message") or {}
         calls = [{"id": c.get("id") or "call_%d" % i,
                   "name": (c.get("function") or {}).get("name") or "",
-                  "args": json.loads((c.get("function") or {}).get("arguments") or "{}")}
+                  "args": json.loads((c.get("function") or {}).get("arguments") or "{}"),
+                   **({"extra_content": c["extra_content"]} if c.get("extra_content") else {})}
                  for i, c in enumerate(m.get("tool_calls") or [])]
         _fr = (d.get("choices") or [{}])[0].get("finish_reason") or ""
         _txt = m.get("content") or ""
@@ -936,6 +1090,7 @@ class OpenAICompatProvider(Provider):
         from .image_evidence import request_image_actions, request_image_urls
         result.input_image_actions = request_image_actions(body)
         result.input_image_urls = request_image_urls(body["messages"])
+        result.video_deliveries = deliveries
         observation.finish(reply=result)
         if result.only_tool_markup and not result.wants_tool:
             raise ProviderError('模型只返回了文字形式的工具标记，本次未执行工具。', kind='tool_text', can_fallback=False)
@@ -997,17 +1152,24 @@ class OpenAICompatProvider(Provider):
         from .provider_recovery import Recovery
         from .model_observation import begin
         overrides = {} if max_tokens is None else dict(max_tokens=max_tokens)
-        body = prepare(self, self._body(messages, tools, stream=True, **overrides), should_stop)
+        source = self._body(messages, tools, stream=True, **overrides)
+        body = prepare(self, source, should_stop)
         context_attempt=0
         recovery = Recovery(self, should_stop, request_timeout=request_timeout)
         while True:
             recovery.check()
             acc = StreamAcc()
-            req = self._request(body)
-            observation = begin(req, self, recovery, 'sse')
-            lines = self._iter_lines(req, recovery.check)
+            native = False
+            observation = lines = None
+            dispatch = ExitStack()
             try:
-                result = stream_reply(lines, on_delta, acc, strict=True, observation=observation)
+                req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
+                observation = begin(req, self, recovery, 'sse')
+                lines = self._iter_lines(req, recovery.check)
+                if native:
+                    from .gemini_video import normalize_stream
+                result = stream_reply(normalize_stream(lines, model=self.model) if native else lines, on_delta, acc,
+                                      strict=True, observation=observation)
                 recovery.check()
                 result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
@@ -1015,26 +1177,37 @@ class OpenAICompatProvider(Provider):
                 from .image_evidence import request_image_actions, request_image_urls
                 result.input_image_actions = request_image_actions(body)
                 result.input_image_urls = request_image_urls(body["messages"])
+                result.video_deliveries = deliveries
                 observation.finish(reply=result)
                 return result
             except Interrupted:
-                observation.finish(error=Interrupted())
+                if observation is not None:
+                    observation.finish(error=Interrupted())
                 recovery.emit('cancelled')
                 raise
             except urllib.error.HTTPError as e:
-                error=_http_failure(e)
+                error=_http_failure(e, native_video=native)
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
                 error = transport_failure(e)
             except ProviderError as e:
                 error = e
             except BaseException as e:
-                observation.finish(error=e)
+                if observation is not None:
+                    observation.finish(error=e)
                 raise
             finally:
                 close = getattr(lines, 'close', None)
                 if close:
                     close()
-            observation.finish(error=error)
+                dispatch.close()
+            if observation is not None:
+                observation.finish(error=error)
+            if (error.kind == "video_input" and acc.empty()
+                    and not getattr(self, "_native_video_rejected", False)):
+                self._native_video_rejected = True
+                source = self._body(messages, tools, stream=True, **overrides)
+                body = prepare(self, source, should_stop)
+                continue
             if not acc.empty() and on_delta:
                 on_delta('interrupted', '')
             revised=_recover_context(self,body,error,context_attempt,recovery.check) if acc.empty() else None

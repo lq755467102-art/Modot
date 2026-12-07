@@ -102,6 +102,7 @@ class View:
         self.failed_checks = record.get('failedChecks', {})
         self.latest_test = record.get('latestTest')
         self.verified_test = None
+        self.delivery_checks = {}
         self.undo_edits = {}
 
     @classmethod
@@ -171,6 +172,7 @@ class View:
     def changed(self):
         self.generation += 1
         self.verified = None
+        self.delivery_checks.clear()
 
     def save(self):
         self.record['generation'] = self.generation
@@ -190,6 +192,7 @@ class View:
             raise _conflict('暂存身份已变化')
         if updated['generation'] != self.generation:
             self.verified = self.verified_test = None
+            self.delivery_checks.clear()
         self.record = updated
         self.entries = updated['entries']
         self.generation = updated['generation']
@@ -524,11 +527,11 @@ class View:
             undo = 'before' if previous is not None and expected == entry['before'] else previous
             prior = self.undo_edits.get(key)
             self.undo_edits[key] = op, W.digest(data), undo
-            temporary = self._data(entry, 'pending')
+            temporary = io_path(self._data(entry, 'pending'))
             try:
                 self._capacity(self.entries, len(data))
                 temporary.write_bytes(data)
-                os.replace(temporary, self._data(entry))
+                os.replace(temporary, io_path(self._data(entry)))
             except BaseException:
                 if prior is None:
                     self.undo_edits.pop(key)
@@ -670,7 +673,7 @@ class View:
         self.record.update(phase='open', applying=[])
         self.save()
 
-    def publish(self, live, before=None, after=None):
+    def publish(self, live, before=None, after=None, *, on_published=None):
         if self.parent or self.record.get('checkOnly'):
             raise W.Problem('disposable_check', '临时检查层只能丢弃', 409)
         with self.lock, FileLock(W.writer_lock_path(self.project), check=live):
@@ -733,6 +736,9 @@ class View:
                 # Publication is already durable. Recovery owns any leftover backups.
                 if self.record['phase'] != 'published':
                     raise
+            else:
+                if plan and on_published:
+                    on_published(plan)
             return [e['name'] for e in plan]
 
     def release_swaps(self):

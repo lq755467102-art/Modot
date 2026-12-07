@@ -4,12 +4,31 @@
 
 import base64
 import difflib
+import hashlib
 import os
 from pathlib import Path
 import time
 import uuid
 from . import workbench as W, projects, runtime as RT
 from .filelock import FileLock
+from .windows_paths import io_path
+
+
+ARTIFACT_TOTAL_BYTES = 25 * 1024 * 1024
+VIDEO_CHUNK_BYTES = 2 * 1024 * 1024
+
+
+def _video_digest(handle, limit, destination=None):
+    digest = hashlib.sha256()
+    size = 0
+    while block := handle.read(VIDEO_CHUNK_BYTES):
+        size += len(block)
+        if size > limit:
+            return size, ""
+        digest.update(block)
+        if destination is not None:
+            destination.write(block)
+    return size, digest.hexdigest()
 
 
 # 按会话登记和成果 ID 查原条目，版本内容需要另走读取入口。
@@ -54,9 +73,11 @@ def project_version(ident, aid, version):
     return value
 
 
-# 成果发布保留原动作 `source`，如有图片，调用方可先解码并传入 `prepared_image`。
+# 成果发布保留原动作 `source`。宿主可提交已经下载的媒体成果。
 # 进入会话锁后重新核对输入与 `expectedVersion`，再追加版本。
-def publish(ident, body, source, *, prepared_image=None, validate_input=None):
+def publish(
+    ident, body, source, *, prepared_image=None, prepared_video=None, validate_input=None
+):
     title = str(body.get("title") or "成果")[:120]
     with FileLock(W.home() / ("artifact-" + ident + ".lock")):
         if validate_input:
@@ -70,11 +91,23 @@ def publish(ident, body, source, *, prepared_image=None, validate_input=None):
         retained = [v for a in entries.values() for v in a["versions"]]
         if len(entries) >= 20 and not current or len(retained) >= 50:
             raise W.Problem("artifact_limit", "本对话成果或版本数已达上限", 413)
+        remaining = ARTIFACT_TOTAL_BYTES - sum(v["bytes"] for v in retained)
         source_id = body.get("sourceAttachmentId")
         if source_id and body.get("text") is not None:
             raise W.Problem("invalid_artifact", "正文与源资料只能选择一种")
         extra = {}
-        if prepared_image is not None:
+        video = None
+        if prepared_video is not None:
+            from .video_frames import valid_signature
+
+            video = Path(prepared_video)
+            with io_path(video).open("rb") as handle:
+                if not valid_signature("mp4", handle.read(8)):
+                    raise W.Problem("invalid_video_output", "视频成果必须为 MP4")
+                handle.seek(0)
+                size, digest = _video_digest(handle, remaining)
+            mime, extension = "video/mp4", ".mp4"
+        elif prepared_image is not None:
             data, mime, extra = prepared_image
             if mime not in {"image/png", "image/jpeg"} or len(data) > 2 * 1024 * 1024:
                 raise W.Problem(
@@ -127,13 +160,15 @@ def publish(ident, body, source, *, prepared_image=None, validate_input=None):
                 raise W.Problem("invalid_format", "成果格式必须是 Markdown 或纯文本")
             mime = "text/markdown" if form == "markdown" else "text/plain"
             extension = ".md" if form == "markdown" else ".txt"
-        if sum(v["bytes"] for v in retained) + len(data) > 25 * 1024 * 1024:
+        if video is None:
+            size, digest = len(data), W.digest(data)
+        if size > remaining:
             raise W.Problem("artifact_limit", "成果保留体积已达上限", 413)
         aid = aid or uuid.uuid4().hex
         version = {
             "id": uuid.uuid4().hex,
-            "hash": W.digest(data),
-            "bytes": len(data),
+            "hash": digest,
+            "bytes": size,
             "mime": mime,
             "extension": extension,
             "created": time.time(),
@@ -157,7 +192,12 @@ def publish(ident, body, source, *, prepared_image=None, validate_input=None):
         W.change_registry(reserve)
         try:
             with destination.open("xb") as handle:
-                handle.write(data)
+                if video is None:
+                    handle.write(data)
+                else:
+                    with io_path(video).open("rb") as stream:
+                        if _video_digest(stream, size, handle) != (size, digest):
+                            raise W.Problem("artifact_changed", "视频成果在保存时已变化", 409)
                 handle.flush()
                 os.fsync(handle.fileno())
             W.change_registry(
@@ -178,7 +218,7 @@ def publish(ident, body, source, *, prepared_image=None, validate_input=None):
 
 
 # 按成果和版本读取已保留内容，每次检查读取授权和内容哈希。
-def read_version(ident, aid, vid, download=False):
+def read_version(ident, aid, vid, download=False, *, media_offset=None):
     item = artifact(ident, aid)
     version = next((v for v in item["versions"] if v["id"] == vid), None)
     if not version:
@@ -193,9 +233,6 @@ def read_version(ident, aid, vid, download=False):
     file = path_for(ident, aid, version)
     if file.stat().st_size != version["bytes"]:
         raise W.Problem("artifact_changed", "成果文件已变化", 409)
-    data = file.read_bytes()
-    if W.digest(data) != version["hash"]:
-        raise W.Problem("artifact_changed", "成果内容与已登记版本不一致", 409)
     title = version.get("title", item["title"])
     result = {
         "id": aid,
@@ -203,6 +240,27 @@ def read_version(ident, aid, vid, download=False):
         "version": projected,
         "fileName": title + version["extension"],
     }
+    if version["mime"] == "video/mp4":
+        if media_offset is not None and not 0 <= media_offset < version["bytes"]:
+            raise W.Problem("invalid_cursor", "视频读取偏移无效")
+        with file.open("rb") as handle:
+            if _video_digest(handle, version["bytes"]) != (version["bytes"], version["hash"]):
+                raise W.Problem("artifact_changed", "成果内容与已登记版本不一致", 409)
+            if media_offset is not None:
+                handle.seek(media_offset)
+                chunk = handle.read(VIDEO_CHUNK_BYTES)
+                end = media_offset + len(chunk)
+                result.update(data=base64.b64encode(chunk).decode(), byteOffset=media_offset,
+                              nextByteOffset=end if end < version["bytes"] else None)
+        artifact(ident, aid)
+        if download:
+            result["protectedRoot"] = str(W.home().resolve())
+        return result
+    if media_offset is not None:
+        raise W.Problem("invalid_cursor", "此成果不支持视频读取偏移")
+    data = file.read_bytes()
+    if W.digest(data) != version["hash"]:
+        raise W.Problem("artifact_changed", "成果内容与已登记版本不一致", 409)
     if download:
         result.update(
             data=base64.b64encode(data).decode(), protectedRoot=str(W.home().resolve())
@@ -284,6 +342,9 @@ def tool_read(root, aid, vid=None, offset=0):
                     "source": {"artifactId": aid},
                 },
             }
+        if value["version"]["mime"] == "video/mp4":
+            return {"ok": True, "id": aid, "version": value["version"],
+                    "url": f"retained-output:{aid}/{vid}"}
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise W.Problem("invalid_cursor", "文字偏移无效")
         text = value["text"]
@@ -327,7 +388,11 @@ def route(ident, parts, method, query, body):
     aid = parts[0]
     if len(parts) == 3 and parts[1] == "versions" and method == "GET":
         download = (query.get("download") or [""])[0] == "1"
-        value = read_version(ident, aid, parts[2], download)
+        try:
+            media_offset = int(query["mediaOffset"][0]) if "mediaOffset" in query else None
+        except (ValueError, TypeError, IndexError):
+            raise W.Problem("invalid_cursor", "视频读取偏移无效")
+        value = read_version(ident, aid, parts[2], download, media_offset=media_offset)
         if not download and "text" in value:
             try:
                 offset = max(0, int((query.get("offset") or ["0"])[0]))

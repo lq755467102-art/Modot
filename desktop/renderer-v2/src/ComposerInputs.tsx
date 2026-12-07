@@ -3,13 +3,20 @@
 import {useEffect,useRef,useState} from "react";
 import {useQuery} from "@tanstack/react-query";
 import {api} from "./client";
-import type {MessageAttachment} from "./generated";
+import type {Attachment, MessageAttachment} from "./generated";
 import {ImageViewport} from "./ImageViewport";
 import {RetainedDialog} from "./RetainedDialog";
 import {UiIcon} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
 
 export const attachmentImageKey=(conversationId:string)=>["attachment-image",conversationId] as const;
+export function attachmentNeedsReselection(item:MessageAttachment) {
+  return item.storage==="local_reference" && (item.availability==="moved" || item.availability==="changed");
+}
+
+export function isAttachmentImage(mime: string) {
+  return ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mime);
+}
 function useAttachmentImage(conversationId:string,id:string,thumbnail:boolean,enabled:boolean) {
   return useQuery({
     queryKey:[...attachmentImageKey(conversationId),id,thumbnail],
@@ -27,7 +34,8 @@ function AttachmentTile({conversationId,item,busy,onRemove,onPreview}:{
   const {t}=useUiLanguage();
   const tile=useRef<HTMLDivElement>(null);
   const [seen,setSeen]=useState(!!onRemove);
-  const isImage=item.mime.startsWith("image/");
+  const needsReselection=attachmentNeedsReselection(item);
+  const isImage=isAttachmentImage(item.mime) && !needsReselection;
   const thumbnail=useAttachmentImage(conversationId,item.id,true,seen&&isImage);
   useEffect(()=>{
     if(!isImage||seen||!tile.current)return;
@@ -45,6 +53,11 @@ function AttachmentTile({conversationId,item,busy,onRemove,onPreview}:{
         </button>
       : <UiIcon name="document"/>}
     <span title={item.name}>{item.name}</span>
+    {item.storage==="local_reference"&&<small className="attachment-reference-state"
+      title={needsReselection?t("原文件已移动或发生变化，请重新选择原文件。"):undefined}>
+      {t(needsReselection?"请重新选择原文件":"本地引用")}
+    </small>}
+    {item.copiedFrom&&<small className="attachment-reference-state">{t("会话副本")}</small>}
     {onRemove&&<button type="button" className="attachment-remove" disabled={busy}
       aria-label={t("移除附件 {name}",{name:item.name})} onClick={()=>onRemove(item.id)}><UiIcon name="close"/></button>}
   </div>;
@@ -55,11 +68,20 @@ export function MessageAttachments({conversationId,items,busy,onRemove}:{
 }) {
   const {t}=useUiLanguage();
   const [preview,setPreview]=useState<MessageAttachment>();
-  const selected=preview&&items.find(item=>item.id===preview.id);
+  // The historical card keeps its original identity while availability is checked live.
+  const sources=useQuery<{attachments:Attachment[]}>({
+    queryKey:["attachments",conversationId],
+    queryFn:()=>api("/api/v2/conversations/threads/"+encodeURIComponent(conversationId)+"/attachments"),
+    enabled:!onRemove && items.some(item=>item.storage==="local_reference"),
+  });
+  const viewItems=items.map(item=>item.storage==="local_reference"
+    ? {...item,availability:sources.data?.attachments.find(source=>source.id===item.id)?.availability ?? item.availability}
+    : item);
+  const selected=preview&&viewItems.find(item=>item.id===preview.id&&!attachmentNeedsReselection(item));
   const original=useAttachmentImage(conversationId,selected?.id??"",false,!!selected);
   if(!items.length)return null;
   return <div className="message-attachments" aria-label={t("消息附件")}>
-    {items.map(item=><AttachmentTile key={item.id} conversationId={conversationId} item={item}
+    {viewItems.map(item=><AttachmentTile key={item.id} conversationId={conversationId} item={item}
       busy={busy} onRemove={onRemove} onPreview={setPreview}/>)}
     {selected&&<RetainedDialog label={selected.name} open={true} onClose={()=>setPreview(undefined)}>
       {original.error?<p role="alert">{t("图片原件不可用。")}</p>:original.data

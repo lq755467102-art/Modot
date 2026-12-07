@@ -120,6 +120,19 @@ def note_scope(session, *, native=False):
     return cached[1]
 
 
+def atlas_basis(session, action):
+    """Bind a model's Atlas observation to the active executor and user demand."""
+    from .workbench import Problem
+
+    task = session.task_input
+    if (action.get("sessionId") != session.dir.name or not action.get("runId") or action["runId"] != session.run_id
+            or not action.get("nativeExecutor") or action.get("role") != "executor"
+            or not action.get("actionId") or not task.get("id") or type(task.get("revision")) is not int
+            or action.get("logicalTaskId") != task["id"] or action.get("demandRevision") != task["revision"]):
+        raise Problem("atlas_observation_scope", "图谱上报只接受当前原生执行动作和需求版本", 403)
+    return task
+
+
 def install(session, role, registry, *, contracts=False):
     def persist(summary, sources, corrections=None, **extra):
         from .workbench import Problem

@@ -907,7 +907,7 @@ def _prepare_source(root, target, lease, *, source_revision, readonly_source, tr
     return direct
 
 
-def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False):
+def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False, readonly_input=None):
     """Start an actual Windows AppContainer or fail before any user code runs."""
     if os.name != "nt":
         raise W.Problem("sandbox_unavailable", "此平台尚无已验证隔离执行器，未降级执行", 503)
@@ -1033,6 +1033,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                 if project_view.project != root or populate_workspace:
                     raise W.Problem('unsupported_project_view', '该执行环境不能复用当前项目暂存', 409)
                 mount = Mount(project_view, target, sid, readonly_source, scratch=scratch, excluded=excluded)
+                mount.wait_ready(validate)
                 inputs = project_view.parent or project_view
                 if inputs.record.get('checkOnly'):
                     # Prepare and launch the retained script through this check's own mount.
@@ -1102,7 +1103,9 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
         lifecycle.link_runtime(base, runtime_paths)
         spawned = True  # No retry once process creation has been attempted.
         try:
-            launched = launch(command, execution_cwd, safe, profile, merge, memory, processes, *([duplex] if duplex else []))
+            input_options = {"readonly_input": readonly_input} if readonly_input is not None else {}
+            launched = launch(command, execution_cwd, safe, profile, merge, memory, processes,
+                              *([duplex] if duplex else []), **input_options)
         except OSError as error:
             if (getattr(error, "winerror", None) in {206, 267}
                     and len(str(execution_cwd).encode("utf-16-le", "surrogatepass")) >= 2 * 259):
@@ -1187,7 +1190,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                     workspace_scope=workspace_scope, source_guard=source_guard, readonly_source=readonly_source,
                     source_revision=source_revision, python_utf8=python_utf8, record_view=record_view,
                     include_record=include_record, working_directory=working_directory, project_view=project_view,
-                    stage_git=stage_git)
+                    stage_git=stage_git, readonly_input=readonly_input)
                 result.startup_timings["reuseFallback"] = getattr(error, "code", "reset_failed")
                 return result
             raise

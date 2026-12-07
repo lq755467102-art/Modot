@@ -37,10 +37,12 @@ function dataDir() {
 
 // 为 `bin/server.py` 准备运行时环境，已安装版本以自身配置隔离开发环境的模型与凭据。
 function childEnv() {
-  const env = { ...process.env, HARNESS_APP: appDir() }
+  const env = { ...process.env, HARNESS_APP: appDir(), HARNESS_ATLAS_NODE: process.execPath,
+    HARNESS_ATLAS_NODE_MODE: 'electron' }
   if (app.isPackaged) {
     env.HARNESS_DATA = dataDir()
-    for (const key of ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "HARNESS_PYTHON", "HARNESS_SANDBOX_PYTHON_ROOT", "HARNESS_COMPILED_CORE"]) delete env[key]
+    for (const key of ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "HARNESS_PYTHON", "HARNESS_SANDBOX_PYTHON_ROOT", "HARNESS_COMPILED_CORE",
+      "HARNESS_ATLAS_TYPESCRIPT", "MODOT_ATLAS_NODE", "MODOT_ATLAS_COMPILER"]) delete env[key]
     // Installed profiles own their credentials, including when the developer
     // account on the same machine has configured the CLI or an unpackaged build.
     for (const key of Object.keys(env)) {

@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 import os
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -213,6 +214,56 @@ def pending_changes(session, run):
                for job in check_sessions.owned_jobs())
 
 
+def observe_checkout(view, cursor=None):
+    from .directory_changes import changes
+
+    try:
+        return changes(view.project, cursor)
+    except (OSError, ValueError):
+        return None, None
+
+
+def remember_delivery_check(view, operation, process, revision, cursor):
+    if view is None:
+        return
+    with view.lock:
+        action = operation['source'].get('actionId')
+        if action and view.record['phase'] == 'open' and view.revision() == revision:
+            view.delivery_checks[operation['id']] = (process, action, cursor)
+
+
+def published_check_matches(session, fact, target):
+    """Resolve the original check against a completed writeback of its stage."""
+    from . import projects
+
+    impact = fact['impact']
+    process = impact['process']
+    revision = process.get('revision')
+    stage = re.fullmatch(r'stage:([0-9a-f]{32}):[1-9][0-9]*', revision) if isinstance(revision, str) else None
+    if stage is None:
+        return False
+    try:
+        view = project_transaction.View.load(store(), stage[1])
+        record = view.record
+        scope = record['delivery']
+        proof = record.get('publishedCheckProof') or {}
+        if (record['phase'] != 'published' or not record.get('publishedKeys')
+                or record['task'] != [session, fact.get('runId'), target['id']]
+                or scope['conversationId'] != session or scope['resourceId'] != target['id']
+                or proof.get('stageRevision') != process['revision']
+                or proof.get('stageRevision') != view.revision()
+                or proof.get('publishedRevision') != target['revision']
+                or proof['checks'].get(impact.get('operationId')) != [process.get('id'), fact['id']]):
+            return False
+        resource = next((r for r in projects.scope(session)['resources'] if r['id'] == target['id']), {})
+        if resource.get('permission') != 'read' or resource.get('path') != record['project']:
+            return False
+        view.check_checkout()
+        return True
+    except (OSError, ValueError, W.Problem, KeyError, TypeError):
+        return False
+
+
 def note_check(v, process, report, *, passed, check_key, revision=None, exit_code=None,
                diagnostics=None, acceptance=False, pinned=False, started=None, matches_current=True):
     if v is None:
@@ -274,7 +325,17 @@ def _publish(v):
     from . import change_history
     thread, resource, ws, source = v.metadata
     receipt = {}
+    checks = {}
+    before_write = None
+
     def prepare(plan):
+        nonlocal before_write
+        if v.delivery_checks:
+            # The stage revision covers upper files. The checkout watch covers
+            # lower files from check launch until the first writeback operation.
+            before_write, _ = observe_checkout(v)
+            checks.update({op: [process, action] for op, (process, action, cursor) in v.delivery_checks.items()
+                           if before_write is not None and cursor == before_write})
         names = [e['name'] for e in plan if 'directory' not in (e['before'], e['after'])]
         if names:
             operation = dict(id=uuid4().hex, operation='write', source=source,
@@ -286,6 +347,7 @@ def _publish(v):
                 # The durable per-file originals in this transaction are the
                 # rollback source. Optional diff history cannot veto writeback.
                 receipt['historyUnavailable'] = True
+
     def finish(plan):
         if receipt.get('changeId'):
             verified = [dict(path=e['name'], before=e['before'], after=e['after']) for e in plan
@@ -294,8 +356,42 @@ def _publish(v):
                 change_history.finish(thread['id'], receipt['changeId'], ws, verified=verified)
             except (OSError, W.Problem, sqlite3.Error):
                 receipt['historyUnavailable'] = True
+
+    def prove_published(plan):
+        if not checks:
+            return
+        from .project_file_publish import _names as swap_names
+
+        try:
+            allowed = {e['name'].casefold() for e in plan}
+            for entry in plan:
+                if ('directory' not in (entry['before'], entry['after'])
+                        and max(entry['size'], entry['beforeSize']) > W.LIMIT):
+                    allowed.update(path.relative_to(v.project).as_posix().casefold()
+                                   for path in swap_names(entry, v.project / entry['name']))
+            after_write, delta = observe_checkout(v, before_write)
+            if not delta or any(name.casefold() not in allowed for name in delta):
+                return
+            for entry in plan:
+                try:
+                    with v.pinned(entry['name']) as path:
+                        observed = v._current(path)
+                except FileNotFoundError:
+                    observed = None
+                if observed != entry['after']:
+                    return
+            published = W.git_status(ws)['revision']
+            final_cursor, _ = observe_checkout(v)
+            if published and final_cursor == after_write:
+                v.record['publishedCheckProof'] = dict(stageRevision=v.revision(),
+                                                       publishedRevision=published, checks=checks)
+                v.save()
+        except (OSError, ValueError, W.Problem, sqlite3.Error):
+            # The writeback is already durable. An unconfirmed proof only prevents reuse.
+            v.record.pop('publishedCheckProof', None)
+
     try:
-        applied = v.publish(v.publish_guard, prepare, finish)
+        applied = v.publish(v.publish_guard, prepare, finish, on_published=prove_published)
     except BaseException:
         if receipt.get('changeId'):
             change_history.mark_unknown(thread['id'], receipt['changeId'])

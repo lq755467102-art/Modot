@@ -20,7 +20,7 @@
     因为同一个文件可能被改三次，用"第 n 次那一份快照"（= 第 n 次之前的样子）恢复，
     而不是用最后一次 —— 否则会把中间那次的内容又装回去。
 """
-# 主要引用方包括 `loop.py` 和 `legacy_entry.py`。
+# 主要引用方包括 `loop.py` 和 `bin/run-task.py`。
 from __future__ import annotations
 
 import hashlib

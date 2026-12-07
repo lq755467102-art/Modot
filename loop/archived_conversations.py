@@ -9,14 +9,15 @@ from pathlib import Path
 from . import workbench as W
 from .filelock import FileLock
 from .local_storage import is_link
+from .windows_paths import io_path, resolve_path
 
 
 def _owned_directory(path):
     """Validate the resolved target before removing a directory on disk."""
-    if path.resolve() != path:
+    if resolve_path(path) != path:
         raise W.Problem("invalid_path", "会话数据目录包含链接，无法删除", 409)
     try:
-        info = path.lstat()
+        info = io_path(path).lstat()
     except FileNotFoundError:
         return False
     if is_link(info) or not stat.S_ISDIR(info.st_mode):
@@ -25,7 +26,7 @@ def _owned_directory(path):
 
 
 def _paths(data, thread):
-    runs = W.P.data_root().resolve() / "runs"
+    runs = resolve_path(W.P.data_root()) / "runs"
     home = runs / "workbench"
     workspace = data["workspaces"].get(thread["workspaceId"], {})
     storage = Path(workspace.get("path", ""))
@@ -93,7 +94,7 @@ def delete(ident, body):
         try:
             for path in paths:
                 if _owned_directory(path):
-                    shutil.rmtree(path)
+                    shutil.rmtree(io_path(path, tree=True))
         except OSError as error:
             raise W.Problem("archive_cleanup_pending", "仍有会话文件未能删除，请稍后重试", 409) from error
 

@@ -36,12 +36,15 @@ def _range(value):
     return dict(start_seconds=start, end_seconds=end, frame_count=1 if start == end else count)
 
 
-def _decode(request):
+def _decode(request, *, readonly_input=None):
     if not _slots.acquire(timeout=8):
         raise W.Problem("video_busy", "视频抽帧繁忙，请稍后重试", 429)
     process = None
     try:
-        process = parser_process.start("video", request)
+        if readonly_input is None:
+            process = parser_process.start("video", request)
+        else:
+            process = parser_process.start("video", request, readonly_input=readonly_input)
         output, _ = process.communicate(timeout=8)
         if process.returncode or len(output) > 2 * 1024 * 1024:
             raise W.Problem("video_decode_failed", "视频解析进程异常结束或触及资源限制", 409)
@@ -67,7 +70,11 @@ def read(conversation_id, attachment, path, video=None):
     file_format = FORMAT_BY_MIME[attachment["mime"]]
     query = _range(video) if video is not None else None
     request = dict(path=str(path), hash=attachment["hash"], format=file_format, video=query)
-    result = _decode(request)
+    if attachment.get("storage") in {"local_reference", "streamed_copy"}:
+        with parser_process.open_attachment(attachment) as stream:
+            result = _decode(request, readonly_input=stream)
+    else:
+        result = _decode(request)
     source = dict(resourceId=attachment["id"], root=attachment["path"], originalHash=attachment["hash"])
     # 解析器退出后再核对原附件授权，把抽帧期间的撤权落实到返回结果前。
     image_evidence.authorize(conversation_id, {"source": source})

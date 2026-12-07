@@ -1,4 +1,7 @@
+"""Protect project index caches against ignored and private project material."""
+
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -41,10 +44,12 @@ class IndexPrivacy(unittest.TestCase):
         return files
 
     def test_rebuild_removes_newly_ignored_tracked_and_untracked_files(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        git = os.environ.get("HARNESS_GIT") or shutil.which("git")
+        self.assertIsNotNone(git, "Configure the fixture Git executable through HARNESS_GIT")
+        subprocess.run([git, "init", "-q", str(self.root)], check=True)
         for name in ("main.py", "draft.md", "tracked.md"):
             self.put(name)
-        subprocess.run(["git", "-C", str(self.root), "add", "tracked.md"], check=True)
+        subprocess.run([git, "-C", str(self.root), "add", "tracked.md"], check=True)
         self.assertIn("draft.md", self.indexed())
         self.put(".gitignore", "*.md\n")
         self.assertEqual(self.indexed(), {".gitignore", "main.py"})

@@ -3,11 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
+from pathlib import Path
 from queue import Queue
+import sys
 import threading
 import time
 import unittest
 from unittest.mock import patch
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from loop import check_sessions, code_service, workbench
 from loop.tools import reset_call, set_call
@@ -159,3 +164,7 @@ class CheckShutdownReceiptTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(receipt["ok"], receipt)
         self.assertIn("checkReceiptReadError", receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()

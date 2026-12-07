@@ -30,17 +30,18 @@ function eventOwner(event: EventRow) {
 }
 
 // 从会话事件和当前配置提取已确认为原生 L0 的运行，供后续按轮次解释事件。
-export function recordedNativeRuns(events: EventRow[], current?: { runId?: string; config?: unknown } | null) {
-  const native = (config: unknown) => {
+export function recordedNativeRuns(events: EventRow[], current?: { runId?: string; config?: unknown; entry?: string } | null) {
+  const native = (config: unknown, entry: unknown) => {
     if (!config || typeof config !== "object") return false;
     const value = config as { crew?: string; purpose?: string };
-    return value.crew === "l0" && value.purpose === "execute";
+    return value.crew === "l0" && (value.purpose === "execute" ||
+      (value.purpose === "delegation_draft" && entry === "native_l0"));
   };
   const runs = new Set<string>();
-  if (current?.runId && native(current.config)) runs.add(current.runId);
+  if (current?.runId && native(current.config, current.entry)) runs.add(current.runId);
   for (const event of events) {
     if (event.act !== "execution_config" || !event.run_id || !parentEvent(event)) continue;
-    if (native(event.config)) runs.add(event.run_id);
+    if (native(event.config, "entry" in event ? event.entry : undefined)) runs.add(event.run_id);
     else runs.delete(event.run_id);
   }
   return runs;
@@ -147,6 +148,10 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     const id = identity || `${scope}:legacy:${eventIndex}`;
     const text = String(e.text || e.error || e.question ||
       (e.act === "needs_human" ? e.why || e.label : "") || "");
+    if (e.act === "video_generation_result") {
+      if (text) items.push({id, kind:"message", role, text, event:e});
+      continue;
+    }
     if (e.act === "image") {
       if (!e.action_id) {
         items.push({id, kind:"activity", role, text:"图片读取历史 · 原图未关联", event:{...e, eventCard:"imageHistory"}});

@@ -1,0 +1,11 @@
+/* The app shell and the conversation dock use the same desktop font stack. */
+:root {
+  --harness-ui-font: -apple-system-body, ui-sans-serif, -apple-system, system-ui, "Segoe UI", "Helvetica", "Apple Color Emoji", "Arial", sans-serif, "Segoe UI Emoji", "Segoe UI Symbol";
+  font-size: 14px;
+}
+body, .legacy-conversation, .application-shell {
+  font-family: var(--harness-ui-font);
+  font-synthesis: none;
+}
+body { font-size: 14px; }
+button, input, select, textarea { font-family: inherit; }

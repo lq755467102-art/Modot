@@ -6,6 +6,8 @@ import { api, APIError, loadJSON, saveJSON } from "./client";
 import type { Attachment } from "./generated";
 import { DocumentPane } from "./DocumentPane";
 import { useUiLanguage } from "./UiLanguage";
+import { attachmentNeedsReselection, isAttachmentImage } from "./ComposerInputs";
+const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
 // 承接 `AgentHome.tsx` 传入的拖放资料，也支持本面板选取文件；保留会话级取消状态以便重新打开后继续核对。
 export function AttachmentPane({
   conversationId,
@@ -42,7 +44,7 @@ export function AttachmentPane({
     [note, setNote] = useState(""),
     [image, setImage] = useState<{id: string; dataUrl: string} | null>(null);
   const imageVisible = image && !attachments.error && attachments.data?.attachments.some(
-    a => a.id === image.id && a.permission === "read",
+    a => a.id === image.id && a.permission === "read" && !attachmentNeedsReselection(a),
   );
   const cancelled = useRef(false);
   const reader = useRef<FileReader | null>(null);
@@ -107,6 +109,33 @@ export function AttachmentPane({
     const id = loadJSON<string>(pendingKey, "");
     if (id) cancelImport(id).then(onChange).catch(onError);
   }, []);
+
+  async function encodeBlob(blob: Blob) {
+    const r = new FileReader();
+    reader.current = r;
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        r.onload = () => resolve(String(r.result).split(",")[1]);
+        r.onerror = () => reject(Error("读取文件失败"));
+        r.onabort = () => reject(Error("已取消导入"));
+        r.readAsDataURL(blob);
+      });
+    } finally {
+      if (reader.current === r) reader.current = null;
+    }
+  }
+
+  async function streamAttachment(file: File, importId: string) {
+    setNote(t("正在分块保存附件…"));
+    await api(url, { streamBegin: importId, name: file.name, bytes: file.size });
+    for (let offset = 0; offset < file.size && !cancelled.current; offset += ATTACHMENT_CHUNK_BYTES) {
+      const data = await encodeBlob(file.slice(offset, offset + ATTACHMENT_CHUNK_BYTES));
+      if (cancelled.current) return;
+      await api(url, { streamChunk: importId, offset, data });
+    }
+    if (!cancelled.current) await api(url, { streamFinish: importId });
+  }
+
   // 文件逐个通过 `attachments.py` 先暂存再启用。
   // 取消可能发生在两次请求之间或回执返回之后，均沿原导入 ID 暂停并核对。
   async function upload(files: File[]) {
@@ -115,28 +144,26 @@ export function AttachmentPane({
     onBusyChange(true);
     cancelled.current = false;
     let importId = "";
+    let streaming = false;
     setNote("正在校验并导入…");
     try {
       for (const file of files) {
         if (cancelled.current) break;
-        if (file.size > 2 * 1024 * 1024) throw Error("单个资料上限为 2 MiB");
-        const encoded = await new Promise<string>((resolve, reject) => {
-          const r = new FileReader();
-          reader.current = r;
-          r.onload = () => resolve(String(r.result).split(",")[1]);
-          r.onerror = () => reject(Error("读取文件失败"));
-          r.onabort = () => reject(Error("已取消导入"));
-          r.readAsDataURL(file);
-        });
-        if (cancelled.current) break;
         importId = crypto.randomUUID();
         activeImport.current = importId;
-        await api<Attachment>(url, {
-          importId,
-          staged: true,
-          name: file.name,
-          data: encoded,
-        });
+        const stage = { importId, staged: true, name: file.name };
+        try {
+          await api<Attachment>(url, stage, false, undefined, undefined, file);
+        } catch (e) {
+          // A missing path is normal for clipboard data. Other reference errors
+          // must be reported without silently reading and copying the original.
+          if (!(e instanceof APIError) || e.code !== "attachment_pathless") throw e;
+          if (!cancelled.current) {
+            streaming = true;
+            await streamAttachment(file, importId);
+            streaming = false;
+          }
+        }
         if (cancelled.current) {
           await cancelImport(importId);
           importId = "";
@@ -154,10 +181,10 @@ export function AttachmentPane({
       setNote(cancelled.current ? "已取消导入" : "已导入。资料内容尚未读取。");
     } catch (e) {
       onError(e);
-      if (cancelled.current && importId) {
+      if ((cancelled.current || streaming) && importId) {
         try {
           await cancelImport(importId);
-          setNote("已取消导入");
+          setNote(cancelled.current ? "已取消导入" : t("未完成的附件副本已清理。"));
         } catch (cleanup) {
           onError(cleanup);
           setNote("取消尚未确认，请核对后继续。");
@@ -179,6 +206,22 @@ export function AttachmentPane({
       }
     }
   }
+  async function saveCopy(id: string) {
+    setBusy(true);
+    setNote(t("正在保存会话副本…"));
+    try {
+      await api<Attachment>(url, { saveCopy: id });
+      await attachments.refetch();
+      await onChange();
+      setNote(t("已保存会话副本"));
+    } catch (error) {
+      setNote("");
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const received=useRef("");
   useEffect(()=>{
     if (!incoming || received.current===incoming.id || busy || pendingCancel) return;
@@ -215,7 +258,7 @@ export function AttachmentPane({
           }}
         />
       </label>
-      {busy && (
+      {busy && activeImport.current && (
         <button
           onClick={() => {
             cancelled.current = true;
@@ -234,8 +277,12 @@ export function AttachmentPane({
       <p role="status">{note}</p>
       {attachments.error && <p role="alert">{attachments.error.message}</p>}
       {attachments.data?.attachments
-        .filter((a) => a.permission === "read" || ["staged", "cancelled"].includes(a.status))
-        .map((a) => a.status === "cancelled" ? (
+        .filter((a) => a.permission === "read" || attachmentNeedsReselection(a) ||
+          ["staged", "cancelled"].includes(a.status))
+        .map((a) => {
+          const localReference = a.storage === "local_reference";
+          const needsReselection = attachmentNeedsReselection(a);
+          return a.status === "cancelled" ? (
           <article key={a.id}>
             <strong>{a.name}</strong> <small>已取消，等待清理</small>
             <button disabled={busy} onClick={() => void removeAttachment(a.id)}>重试清理</button>
@@ -243,12 +290,15 @@ export function AttachmentPane({
         ) : (
           <article key={a.id}>
             <strong>{a.name}</strong>
-            {a.permission === "read" && <button type="button" disabled={busy || draftIds.includes(a.id)} onClick={()=>onAttach(a.id,false)}>
+            {localReference && <small> · {t("本地引用")}</small>}
+            {a.copiedFrom && <small> · {t("会话副本")}</small>}
+            {needsReselection && <p role="status">{t("原文件已移动或发生变化，请重新选择原文件。")}</p>}
+            {a.permission === "read" && <button type="button" disabled={busy || needsReselection || draftIds.includes(a.id)} onClick={()=>onAttach(a.id,false)}>
               {t(draftIds.includes(a.id) ? "已附到当前消息" : "附到当前消息")}
             </button>}
             {a.status === "staged" && (
               <button
-                disabled={busy || !!pendingCancel}
+                disabled={busy || needsReselection || !!pendingCancel}
                 onClick={() => {
                   setBusy(true);
                   api(url, { activate: a.id })
@@ -267,7 +317,14 @@ export function AttachmentPane({
               {a.lastReadAt ? "已提供执行上下文" : "校验完成，尚未读取"}
             </small>
             {a.preview && <pre>{a.preview}</pre>}
-            <button
+            {localReference && a.permission === "read" && <button
+              type="button"
+              disabled={busy || needsReselection}
+              onClick={() => void saveCopy(a.id)}
+            >
+              {t("保存会话副本")}
+            </button>}
+            {!localReference && <button
               disabled={busy || a.permission !== "read"}
               onClick={() =>
                 window.workbench
@@ -281,8 +338,8 @@ export function AttachmentPane({
               }
             >
               另存原件
-            </button>
-            {!a.document && !a.mime.startsWith("application/") && !a.mime.startsWith("video/") && (
+            </button>}
+            {!localReference && !a.document && !a.mime.startsWith("application/") && !a.mime.startsWith("video/") && (
               <button
                 disabled={busy || a.permission !== "read"}
                 onClick={() => {
@@ -312,9 +369,9 @@ export function AttachmentPane({
                 onError={onError}
               />
             )}
-            {a.mime.startsWith("image/") && (
+            {a.permission === "read" && isAttachmentImage(a.mime) && (
               <button
-                disabled={busy}
+                disabled={busy || needsReselection}
                 onClick={() =>
                   api<{ dataUrl: string }>(url, { preview: a.id })
                     .then((r) => setImage({id: a.id, dataUrl: r.dataUrl}))
@@ -331,7 +388,8 @@ export function AttachmentPane({
               移出本对话
             </button>
           </article>
-        ))}
+          );
+        })}
       {image && imageVisible && (
         <div>
           <img

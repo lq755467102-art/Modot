@@ -81,7 +81,7 @@ NEEDS_LIVE = {
 
 
 def parse_groups() -> list[dict]:
-    """把 accept.py 按 `print("=== dNN 说明 ===")` 切开，数每组的 chk。
+    """从 accept.py 的 group 调用识别分组，统计各组的 chk 调用点。
 
     ★ 用 ast 而不是逐行正则。第一版是逐行扫的，数出 303 条，
       而 accept.py 实际跑出 310 条 —— **报告的数字和实测对不上，这报告就没用了**。
@@ -94,10 +94,10 @@ def parse_groups() -> list[dict]:
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
             continue
-        if node.func.id == "print" and node.args:
+        if node.func.id == "group" and node.args:
             a0 = node.args[0]
             if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
-                m = re.match(r"=== (d\d+) ?(.*?) ?===", a0.value)
+                m = re.fullmatch(r"===\s+(d\d+[a-zA-Z]*)\s*(.*?)\s*===", a0.value.strip())
                 if m:
                     marks.append((node.lineno, m.group(1), m.group(2)))
         elif node.func.id == "chk":
@@ -242,12 +242,20 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default="")
     a = ap.parse_args(argv)
 
-    groups = parse_groups()
+    try:
+        groups = parse_groups()
+    except FileNotFoundError:
+        print(f"无法生成巡检报告，缺少验收源码 {ACC}", file=sys.stderr)
+        return 1
+    tot = sum(g["total"] for g in groups)
+    if not groups or not tot:
+        print(f"无法生成巡检报告，从 {ACC} 识别到 {len(groups)} 组、{tot} 个断言调用点", file=sys.stderr)
+        return 1
+
     files = file_coverage()
     out = Path(a.out) if a.out else ROOT / "runs" / "health.html"
     out.write_text(build(groups, files), encoding="utf-8")
 
-    tot = sum(g["total"] for g in groups)
     weak = [g for g in groups if g["total"] and g["texty"] == g["total"]]
     fine = [g for g in weak if g["id"] in TEXTY_IS_FINE]
     live = [g for g in weak if g["id"] in NEEDS_LIVE]

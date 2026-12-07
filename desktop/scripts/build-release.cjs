@@ -4,6 +4,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { prepare } = require("./prepare-python.cjs");
+const { verifyReleaseBackend } = require("./verify-release-backend.cjs");
 const desktop = path.resolve(__dirname, "..");
 const signed = process.argv.includes("--signed");
 const thumbprint = process.env.MODOT_SIGNING_THUMBPRINT || "";
@@ -69,6 +70,8 @@ const result = spawnSync(process.execPath, ["--require", path.join(__dirname, "w
   stdio: "inherit",
   windowsHide: true,
 });
+if (result.status === 0)
+  verifyReleaseBackend(path.join(output, "win-unpacked", "resources", "app.asar.unpacked"));
 fs.writeFileSync(
   path.join(output, "build-source.json"),
   JSON.stringify({ stage, exitCode: result.status }, null, 2),

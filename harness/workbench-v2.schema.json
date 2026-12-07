@@ -971,6 +971,32 @@
         }
       }
     },
+    "ContextRequestParameters": {
+      "type": "object",
+      "required": [
+        "protocol"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
+        "thinkingMode": {
+          "type": "string"
+        },
+        "thinkingLevel": {
+          "type": "string"
+        },
+        "thinkingBudget": {
+          "type": "number"
+        },
+        "maxOutputTokens": {
+          "type": "number"
+        }
+      }
+    },
     "ContextSnapshot": {
       "type": "object",
       "required": [
@@ -1056,6 +1082,9 @@
         },
         "delivery": {
           "$ref": "#/$defs/ContextDelivery"
+        },
+        "requestParameters": {
+          "$ref": "#/$defs/ContextRequestParameters"
         }
       }
     },
@@ -1720,6 +1749,12 @@
         },
         "charterEffective": {
           "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "delegationVersion": {
+          "type": "string"
         }
       }
     },
@@ -1814,6 +1849,7 @@
         "kind": {
           "enum": [
             "manual",
+            "agent_check",
             "code_check",
             "artifact_contains"
           ]
@@ -1934,6 +1970,12 @@
         },
         "chargedCalls": {
           "type": "number"
+        },
+        "roleStates": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     },
@@ -2062,6 +2104,12 @@
             "null"
           ]
         },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
         "decisionStale": {
           "type": "boolean"
         },
@@ -2076,6 +2124,13 @@
         },
         "reconcileRunId": {
           "type": "string"
+        },
+        "executionMode": {
+          "enum": [
+            "native_l0",
+            "legacy_readonly",
+            "draft"
+          ]
         }
       }
     },
@@ -2094,6 +2149,12 @@
               "type": "null"
             }
           ]
+        },
+        "historyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -4187,6 +4248,21 @@
         },
         "document": {
           "$ref": "#/$defs/DocumentParse"
+        },
+        "copiedFrom": {
+          "type": "string"
+        },
+        "storage": {
+          "enum": [
+            "local_reference"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "available",
+            "moved",
+            "changed"
+          ]
         }
       }
     },
@@ -4216,6 +4292,21 @@
         },
         "height": {
           "type": "number"
+        },
+        "copiedFrom": {
+          "type": "string"
+        },
+        "storage": {
+          "enum": [
+            "local_reference"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "available",
+            "moved",
+            "changed"
+          ]
         }
       }
     },
@@ -4654,6 +4745,15 @@
           "type": "number"
         },
         "nextOffset": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "byteOffset": {
+          "type": "number"
+        },
+        "nextByteOffset": {
           "type": [
             "number",
             "null"
@@ -7554,6 +7654,931 @@
           "type": "number"
         }
       }
+    },
+    "NativeAtlasSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "NativeAtlasAnchor": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "symbolId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/NativeAtlasSha256"
+        }
+      },
+      "required": [
+        "path",
+        "symbolId",
+        "startLine",
+        "endLine",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasModule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasProjectPath"
+          },
+          "uniqueItems": true
+        },
+        "change": {
+          "enum": [
+            "added",
+            "modified",
+            "removed",
+            "unchanged"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "paths",
+        "change"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasSymbol": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "qualifiedName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "module",
+            "file",
+            "function",
+            "class",
+            "method",
+            "component",
+            "constant",
+            "variable",
+            "interface",
+            "type",
+            "enum"
+          ]
+        },
+        "language": {
+          "enum": [
+            "python",
+            "typescript",
+            "javascript",
+            "other"
+          ]
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/NativeAtlasSha256"
+        },
+        "exported": {
+          "type": "boolean"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "file_read",
+              "file_write",
+              "network",
+              "process",
+              "credential_read",
+              "database_read",
+              "database_write"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "change": {
+          "enum": [
+            "added",
+            "modified",
+            "removed",
+            "unchanged"
+          ]
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        },
+        "entrypoint": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "http",
+                "cli",
+                "export",
+                "ui",
+                "mcp",
+                "task_core"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "signature": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "signature"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "name",
+        "qualifiedName",
+        "kind",
+        "language",
+        "startLine",
+        "endLine",
+        "fingerprint",
+        "exported",
+        "effects"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasEdge": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "import",
+            "call",
+            "export",
+            "jsx",
+            "route",
+            "tool"
+          ]
+        },
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "change": {
+          "enum": [
+            "added",
+            "modified",
+            "removed",
+            "unchanged"
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "target",
+        "kind",
+        "path",
+        "line"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasImpact": {
+      "type": "object",
+      "properties": {
+        "symbolId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "distance": {
+          "type": "integer",
+          "enum": [
+            1,
+            2
+          ]
+        }
+      },
+      "required": [
+        "symbolId",
+        "distance"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasUnresolved": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "import",
+            "call",
+            "export",
+            "jsx",
+            "route",
+            "tool"
+          ]
+        },
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "enum": [
+            "unresolved",
+            "external",
+            "ambiguous",
+            "unsupported"
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "name",
+        "kind",
+        "path",
+        "line",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasBinding": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "meaning": {
+          "type": "string",
+          "minLength": 1
+        },
+        "plannedLink": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "provenance": {
+          "const": "ai_report"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "meaning",
+        "plannedLink",
+        "evidenceRefs",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasReceipt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidenceRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "enum": [
+            "passed",
+            "failed"
+          ]
+        },
+        "verifiedAnchors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasAnchor"
+          },
+          "minItems": 1
+        },
+        "provenance": {
+          "const": "run_receipt"
+        }
+      },
+      "required": [
+        "id",
+        "evidenceRef",
+        "outcome",
+        "verifiedAnchors",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasStep": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "verified",
+            "failed",
+            "stale"
+          ]
+        },
+        "codeAnchors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasAnchor"
+          },
+          "minItems": 1
+        },
+        "riskTags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "provenance": {
+          "const": "ai_report"
+        },
+        "receipt": {
+          "$ref": "#/$defs/NativeAtlasReceipt"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "location",
+        "status",
+        "codeAnchors",
+        "riskTags",
+        "provenance"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "planned"
+            },
+            "receipt": false
+          }
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "receipt": {
+              "properties": {
+                "outcome": {
+                  "const": "passed"
+                }
+              }
+            }
+          },
+          "required": [
+            "receipt"
+          ]
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "failed"
+            },
+            "receipt": {
+              "properties": {
+                "outcome": {
+                  "const": "failed"
+                }
+              }
+            }
+          },
+          "required": [
+            "receipt"
+          ]
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "stale"
+            }
+          },
+          "required": [
+            "receipt"
+          ]
+        }
+      ]
+    },
+    "NativeAtlasEntrypoint": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "http",
+            "cli",
+            "export",
+            "ui",
+            "mcp",
+            "task_core"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor": {
+          "$ref": "#/$defs/NativeAtlasAnchor"
+        },
+        "provenance": {
+          "const": "structure"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "signature",
+        "anchor",
+        "provenance"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasDeliverable": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "provenance": {
+          "enum": [
+            "structure",
+            "run_receipt"
+          ]
+        },
+        "evidenceRef": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "path",
+        "provenance"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "provenance": {
+              "const": "structure"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provenance": {
+              "const": "run_receipt"
+            }
+          },
+          "required": [
+            "evidenceRef"
+          ]
+        }
+      ]
+    },
+    "NativeAtlasAlert": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasAnchor"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "anchors"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasProjectPath": {
+      "type": "string",
+      "pattern": "^(?!\\.\\.?(?:/|$))[^/:\\\\\\u0000-\\u001f]+(?:/(?!\\.\\.?(?:/|$))[^/:\\\\\\u0000-\\u001f]+)*(?![\\s\\S])"
+    },
+    "NativeAtlasDocument": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "modot.atlas/1-draft"
+        },
+        "scope": {
+          "type": "object",
+          "properties": {
+            "projectRoot": {
+              "type": "string",
+              "minLength": 1
+            },
+            "baseRevision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "headRevision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "runId": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            }
+          },
+          "required": [
+            "projectRoot",
+            "baseRevision",
+            "headRevision",
+            "runId"
+          ],
+          "additionalProperties": false
+        },
+        "modules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasModule"
+          }
+        },
+        "codeGraph": {
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasSymbol"
+              }
+            },
+            "edges": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasEdge"
+              }
+            },
+            "blastRadius": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasImpact"
+              }
+            },
+            "orphanSymbols": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "unresolved": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasUnresolved"
+              }
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "$ref": "#/$defs/NativeAtlasProjectPath"
+                  },
+                  "fingerprint": {
+                    "$ref": "#/$defs/NativeAtlasSha256"
+                  },
+                  "change": {
+                    "enum": [
+                      "added",
+                      "modified",
+                      "removed",
+                      "unchanged"
+                    ]
+                  }
+                },
+                "required": [
+                  "path",
+                  "fingerprint",
+                  "change"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "nodes",
+            "edges",
+            "blastRadius",
+            "orphanSymbols",
+            "unresolved"
+          ],
+          "additionalProperties": false
+        },
+        "behaviorPlane": {
+          "type": "object",
+          "properties": {
+            "bindings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasBinding"
+              }
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasStep"
+              }
+            },
+            "entrypoints": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasEntrypoint"
+              }
+            },
+            "deliverables": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NativeAtlasDeliverable"
+              }
+            }
+          },
+          "required": [
+            "bindings",
+            "steps",
+            "entrypoints",
+            "deliverables"
+          ],
+          "additionalProperties": false
+        },
+        "consistencyAlerts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasAlert"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "scope",
+        "modules",
+        "codeGraph",
+        "behaviorPlane",
+        "consistencyAlerts"
+      ],
+      "additionalProperties": false
+    },
+    "NativeAtlasFrame": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "document"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "document": {
+          "$ref": "#/$defs/NativeAtlasDocument"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NativeAtlasRange": {
+      "type": "object",
+      "required": [
+        "id",
+        "revision",
+        "paths"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "NativeAtlasView": {
+      "type": "object",
+      "required": [
+        "revision",
+        "frames",
+        "activeId",
+        "coverage",
+        "notice"
+      ],
+      "properties": {
+        "revision": {
+          "type": "string"
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeAtlasFrame"
+          }
+        },
+        "activeId": {
+          "type": "string"
+        },
+        "coverage": {
+          "type": "string"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "range": {
+          "$ref": "#/$defs/NativeAtlasRange"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NativeAtlasPage": {
+      "type": "object",
+      "required": [
+        "pageRevision",
+        "offset",
+        "nextOffset",
+        "chunk"
+      ],
+      "properties": {
+        "pageRevision": {
+          "$ref": "#/$defs/NativeAtlasSha256"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nextOffset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "chunk": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "NativeAtlasSource": {
+      "type": "object",
+      "required": [
+        "path",
+        "startLine",
+        "endLine",
+        "text"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/NativeAtlasProjectPath"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

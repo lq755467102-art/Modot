@@ -45,9 +45,14 @@ class ExecutorCore:
         registry.scope = request_scope(self.session, 'executor')
         # Management stays in the existing application UI. Keep engineering,
         # subtask, recovery and evidence tools; freeze optional plugin tools once.
-        registry.omit({'propose_delegation', 'record_delegation_progress',
+        continuous_delegation = getattr(self.session, 'continuous_delegation', False)
+        registry.omit({'propose_delegation',
             'list_plugin_catalog', 'list_installed_plugins', 'install_catalog_plugin',
             'preview_local_plugin', 'install_local_plugin', 'enable_plugin_components'})
+        if continuous_delegation:
+            registry.omit({name for name in registry.names() if 'subtask' in name})
+        else:
+            registry.omit({'record_delegation_progress'})
         from . import plugin_mcp, plugins
         try:
             enabled = plugins.grants(self.session.dir.name)
@@ -72,8 +77,9 @@ class ExecutorCore:
                 tool = f'ctx_{key}_{name}_read'
                 if registry.get(tool):
                     self.budget_plugin_reads[f'plugin.{key}.context.{name}'] = (tool, package['name'], name)
-        from .worker_plugins import install as install_workers
-        self.worker_options = install_workers(self.session,registry,enabled) or []
+        if not continuous_delegation:
+            from .worker_plugins import install as install_workers
+            self.worker_options = install_workers(self.session,registry,enabled) or []
         install_summary(self.session, 'executor', registry, contracts=True)
         registry.get('record_working_summary').description = (
             '保存或更新本任务的模型自述与来源。summary为记录正文，sources为来源列表；'
@@ -167,16 +173,20 @@ class ExecutorCore:
             if preview_start and W.host_transport_block('preview', sandbox):
                 registry.omit({'start_application'})
         if ordinary_conversation:
-            from . import account_balance, local_file_access
+            from . import account_balance, imagine_tools, local_file_access
             if sandbox == 'danger-full-access':
                 local_file_access.install(registry, self.session)
             account_balance.install(registry, self.session, provider)
+            imagine_tools.install(registry, self.session, provider)
         has_checkout = ordinary_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
         if has_checkout:
             from . import project_work
+            from .atlas_observations import install as install_atlas
+
+            install_atlas(self.session, self.root, registry)
 
             registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录和临时产物。'
                 '终端用 MODOT_TASK_OUTPUT 访问当前项目的临时产物；用户也可在「草稿与产物」中打开和管理。',
@@ -318,12 +328,16 @@ class ExecutorCore:
             'debug': {n for n in registry.names() if 'python_debug' in n},
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
-            'artifacts': {'transform_image','publish_artifact','read_artifact'},
+            'artifacts': {'transform_image','publish_artifact','read_artifact','generate_image','generate_video','read_video_generation'},
             'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation'},
             'workspace': {'initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
         }
+        if getattr(self.session, 'continuous_delegation', False):
+            groups.pop('subtasks')
+        if 'record_atlas_observation' in advertised:
+            groups['workspace'].add('record_atlas_observation')
         applications = advertised & {'start_application', 'inspect_application', 'stop_application'}
         application_hint = ''
         if applications:
@@ -336,7 +350,7 @@ class ExecutorCore:
             'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','project_process','download_project_file','inspect_project_work',
             'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
             'read_local_file','get_account_balance',
-            'record_working_summary','read_task_requirements',
+            'record_working_summary','read_task_requirements','record_delegation_progress',
         }
         if local_skills:
             core.add('load_skill')
@@ -349,7 +363,7 @@ class ExecutorCore:
         # Explicit acceptance obligations must remain discoverable on resume.
         from . import delivery_review as D
         path, _ = D.storage(self.session.dir.name)
-        verification_required = any(
+        verification_required = not getattr(self.session, 'continuous_delegation', False) and any(
             r.get('required') and r.get('logicalTaskId') in {None, self.task.get('id')}
             for r in D.load(path)['requirements']
         )
@@ -392,17 +406,20 @@ class ExecutorCore:
 
         worker_hint = '/可委派任务核心与子 Agent' if 'inspect_worker_plugins' in advertised else ''
         skill_hint = 'skills=查询本轮可用技能；' if local_skills else ''
+        imagine_hint = '/Grok Imagine 图片和后台视频生成' if 'generate_image' in advertised else ''
+        atlas_hint = '/保存 Atlas 语义绑定和业务步骤' if 'record_atlas_observation' in advertised else ''
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
-            f'debug=Python调试；{application_hint}subtasks=子任务；memory=记忆采集/升格；'
-            f'{skill_hint}artifacts=成果/图片；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
+            f'debug=Python调试；{application_hint}{"subtasks=子任务；" if "subtasks" in groups else ""}memory=记忆采集/升格；'
+            f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
         refresh()
 
     def instruction(self):
         from . import delivery_review as D
+        from .project_delivery import EXPLANATION_STYLE
         path, _ = D.storage(self.session.dir.name)
         rows = D.load(path)['requirements']
         required = any(row.get('required') and row.get('logicalTaskId') in {None, self.task.get('id')} for row in rows)
@@ -446,7 +463,7 @@ class ExecutorCore:
             text += ('\n当前任务已有明确必验项：用 inspect_delivery 核对 requiredRebind/requiredPending。'
                      '覆盖沿用原 requirementId；target 完整复制返回值，expectedRevision 使用账本整数 revision。'
                      '真实 actionId 只支持对应版本和范围，未完成项须如实报告，不得删除或降级用户要求。')
-        return text + self.github.instruction()
+        return text + self.github.instruction() + '\n' + EXPLANATION_STYLE
 
     def requirements(self, after=0):
         material = getattr(self.session, 'effective_requirements', None) or self.session.load().get('effectiveRequirements', {})

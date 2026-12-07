@@ -1,9 +1,13 @@
 """会话停止信号的长路径兼容和错误回执。"""
 
 import os
-import unittest
 from pathlib import Path
+import sys
+import unittest
 from unittest.mock import patch
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from loop import control
 from loop.windows_paths import io_path
@@ -80,3 +84,7 @@ class StopControlTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["state"], "stopping")
         self.assertTrue(control.StopWatch(control.path(directory)).immediate())
+
+
+if __name__ == "__main__":
+    unittest.main()

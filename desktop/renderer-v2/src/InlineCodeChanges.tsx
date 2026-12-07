@@ -11,7 +11,7 @@ import { useSourceSyntax } from "./useSourceSyntax";
 import { useWorkroomChangeMenu, workroomLine } from "./WorkroomChangeLink";
 
 // 由时间线、证据和变更卡片传给审查抽屉。会话和原变更身份确定取证入口，版本及文件位置约束定位。
-export type ReviewLocation={conversationId:string;changeId:string;revision?:string;fileIndex?:number;anchor?:CodeAnchor;diffOffset?:number;kind?:"range";runId?:string;resourceId?:string;frames?:string[]};
+export type ReviewLocation={conversationId:string;changeId:string;revision?:string;fileIndex?:number;anchor?:CodeAnchor;diffOffset?:number;kind?:"range";scope?:"workspace"|"task"|"run";runId?:string;resourceId?:string;frames?:string[]};
 function ColoredInline({target,rows,onLine}:{target:CodeTarget;rows:CodeLine[];onLine:(side:"before"|"after",line:number)=>void}) {
   const syntax=useSourceSyntax(target);
   return <CodeRows lines={rows} onLine={onLine} syntax={syntax.error?undefined:syntax.data}/>;

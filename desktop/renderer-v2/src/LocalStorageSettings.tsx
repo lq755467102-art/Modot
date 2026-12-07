@@ -31,7 +31,9 @@ function size(bytes:number){
   return (bytes/1024**order).toLocaleString(undefined,{maximumFractionDigits:1})+" "+["B","KiB","MiB","GiB","TiB"][order];
 }
 
-export function LocalStorageSettings({onWorktrees, worktreesOnly=false, focusItem}: {onWorktrees:()=>void;worktreesOnly?:boolean;focusItem?:string}){
+export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktreesOnly=false, focusItem}: {
+  onWorktrees:()=>void;onConversationDeleted:(id:string)=>void;worktreesOnly?:boolean;focusItem?:string;
+}){
   const client=useQueryClient();
   const {t}=useUiLanguage();
   const [selected,setSelected]=useState<Category>();
@@ -57,6 +59,7 @@ export function LocalStorageSettings({onWorktrees, worktreesOnly=false, focusIte
     try{
       await api("/api/v2/conversations/threads/"+queryString(row.id)+"/"+kind,
         kind==="delete"?{confirm:true}:{archived:false},true);
+      if(kind==="delete")onConversationDeleted(row.id);
       client.setQueryData<{threads:Conversation[]}>(["conversations"],old=>old&&({
         ...old,threads:kind==="delete"?old.threads.filter(item=>item.id!==row.id):
           old.threads.map(item=>item.id===row.id?{...item,archived:false}:item),

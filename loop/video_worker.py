@@ -31,16 +31,26 @@ def frame_at(container, stream, seconds, origin):
 
 
 def extract(request):
-    import av
-    from av.stream import Disposition
-    from PIL import Image, ImageDraw, ImageFont
+    if request.get("file_input"):
+        source = sys.stdin.buffer
+        if not source.seekable():
+            raise ValueError("无法定位视频原文件，请重新选择")
+        return decode(request, source)
 
     with Path(request["path"]).open("rb") as stream:
         raw = stream.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != request["hash"]:
         raise ValueError("视频原件已变化")
+    return decode(request, BytesIO(raw))
+
+
+def decode(request, source):
+    import av
+    from av.stream import Disposition
+    from PIL import Image, ImageDraw, ImageFont
+
     file_format = "mov" if request["format"] == "mp4" else "matroska"
-    with av.open(BytesIO(raw), format=file_format) as container:
+    with av.open(source, format=file_format) as container:
         stream = next(
             (item for item in container.streams.video if not item.disposition & Disposition.attached_pic),
             None,

@@ -2,6 +2,7 @@
 // 主要引用方包括 `WorkroomPage.tsx`。
 import { loadJSON, saveJSON } from './client';
 import type { WorkroomFile } from './WorkroomFileTabs';
+import { useEffect, useState } from 'react';
 
 // One shell may restore the last desktop session. Other windows keep independent session storage.
 let ownership: Promise<boolean> | undefined;
@@ -23,6 +24,16 @@ export function persistentDraftOwner() {
       })
       .catch(() => resolve(false));
   }));
+}
+
+export function usePersistentDraftOwner() {
+  const [primary, setPrimary] = useState<boolean>();
+  useEffect(() => {
+    let live = true;
+    void persistentDraftOwner().then(value => { if (live) setPrimary(value); });
+    return () => { live = false; };
+  }, []);
+  return primary;
 }
 export function windowTabs(workspace: string, primary: boolean): WorkroomFile[] {
   const key = 'workroom-tabs:' + workspace;

@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 from . import workbench as W
+from .windows_paths import io_path
 
 P = C.c_void_p
 U32, U64 = C.c_uint32, C.c_uint64
@@ -134,6 +136,26 @@ def _name(raw):
     raise PermissionError('invalid volume-relative path')
 
 
+def _read_mount_root(target):
+    from . import repository_staging
+
+    kernel = repository_staging._kernel()
+    info_by_handle = kernel.GetFileInformationByHandle
+    info_by_handle.argtypes, info_by_handle.restype = [T.HANDLE, PTR(ByHandle)], T.BOOL
+    # Follow the mount point and query the opened directory itself. An open
+    # alone can succeed before Dokan starts dispatching requests for this volume.
+    handle = kernel.CreateFileW(str(io_path(target)), 0x80, 7, None, 3, 0x02000000, None)
+    if handle in (None, P(-1).value):
+        raise C.WinError(C.get_last_error())
+    try:
+        info = ByHandle()
+        if not info_by_handle(handle, C.byref(info)):
+            raise C.WinError(C.get_last_error())
+        return info.attributes
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class CommandScratch:
     """Command-only files have no lower checkout and cannot be published."""
     def __init__(self, parent):
@@ -253,6 +275,36 @@ class Mount:
         except BaseException:
             self.lib.DokanCloseHandle(self.handle)
             raise
+
+    def wait_ready(self, validate):
+        """Wait for a real read on a fresh handle with the mount's I/O timeout."""
+        validate()
+        deadline = time.monotonic() + self.options.timeout / 1000
+        while True:
+            try:
+                attributes = _read_mount_root(self.target)
+            except OSError as error:
+                if getattr(error, 'winerror', None) != 87:  # ERROR_INVALID_PARAMETER before the first event pull
+                    validate()
+                    raise W.Problem('project_mount_unavailable', f'无法读取本轮 Dokan 挂载，未启动命令（{error}）', 503) from error
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(.05, remaining))
+                validate()
+                if remaining > 0 and time.monotonic() < deadline:
+                    continue
+                raise W.Problem('project_mount_not_ready', '等待 Dokan 挂载就绪超时，未启动命令', 503) from error
+
+            validate()
+            if time.monotonic() >= deadline:
+                raise W.Problem('project_mount_not_ready', '等待 Dokan 挂载就绪超时，未启动命令', 503)
+            try:
+                volume = os.readlink(io_path(self.target))
+            except OSError as error:
+                raise W.Problem('project_mount_unavailable', '无法核对本轮 Dokan 挂载，未启动命令', 503) from error
+            if not (attributes & stat.FILE_ATTRIBUTE_DIRECTORY) or volume != self.attachment['volume']:
+                raise W.Problem('project_mount_unavailable', '无法核对本轮 Dokan 挂载，未启动命令', 503)
+            return
 
     def close(self):
         if self.handle:

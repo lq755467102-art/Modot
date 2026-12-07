@@ -15,6 +15,7 @@ import sqlite3
 import shutil
 from collections import Counter, deque
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from . import workbench as W, projects, conversation_record
 from .evidence_redaction import redact
 from .filelock import FileLock, atomic_json
@@ -906,6 +907,7 @@ _TEST_OUTCOMES = r"passed|failed|errors?|skipped|deselected|xfailed|xpassed"
 _TEST_COUNTS = re.compile(rf"\b(\d+) ({_TEST_OUTCOMES})\b")
 _PYTEST_ITEM = rf"\d+ (?:{_TEST_OUTCOMES}|warnings?|reruns?)"
 _PYTEST_SUMMARY = re.compile(rf"{_PYTEST_ITEM}(?:,\s+{_PYTEST_ITEM})* in \d+(?:\.\d+)?s(?: \(\d+:\d{{2}}:\d{{2}}\))?")
+_PYTEST_ASSERTION = re.compile(r"^E[ \t]+assert[ \t]+\S")
 _KEY_ERROR = re.compile(r"^(?:E\s+)?(?:[\w.]+(?:Error|Exception):|ERROR\b|FAIL:|panic:)", re.I)
 _ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -1008,8 +1010,10 @@ def check_diagnostics(output):
         if first_failure is not None and remaining_context and not report_closed:
             first_failure['context'].append(_check_log_entry(line,after,text))
             remaining_context -= 1
-        strong = bool(re.match(r'^(?:E\s+)?[\w.]+(?:Error|Exception):',text))
-        if (first_failure is None and (_KEY_ERROR.match(text) or _TEST_FAILURE.match(text))
+        pytest_assertion = _PYTEST_ASSERTION.match(text) is not None
+        strong = pytest_assertion or bool(re.match(r'^(?:E\s+)?[\w.]+(?:Error|Exception):',text))
+        key_error = pytest_assertion or _KEY_ERROR.match(text) is not None
+        if (first_failure is None and (key_error or _TEST_FAILURE.match(text))
                 or strong and not report_closed and (not first_strength or chain_traceback)):
             current = _check_log_entry(line,after,text)
             context = [_check_log_entry(*entry) for entry in before]
@@ -1055,7 +1059,7 @@ def check_diagnostics(output):
                 entry = _check_case_entry(line, after, text, passed_case[1], 'pytest' if pytest_pass else 'unittest')
                 if entry.get('selector'):
                     assertion_passes.setdefault(entry['selector'], dict(entry, state='passed'))
-        if (_KEY_ERROR.match(text) or failure) and len(errors) < 6:
+        if (key_error or failure) and len(errors) < 6:
             errors.setdefault(text[:360], (line, after, text))
         if (kind := check_blocker(text)) and kind not in blockers:
             blockers[kind] = (line, after, text)
@@ -1320,6 +1324,57 @@ def _read_code_page(result, args):
 
 
 # 搜索页证明各已读文件的版本，不构造整仓一致快照；续查绑定查询、文件列表和当前文件指纹。
+def _inspect_code(thread_id, resource_id, ws, args, *, project_view, stopped, require_running):
+    """读取代码文件，或返回所选目录的 Git 与检查版本信息。"""
+    path = args.get("relative_path")
+    if 'cursor' in args and (not isinstance(args['cursor'], str) or not path or path == '.'
+                              or set(args) & {'line','offset','line_count','definition','include_check_revision'}):
+        raise W.Problem('invalid_cursor', '按行续读只传资源、文件相对路径和上次的 nextCursor')
+    if (type(args.get('include_check_revision', False)) is not bool
+            or args.get('include_check_revision') and path not in (None, '', '.')):
+        raise W.Problem('invalid_arguments', 'include_check_revision 只用于资源根目录')
+    line, count, offset = args.get("line"), args.get("line_count"), args.get("offset", 0)
+    if ('definition' in args and type(args['definition']) is not bool
+            or args.get('definition') and line is None):
+        raise W.Problem('invalid_arguments', 'definition为可选布尔值，启用时需传line；不支持时仍按行读取')
+    if (type(offset) is not int or offset < 0
+            or "line" in args and (type(line) is not int or line < 1 or "offset" in args)
+            or "line_count" in args and (line is None or type(count) is not int or not 1 <= count <= 2000)):
+        raise W.Problem("invalid_arguments", "line（从1开始）与 offset（字符偏移）不能同时提供；line_count 仅与 line 一起使用，允许1–2000")
+    result = projects.read_resource(
+        thread_id, resource_id, path if path is not None else ".", offset, confirm=True, line=line,
+        text_page=args, stopped=stopped
+    )
+    require_running()
+    page = result if result.get('readMode') == 'stream' else _read_code_page(result, args)
+    if "text" in page:
+        return dict(page, ok=True)
+    selected = resolve_path(ws['path'])
+    if W.local_writer_root(selected) != selected:
+        git = dict(available=False, files=[], revision=None, reason='所选资源是 Git 工作树的子目录')
+    elif not os.path.lexists(io_path(selected / ".git")):
+        extra = {}
+        if args.get('include_check_revision'):
+            from . import project_task_view
+
+            check_state = project_task_view.check_state(ws, project_view)
+            extra['checkRevision'] = check_state['revision']
+            if check_state.get('recordRevision'):
+                extra['recordCheckRevision'] = check_state['recordRevision']
+        return dict(page, ok=True, git=dict(available=False, files=[], revision=None),
+                    projectRevision="non-git", **extra)
+    else:
+        git = W.git_status(ws)
+    return dict(
+        page,
+        ok=True,
+        git=git,
+        **({'checkRevision': project_view.revision() if project_view.generation else git['revision']}
+           if project_view else {}),
+        projectRevision=git["revision"] or "non-git",
+    )
+
+
 def _search_code(ws, args, stopped):
     from . import baseline, project_text
 
@@ -1575,6 +1630,780 @@ def staged_restore_path(thread, op_id, resource, source):
     return prior['result']['path']
 
 
+# 按已核对的代码资源分派搜索、检查输出和文件读取。
+def _invoke_read(root, operation, resource_id, thread, ws, args, *, project_view, stopped, require_running):
+    if operation == "search":
+        from . import project_task_view
+
+        view = project_task_view.lookup(thread["id"], resource_id)
+        result = _search_code(dict(ws, projectView=view) if view else ws, args, stopped)
+        context_resource(root, resource_id, register_workspace=False)
+        return result
+    if operation == "output":
+        process = W.process_record(args["process_id"])
+        if process["conversationId"] != thread["id"] or process["workspaceId"] != ws["id"]:
+            raise W.Problem("wrong_source", "检查输出不属于所选代码资源", 403)
+        if "query" in args:
+            if "after" in args or "stream" in args:
+                raise W.Problem("invalid_arguments", "日志查询与定点偏移需分别使用")
+            return search_check_output(process, args["query"], stopped)
+        return dict(
+            output_page(thread["id"], args["process_id"], args.get("after", 0), args.get("stream")),
+            ok=True,
+        )
+    return _inspect_code(
+        thread["id"], resource_id, ws, args, project_view=project_view,
+        stopped=stopped, require_running=require_running,
+    )
+
+
+# 等到写入锁后重新读取授权和版本，未通过时不登记写操作。
+def _locked_preflight(root, resource_id, capability, operation, args, project_view, require_running):
+    from . import project_task_view
+
+    bindings = context_resource(root, resource_id, capability)
+    thread, _, ws, _ = bindings
+    require_running()
+    W.guard_workspace_writer(
+        ws["path"], RuntimeView(), exclude_thread=thread["id"]
+    )
+    isolated_check = operation == "check" and args.get("capture_changes", False) is False
+    with W.git_observation.phase('preflight'):
+        if project_view is not None and (operation == 'check' or operation == 'restore' and args.get('source_operation_id')):
+            state = project_task_view.check_state(ws, project_view)
+        elif isolated_check or operation == "restore":
+            state = W.check_source_state(ws)
+            if isolated_check:
+                state['revision'] = W.selected_check_revision(state, includes_record(args))
+            if state.get('folderObservation') and not state['revision']:
+                raise W.Problem('folder_version_unavailable', '无法确认此目录的当前版本，未执行操作', 409)
+        elif operation == "write":
+            state = W.file_workspace_state(ws)
+        else:
+            state = W.git_status(ws)
+    if operation == "initialize":
+        return bindings, state
+    if operation != "write" and not state.get("folderObservation") and (not state.get("available") or not state.get("head")):
+        raise W.Problem(
+            "git_required",
+            "此操作需要已提交的 Git 基线。普通目录可直接隔离运行命令，并用文件编辑工具保存改动。",
+            409,
+        )
+    if operation != "branch" and not isolated_check and project_view is None and (
+        state.get("protected") or state.get("branch") == "(detached)"
+    ):
+        raise W.Problem(
+            "protected_branch",
+            "请先让 Agent 创建 agent/ 功能分支，禁止直接修改保护分支",
+            403,
+        )
+    return bindings, state
+
+
+# 建分支和留存变更记录之前，确认名称与已审阅的版本。
+def _prepare_branch(ws, state, args):
+    branch = args.get("branch", "")
+    if (not isinstance(branch, str) or not branch.startswith("agent/")
+            or W.safe_git(ws, ["check-ref-format", "--branch", branch], check=False).returncode):
+        raise W.Problem("invalid_branch", "分支需为合法的 agent/ 功能分支")
+    if args.get("expected_revision") != state["revision"]:
+        raise W.Problem("revision_conflict", "代码版本已变化，请刷新并重新审阅", 409)
+    return branch
+
+
+@dataclass(frozen=True)
+class _FileEdit:
+    path: str
+    target: Path
+    create: bool
+    original: bytes | None
+    replacement: bytes
+    previous_revision: str | None
+    result_sources: list[dict] | None
+
+
+# 在登记操作之后、写历史之前确定同一份原件、替换内容与来源。
+def _prepare_file_edit(thread, source, ws, args, project_view):
+    result_sources = None
+    path = args["relative_path"]
+    target = W.agent_file_path(ws, path, write=True)
+    allowed, why = Policy("workspace", root=Path(ws["path"])).check(
+        "write_file", {"path": path}, kind="write")
+    if not allowed:
+        raise W.Problem("policy_denied", why, 403)
+    create = args.get("create") is True
+    if project_view is not None:
+        try:
+            exists = project_view.info(path) is not None
+        except FileNotFoundError:
+            exists = False
+    else:
+        exists = io_path(target).exists()
+    if create and exists:
+        raise W.Problem("revision_conflict", "文件已存在，未覆盖", 409)
+    if project_view is not None and not create:
+        original = project_view.read(path, 0, W.LIMIT + 1)
+        if len(original) > W.LIMIT:
+            raise W.Problem('large_file','文件超过单文件编辑上限',413)
+    else:
+        original = None if create else W.editable_bytes(ws, path)
+    old = W._file_text(path, original) if original is not None else None
+    if old and old["revision"] != args.get("expected_revision"):
+        raise W.Problem("revision_conflict", "文件版本已变化，请重新读取后再编辑", 409)
+    if "edits" in args:
+        replacement = edit_hunks(original, args["edits"])
+    elif "old_text" in args or "new_text" in args:
+        replacement = edit_bytes(original, args.get("old_text"), args.get("new_text"))
+    else:
+        from .worker_plugins import compose_transcription, default_transcription_parts
+        text = args.get("text")
+        parts = args.get("parts")
+        if "parts" not in args and (text is None or not old or not old["bom"] and old["eol"] != "CRLF"):
+            parts = default_transcription_parts(thread, source, text, guard_changed_copy=create)
+        if parts is not None or "parts" in args:
+            text, result_sources = compose_transcription(thread, source, parts)
+        if text is None:
+            raise W.Problem("invalid_arguments", "提供 parts、唯一已采用的转写成果或完整 text")
+        if old:
+            previous = old["text"]
+            removed = len(previous.splitlines()) - len(text.splitlines())
+            if (removed >= 100 or removed >= 30 and len(text) * 2 < len(previous)
+                    or len(previous) >= 2048 and len(text) * 4 < len(previous)):
+                raise W.Problem("unsafe_replacement", "整文件保存会丢失大量原文。使用 edit_project_file 提供唯一原文片段和替换文本。", 409)
+        replacement = W.file_text_bytes(text, None if result_sources else old)
+    return _FileEdit(
+        path=path, target=target, create=create, original=original, replacement=replacement,
+        previous_revision=old["revision"] if old else None, result_sources=result_sources,
+    )
+
+
+# 暂存复查授权后交给任务视图，回执同时标明文件版本和待写回状态。
+def _stage_file_edit(root, resource_id, project_view, edit, operation_id, require_running):
+    require_running()
+    context_resource(root, resource_id, "write", register_workspace=False)
+    project_view.edit(edit.path, operation_id, edit.original, edit.replacement)
+    result = dict(
+        path=edit.path, revision=W.digest(edit.replacement), previousRevision=edit.previous_revision,
+        projectRevision=project_view.revision(), staged=True,
+        summary="改动已暂存。正常收尾时在具备写权限和回滚版本的情况下自动写回；暂停时保留草稿。",
+    )
+    if edit.result_sources:
+        result["resultSources"] = edit.result_sources
+    return result
+
+
+# 直接写入前保留备份，并复查检出目录、目标路径与 Git 版本范围。
+def _prepare_direct_save(root, resource_id, thread, resource, ws, state, edit, operation_id, require_running):
+    from .project_activity import watch
+
+    watch(thread, resource, edit.target.relative_to(Path(ws["path"])).as_posix())
+    atomic_json(W.home() / "code-backups" / (operation_id + ".json"), {
+        "path": edit.path,
+        "original": base64.b64encode(edit.original).decode() if edit.original is not None else None,
+    })
+    require_running()
+    _, _, current, _ = context_resource(root, resource_id, "write")
+    if (current["path"] != ws["path"] or W.agent_file_path(ws, edit.path, write=True) != edit.target
+            or W.file_workspace_state(ws).get("gitContext") != state.get("gitContext")):
+        raise W.Problem("revision_conflict", "文件准备期间工作树或分支变化，未写入", 409)
+
+
+def _save_direct_file_edit(ws, edit, operation_id):
+    saved = (W.create_file_bytes(ws, edit.path, edit.replacement) if edit.create
+             else W.save_bytes(ws, edit.path, edit.replacement, edit.previous_revision))
+    result = {
+        "path": edit.path,
+        "revision": saved["revision"],
+        "previousRevision": edit.previous_revision,
+        # A file hash/event is not a project revision. Resolve the
+        # latter only at a project/check/candidate boundary.
+        "projectRevision": None,
+        "fileChangeRevision": "pending:" + operation_id,
+        "backupId": operation_id,
+    }
+    if edit.result_sources:
+        if W.editable_bytes(ws, edit.path) != edit.replacement:
+            raise W.Problem("write_unverified", "写入后读取到的字节与组装正文不同，请核对文件版本", 409)
+        result["resultSources"] = edit.result_sources
+    return result
+
+
+# 登记动作前先确定是同轮暂存撤销还是按恢复计划处理，并解析目标文件。
+def _prepare_restore(thread, resource_id, source, args, project_view):
+    from . import restorations
+
+    # 原动作撤销与人工恢复计划二选一；范围、授权和版本校验交给既有恢复流程。
+    plan_id = args.get("plan_id")
+    if "source_operation_id" in args:
+        if plan_id:
+            raise W.Problem("invalid_arguments", "仅提供原写入操作编号或人工批准的恢复计划之一")
+        if project_view is None:
+            plan = restorations.prepare(thread["id"], args["source_operation_id"], actor="agent",
+                                        own_source=source, resource_id=resource_id)
+            plan_id = plan["id"]
+            args["plan_id"] = plan_id
+    if plan_id:
+        return plan_id, restorations.load(thread["id"], plan_id)["path"]
+    return plan_id, staged_restore_path(thread["id"], args["source_operation_id"], resource_id, source)
+
+
+def _apply_restore(thread, resource, ws, source, op, args, plan_id, project_view, *, on_write, retain_history):
+    if project_view is not None and not plan_id:
+        return project_view.undo(args["source_operation_id"])
+
+    from . import restorations
+
+    return restorations.execute(
+        thread, resource, ws, source, op, plan_id, on_write=on_write,
+        retain_history=retain_history if project_view is None else None, project_view=project_view,
+    )
+
+
+@dataclass(frozen=True)
+class _PreparedCheck:
+    args: dict
+    scope_reason: str
+    capture_changes: bool
+    check_scope: tuple | None
+    environment_id: str | None
+    writable_copy: bool
+    environment: str | None
+    material_data: bytes | None
+    retain_output: str | None
+    scenario_identity: dict | None
+    script_origin: str | None
+
+
+# 核对检查输入与锁内观察到的版本。冲突或复用时直接返回原有回执。
+def _prepare_check_invocation(root, thread, resource_id, ws, source, state, args, project_view):
+    from . import check_material
+    scenario_identity = None
+    script_origin = None
+    if 'script_operation_id' in args:
+        if set(args) & {'argv','script','material','scenario','parameters'} or args.get('capture_changes'):
+            raise W.Problem('invalid_arguments','引用旧脚本时只选择 script_operation_id，不可混用其他检查入口或回写')
+        script, script_origin = check_material.operation_script(root,thread['id'],resource_id,ws['id'],
+                                                              args['script_operation_id'])
+        args = dict(args,script=script)
+    elif 'scenario' in args:
+        if any(k in args for k in ('argv','script','material')) or args.get('capture_changes'):
+            raise W.Problem('invalid_arguments','scenario与argv/script/material或写回不能同时使用')
+        if not native_check_scope(thread,source,ws,state):
+            raise W.Problem('scenario_scope','场景运行需要当前L0任务身份',403)
+        from . import test_workroom
+        staged, scenario_identity = test_workroom.resolve(thread['id'],source['logicalTaskId'],args['scenario'],args.get('parameters'))
+        args = dict(args,script=staged)
+    elif 'parameters' in args:
+        raise W.Problem('invalid_arguments','parameters只用于场景')
+    if 'script' in args:
+        if 'argv' in args and args['argv'] != ['python', '.harness-check/input.py']:
+            raise W.Problem('invalid_arguments', 'script 会直接作为隔离副本 .harness-check/input.py 执行，请省略argv')
+        args = dict(args, argv=['python', '.harness-check/input.py'])
+    argv, timeout = args.get("argv"), args.get("timeout")
+    if args.get("purpose", "acceptance") not in {"exploration", "acceptance"}:
+        raise W.Problem("invalid_arguments", "purpose 为 exploration 或 acceptance")
+    scope_reason = args.get("scope_reason", "")
+    if not isinstance(scope_reason, str) or len(scope_reason) > 320:
+        raise W.Problem("invalid_arguments", "补充检查理由不能超过 320 字")
+    # 可写隔离副本只影响副本；capture_changes 会影响源工作区，另需执行者身份和写权限。
+    capture_changes = args.get("capture_changes", False)
+    check_scope = native_check_scope(thread, source, ws, state)
+    environment_id = args.get('environment_id')
+    if environment_id is not None and (not check_scope or capture_changes):
+        raise W.Problem('invalid_scope','准备环境只用于当前 L0 任务的隔离检查',409)
+    writable_copy = args.get('writable_copy', False)
+    if type(writable_copy) is not bool:
+        raise W.Problem('invalid_arguments', 'writable_copy 必须为布尔值')
+    if type(capture_changes) is not bool:
+        raise W.Problem("invalid_arguments", "capture_changes 必须是布尔值")
+    if capture_changes:
+        if source.get("role", "executor") != "executor":
+            raise W.Problem("policy_denied", "复核者只可在隔离副本内执行检查", 403)
+        context_resource(root, resource_id, "write")
+    if (not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv)
+            or not argv[0].strip() or argv[0].lstrip().startswith("-")):
+        raise W.Problem("invalid_arguments", "argv 需要非空的字符串数组")
+    if timeout is not None and (type(timeout) is not int or timeout < 1):
+        raise W.Problem("invalid_timeout", "指定检查时限时请使用正整数秒")
+    # 普通检查绑定锁内观察到的当前版本；显式候选或写回必须匹配预期版本，冲突时不启动。
+    expected = args.get("expected_revision")
+    if (project_view is not None and expected and expected != state['revision']
+            and not str(expected).startswith('stage:') and not project_view.changes()):
+        # Existing callers may pin an observed checkout or record revision.
+        observed = W.check_source_state(ws)
+        if expected == W.selected_check_revision(observed, includes_record(args)):
+            args = dict(args, include_conversation_record=includes_record(args), expected_revision=state['revision'])
+            expected = state['revision']
+    if expected is None and not capture_changes:
+        args = dict(args, expected_revision=state["revision"])
+    elif state["revision"] != expected:
+        version_field = ('recordCheckRevision' if W.record_revision(state['revision']) else 'checkRevision'
+                         if state.get('folderObservation') else 'projectRevision')
+        return None, dict(ok=False, code="revision_conflict",
+                    error=f"版本已变化，未启动检查。指定版本请重新核对 {version_field}；普通检查可省略 expected_revision。",
+                    expectedProjectRevision=expected, projectRevision=state["revision"])
+    if check_changes_stash(argv):
+        raise W.Problem("check_changes_git_state",
+                        "检查工具不能暂存、应用或清理 Git stash。保留当前改动，在独立工作树核对基线。", 403)
+    environment = None if capture_changes else check_environment()
+    material_data, retain_output = check_material.prepare(thread["id"], args)
+    boundary = None if source.get('nativeExecutor') or script_origin else check_boundary(thread["id"], resource_id, ws["id"], source, state, argv, timeout,
+                              capture_changes, environment, args.get("material"), retain_output,
+                              scope_reason=scope_reason if source.get("role", "executor") == "executor" else None,
+                              purpose=args.get("purpose", "acceptance"), writable_copy=writable_copy,
+                              script=args.get('script'),environment_id=environment_id, directory=args['directory'])
+    if boundary and environment_id is None:
+        previous, status, _ = boundary
+        prior = previous.get("result") or {}
+        return None, dict(check_tool_result(prior), ok=status=='passed', reused=True,
+                    summary='复用同版本、同条件的原命令回执；覆盖范围仍需核对。',
+                    verification=dict(status=status, revision=state['revision']),
+                    operationId=previous['id'], evidenceActionId=previous['source'].get('actionId'))
+    return _PreparedCheck(
+        args=args, scope_reason=scope_reason, capture_changes=capture_changes, check_scope=check_scope,
+        environment_id=environment_id, writable_copy=writable_copy, environment=environment,
+        material_data=material_data, retain_output=retain_output,
+        scenario_identity=scenario_identity, script_origin=script_origin,
+    ), None
+
+
+def _describe_check_target(op, check, state, background):
+    args = check.args
+    op["target"]["capture_changes"] = check.capture_changes
+    op["target"]["directory"] = args['directory']
+    if W.record_revision(state['revision']):
+        op['target']['include_conversation_record'] = True
+    op['target']['writable_copy'] = check.writable_copy
+    op["target"]["purpose"] = args.get("purpose", "acceptance")
+    op["target"]["environment"] = check.environment
+    if 'script' in args:
+        op['target']['scriptHash'] = W.digest(check.material_data)
+        if check.script_origin:
+            op['target']['scriptSourceOperationId'] = check.script_origin
+        elif not background and not check.scenario_identity:
+            op['checkScript'] = args['script']
+    if check.scenario_identity:
+        op['target']['scenario'] = check.scenario_identity
+    op['target']['checkLabel'] = check_label(args["argv"],
+        script=check.material_data.decode('utf8',errors='replace') if check.material_data else args.get('script'),
+        scope_reason=check.scope_reason)
+    if check.scenario_identity:op['target']['checkLabel']='测试场景：'+check.scenario_identity['name']
+    if check.environment_id is not None:
+        op['target']['environment_id'] = check.environment_id
+
+
+def _check_material_hooks(thread, source, state, op, check):
+    from . import check_material
+
+    args = check.args
+    capture_changes, writable_copy = check.capture_changes, check.writable_copy
+    check_scope, environment_id = check.check_scope, check.environment_id
+    material_data, retain_output = check.material_data, check.retain_output
+    scenario_identity = check.scenario_identity
+    material_hooks = {}
+    if not capture_changes and check_scope:
+        material_hooks['workspace_scope'] = check_scope
+        material_hooks['environment_id'] = environment_id
+    if not capture_changes and not writable_copy:
+        material_hooks['readonly_source'] = True
+    if material_data is not None or retain_output or not capture_changes and not writable_copy:
+        material_hooks["stage_material"] = lambda target: check_material.stage(target, material_data)
+    if retain_output:
+        artifact_source = dict(source, actor="agent", codeRevision=state["revision"],
+                               checkOperationId=op["id"], material=args.get("material"))
+        material_hooks["retain_output"] = lambda target: check_material.collect(
+            thread["id"], target, retain_output, artifact_source
+        )
+    if scenario_identity:
+        previous_collector = material_hooks.get('retain_output')
+        def collect_scenario(target):
+            from .test_workroom import collect
+            try: report = collect(target)
+            except (OSError,ValueError) as error: report = dict(status='unknown',error=str(error)[:300])
+            kept = previous_collector(target) if previous_collector and (Path(target)/'.harness-check'/retain_output).is_file() else {}
+            return dict(kept,workroom=report)
+        collect_scenario.collect_on_failure = True
+        material_hooks['retain_output'] = collect_scenario
+    return material_hooks
+
+
+class _CheckLaunch:
+    # 启动中途失败时，调用方仍需知道哪份快照需要清理、写回结果是否待核对。
+    def __init__(self):
+        self.pinned = None
+        self.disposable = None
+        self.effect_started = False
+        self.delivery_cursor = None
+
+
+def _launch_check(root, thread, resource, ws, source, state, op, check, *,
+                  project_view, background, writer_lock, release_action, require_running, attempt):
+    from .control import benchmark_deadline
+    from .project_activity import watch
+    from . import project_task_view
+
+    args = check.args
+    resource_id = op["resourceId"]
+    capture_changes = check.capture_changes
+    if capture_changes:
+        watch(thread, resource, "")
+        context_resource(root, resource_id, "write")
+        if project_view is None:
+            W.check_revision(ws, args.get("expected_revision"))
+    argv = args["argv"]
+    from .subtasks import command_policy
+
+    command_policy(thread["id"], argv)
+    allowed, why = Policy("workspace", root=Path(ws["path"])).check(
+        "run_check", {"cmd": argv}, kind="exec"
+    )
+    if not allowed:
+        raise W.Problem("policy_denied", why, 403)
+    launch_start = time.monotonic()
+    cutoff = benchmark_deadline(W.P.data_root() / "runs" / thread["id"], source.get("role"))
+    material_hooks = _check_material_hooks(thread, source, state, op, check)
+    # 隔离准备可能耗时，真正启动前再次核对执行权、写回权和运行时，防止沿用过期授权/环境。
+    def authorize_check():
+        require_running()
+        context_resource(root, resource_id, "execute")
+        if capture_changes:
+            context_resource(root, resource_id, "write")
+        if not capture_changes and check_environment() != check.environment:
+            raise W.Problem("sandbox_runtime", "检查准备期间运行时或依赖版本已变化，未启动命令", 409)
+        if attempt.pinned is not None:
+            attempt.pinned.verify_for_check()
+        if source.get("nativeExecutor"):
+            from .atlas_observations import check_witnesses
+            try:
+                witnesses = check_witnesses(
+                    thread["id"], ws["path"], op, attempt.disposable or attempt.pinned or project_view,
+                )
+            except (OSError, ValueError, W.Problem, sqlite3.Error):
+                witnesses = []
+            if witnesses:
+                op["target"]["atlasWitnesses"] = witnesses
+            else:
+                op["target"].pop("atlasWitnesses", None)
+    try:
+        if (project_view is not None and project_view.record.get('delivery')
+                and state['revision'] == project_view.revision() and state.get('available')
+                and args.get('purpose', 'acceptance') == 'acceptance'
+                and not (capture_changes or check.writable_copy or includes_record(args))):
+            attempt.delivery_cursor, _ = project_task_view.observe_checkout(project_view)
+        # Once the check owns its inputs, it can outlive edits to the task view.
+        if (background and background.uses_task_view and project_view is not None
+                and not capture_changes and not includes_record(args)):
+            try:
+                attempt.pinned = project_view.pin_for_check()
+            except W.Problem as error:
+                if error.code != 'check_source_unobserved':
+                    raise
+            if attempt.pinned is not None and not state.get('folderObservation'):
+                # An empty Git overlay is identified by the checkout revision.
+                # Recheck it after the source watch is in place.
+                if project_task_view.check_state(ws, project_view)['revision'] != state['revision']:
+                    raise W.Problem('check_source_changed', '检查准备期间项目版本已变化，未启动命令', 409)
+                attempt.pinned.verify_for_check()
+        tested_stage = project_view.revision() if project_view is not None else None
+        # 普通检查释放工程写锁后在隔离环境运行；源版本由启动/退出时的观察继续核对。
+        if not capture_changes:
+            writer_lock.release()
+        if attempt.pinned is not None:
+            background.uses_task_view = False
+            release_action()
+        attempt.effect_started = True
+        with W.git_observation.phase('preparation'):
+            if source.get('nativeExecutor') and not capture_changes:
+                material_hooks['separate_output'] = True
+            if project_view is not None and check.writable_copy and not capture_changes:
+                attempt.disposable = project_task_view.disposable(attempt.pinned or project_view)
+            process = W.launch(
+                ws, argv, source=source, operation_id=op["id"],
+                check=authorize_check, start_deadline=cutoff,
+                force_isolated=project_view is not None or not capture_changes,
+                project_view=attempt.disposable or attempt.pinned or project_view,
+                expected_revision=state["revision"],
+                include_project_record=includes_record(args) if project_view is not None else False,
+                working_directory=args['directory'], **material_hooks,
+            )
+        if check.environment_id == 'new' and process.get('environmentId'):
+            op['target']['environment_id'] = process['environmentId']
+    except W.Problem as error:
+        # These failures happen while preparing the sandbox, before spawning.
+        if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime",
+                          "verification_retire_failed", "check_source_changed",
+                          "project_mount_unavailable", "project_mount_not_ready",
+                          "resource_denied", "approval_revoked"}:
+            attempt.effect_started = False
+        raise
+    launched = time.monotonic()
+    op["processId"] = process["id"]
+    try:
+        with database() as db:
+            db.execute(
+                "UPDATE operations SET data=json_set(data,'$.processId',?,'$.target',json(?)) WHERE thread=? AND id=?",
+                (process['id'], json.dumps(op['target']), thread["id"], op["id"]),
+            )
+    except (W.Problem, OSError, sqlite3.Error):
+        # The live view is optional. Still supervise the launched check.
+        pass
+    if background:
+        background.launched(process)
+    return process, tested_stage, cutoff, launch_start, launched
+
+
+# 等到执行退出或停止，保留输出并标记尚未确认的进程终态。
+def _wait_and_read_check(thread_id, process_id, timeout, cutoff, stopped):
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    timed_out = False
+    cancelled = False
+    while W.process_record(process_id)["state"] in {
+        "running",
+        "starting",
+        "stopping",
+    }:
+        expired = deadline is not None and time.monotonic() >= deadline
+        if stopped() or expired:
+            timed_out = expired or cutoff is not None and time.monotonic() >= cutoff
+            cancelled = not timed_out
+            W.stop_process(process_id)
+            terminal_deadline = time.monotonic() + 3
+            while (
+                W.process_record(process_id)["state"]
+                in {"running", "starting", "stopping"}
+                and time.monotonic() < terminal_deadline
+            ):
+                time.sleep(0.05)
+            break
+        time.sleep(0.05)
+    receipt_start = time.monotonic()
+    result = output_page(thread_id, process_id)
+    if result["process"]["state"] in {"running", "starting", "stopping"}:
+        result["process"] = dict(result["process"], state="unknown")
+        result["error"] = (
+            "尚未确认检查进程退出，请核对运行记录；不会宣称检查通过"
+        )
+    revision_start = time.monotonic()
+    return result, timed_out, cancelled, receipt_start, revision_start
+
+
+# 分开记录启动时固定的被测版本和退出时观察到的当前版本。
+def _complete_check_receipt(thread, ws, state, op, check, result, *,
+                            project_view, pinned, background, cutoff, stopped, timed_out, cancelled):
+    args = check.args
+    environment = check.environment
+    scenario_identity, script_origin = check.scenario_identity, check.script_origin
+    capture_changes = check.capture_changes
+    source = op["source"]
+    resource_id = op["resourceId"]
+    from . import project_task_view
+
+    process = result["process"]
+    cancelled = cancelled or bool(process.get('stopRequested')) or bool(background and background.cancel.is_set())
+    timed_out = timed_out or cutoff is not None and process.get("exitCode") == 124 and stopped()
+    result["projectRevisionAfter"] = None
+    pin_changed = False
+    if not cancelled:
+        try:
+            with W.git_observation.phase('after_exit'):
+                live_view = project_view
+                if pinned is not None:
+                    live_view = project_task_view.for_run(thread['id'], source['runId'], resource_id)
+                result["projectRevisionAfter"] = W.selected_check_revision(
+                    project_task_view.check_state(ws, live_view), W.record_revision(state["revision"]))
+                if pinned is not None:
+                    pinned.verify_for_check()
+        except W.Problem as error:
+            if pinned is not None and error.code == 'check_source_changed':
+                pin_changed = True
+            elif error.code == 'cancelled' and stopped():
+                cancelled = True
+            else:
+                raise
+    # 版本变化及未确认终态优先于超时/取消和退出码；passed 是命令层事实，测试与验收另记。
+    matches_current = state['revision'] == result['projectRevisionAfter']
+    source_changed = pin_changed if pinned is not None else (
+        not matches_current and not (project_view and capture_changes))
+    verification = (
+        "stale" if not cancelled and source_changed else
+        "unknown" if process["state"] == "unknown" else
+        "timed_out" if timed_out else
+        "cancelled" if cancelled else
+        "passed" if not cancelled and process["state"] == "completed" and process["exitCode"] == 0 else
+        "failed"
+    )
+    result["verification"] = dict(status=verification, revision=state["revision"])
+    tested_after = result['projectRevisionAfter']
+    if pinned is not None:
+        tested_after = None if pin_changed or cancelled else state['revision']
+        result["verification"]['pinned'] = True
+        if pin_changed:
+            result["verification"]['reason'] = 'check_source_changed'
+        result['matchesCurrentRevision'] = matches_current and not (pin_changed or cancelled)
+    result["environment"] = environment
+    result['diagnostics'] = check_diagnostics(result)
+    if scenario_identity:
+        report = (process.get('retainedOutput') or {}).get('workroom') or dict(status='unknown',error='场景未提交结果')
+        result['workroom'] = dict(scenario=scenario_identity,**report)
+        if verification == 'passed':
+            status = report.get('status')
+            if status in {'failed','blocked','preparation_failed','error'}: verification = 'failed'
+            elif status != 'passed' and not (report.get('commands',0) and result['diagnostics']['counts'].get('passed',0)): verification = 'unknown'
+            result['verification']['status'] = verification
+        if report.get('status') == 'blocked':result['environmentBlocker']='scenario_environment'
+    result['assessment'] = dict(kind='test_report' if result['diagnostics']['counts'] else 'command',
+        testCounts=result['diagnostics']['counts'], requirementAcceptance='not_inferred',
+        purpose=args.get('purpose', 'acceptance'))
+    if scenario_identity and verification == 'unknown':
+        result['assessment'].update(kind='unconfirmed',testCounts={})
+    if verification != "passed":
+        blockers = result["diagnostics"]["environmentBlockers"]
+        if verification == "failed" and blockers:
+            result["environmentBlocker"] = blockers[0]["kind"]
+    result["summary"] = {
+        "passed":"命令执行成功（退出码0）。测试数量见diagnostics.counts；未自动判定需求验收通过。",
+        "stale":"检查期间项目版本变化，结果不能作为新版本已通过的凭据。",
+        "failed":"检查未通过。核对失败原因，只在修正原因或能扩大有效覆盖时再检查。",
+        "timed_out":"检查超时。保留输出，改用范围明确的检查或说明未验证范围。",
+        "cancelled":"检查已取消。保留当前版本和已确认回执。",
+        "unknown":"检查退出状态未确认，需核对原回执。",
+    }[verification]
+    result['executionEnvironment'] = process.get('executionEnvironment')
+    if script_origin:
+        result['scriptSourceOperationId'] = script_origin
+        result['scriptHash'] = op['target']['scriptHash']
+    if source.get('nativeExecutor'):
+        report = result['diagnostics'].setdefault('testReport',dict(state='not_reported',requirementAcceptance='not_inferred'))
+        if args.get('purpose', 'acceptance') == 'acceptance':
+            workroom_report = result.get('workroom') or {}
+            if workroom_report.get('status') in {'passed','failed'}:
+                selectors = Counter(row.get('selector') for row in workroom_report['assertions'])
+                assertions = [dict(selector=row['selector'], framework='workroom',
+                                   state='passed' if row['passed'] else 'failed',text=redact(row['name']))
+                              for row in workroom_report['assertions'] if row.get('selector')
+                              and selectors[row['selector']]==1 and redact(row['selector'])==row['selector']]
+                if assertions:
+                    report['cases'] = report.get('cases', []) + assertions[:24]
+                    if report['state']!='failed':
+                        report['state'] = 'failed' if any(not r['passed'] for r in workroom_report['assertions']) else 'passed'
+                    result['assessment']['kind'] = 'test_report'
+            failed_assertion = any(case['state'] == 'failed' for case in report.get('cases', ()))
+            if (verification in {'passed','failed'} and process.get('exitCode')==0
+                    and not result['diagnostics']['environmentBlockers']
+                    and (failed_assertion or result['diagnostics'].get('outputFailure'))):
+                verification = 'failed'
+                result['verification'].update(status=verification,
+                    reason='assertion_failed' if failed_assertion else 'output_reported_failure')
+        result['execution'] = dict(executed=True, processId=process['id'],
+            state=process['state'], exitCode=process.get('exitCode'),
+            timedOut=timed_out, cancelled=cancelled,
+            sourceRevision=state['revision'], sourceRevisionAfter=tested_after)
+        result['summary'] = ('命令状态 '+process['state']+'（退出码 '+str(process.get('exitCode'))+
+            '）。检查判定 '+verification+'，测试报告 '+report['state']+'。')
+        from .tool_results import command_summary
+        result['summary'] = command_summary(result) or result['summary']
+    result['checkKey'] = check_key(op['target'])
+    result['checkLabel'] = op['target']['checkLabel']
+    if scenario_identity and verification == 'unknown':result['summary']='场景已运行但没有有效断言/测试报告，或结果不完整；未证明验收通过。'
+    if any(str(arg).replace('\\','/').startswith('.harness-check/') for arg in args.get('argv',[])) and not args.get('material') and 'script' not in args:
+        result['summary'] += ' .harness-check为隔离保留目录，工作区同名文件不会复制；临时探针请直接传script，或使用material指定脚本成果。'
+    return result
+
+
+def _record_tested_stage_check(thread, op, result, project_view, tested_stage, *, pinned, disposable, delivery_cursor):
+    from . import project_task_view
+
+    process = result["process"]
+    source = op["source"]
+    resource_id = op["resourceId"]
+    report = result['diagnostics'].get('testReport', {})
+    if disposable and disposable.changes():
+        result['disposableChanges'] = list(disposable.changes())[:50]
+        report = dict(state='modified_test_copy')
+    with project_task_view.action_gate(resource_id) if pinned is not None else nullcontext():
+        live_view = (project_task_view.for_run(thread['id'], source['runId'], resource_id)
+                     if pinned is not None else project_view)
+        project_task_view.note_check(live_view, process['id'], report,
+                                     passed=result['verification']['status'] == 'passed', check_key=result['checkKey'],
+                                     revision=tested_stage, exit_code=process.get('exitCode'), diagnostics=result['diagnostics'],
+                                     acceptance=True, pinned=pinned is not None,
+                                     started=op['started'] if pinned is not None else None,
+                                     matches_current=result.get('matchesCurrentRevision', True))
+        if (delivery_cursor is not None and result['verification']['status'] == 'passed'
+                and process['revision'] == tested_stage == result['projectRevisionAfter']):
+            project_task_view.remember_delivery_check(live_view, op, process['id'], tested_stage, delivery_cursor)
+
+
+# 已登记的操作保留原回执。按实际副作用和恢复计划的状态判断能否确认失败。
+def _record_operation_failure(thread, ws, op, args, error, result, *, history_id, background, effect_started):
+    operation = op["operation"]
+    state = "failed"
+    if operation == 'check':
+        result['checkKey'] = check_key(op['target'])
+        result['checkLabel'] = op['target'].get('checkLabel') or check_label(op['target'].get('argv'))
+        result['argv'] = op['target'].get('argv')
+        if background and not effect_started:
+            if result['code'] == 'cancelled':
+                state = 'cancelled'
+            result['operationId'] = op['id']
+            result['execution'] = dict(executed=False, state=state, exitCode=None)
+        elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed",
+                                "project_mount_unavailable", "project_mount_not_ready"}:
+            result['execution'] = dict(executed=False, state=state, exitCode=None)
+    if operation == "check" and result["code"] == "check_source_changed":
+        result["verification"] = dict(status="stale", revision=op["beforeRevision"], reason=result["code"])
+    if operation == "check" and result["code"] in {
+        "sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime",
+        "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full",
+        "verification_retire_failed", "project_mount_unavailable", "project_mount_not_ready",
+    }:
+        result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
+    if history_id:
+        from . import change_history as history
+
+        result["changeId"] = history_id
+        # 已可能产生副作用却无法完整记账时保留 unknown；记录失败不代表文件未改变，不能自动重放。
+        uncertain = effect_started and getattr(error, "code", None) not in {
+            "revision_conflict", "invalid_branch", "invalid_timeout", "policy_denied", "cancelled"}
+        try:
+            history.finish(thread["id"], history_id, ws, "unknown" if uncertain else "failed",
+                           [args.get("relative_path")],
+                           cancelled_before_effect=not effect_started and result["code"] == "cancelled")
+        except (W.Problem, OSError, ValueError, TimeoutError, sqlite3.Error):
+            uncertain = effect_started
+        if uncertain:
+            state = "unknown"
+            result.update(state="unknown", error="操作或历史回执无法完整确认，请核对保留记录与实际文件；不会自动重放。")
+    if operation == "restore" and args.get("plan_id"):
+        try:
+            from . import restorations
+
+            plan = restorations.load(thread["id"], args.get("plan_id"))
+            if plan["state"] in {"applying", "unknown", "completed"}:
+                state = "unknown"
+                result.update(
+                    state="unknown",
+                    restorationPlanId=plan["id"],
+                    backupId=op["id"],
+                    error="恢复回执无法确认，请核对恢复记录及实际文件；不会自动重放",
+                )
+        except (W.Problem, OSError, ValueError):
+            state = "unknown"
+            result["state"] = "unknown"
+    finish(thread["id"], op["id"], state, result)
+
+
+# 隔离环境仍挂载时由进程负责回收。先回收可写副本，再尝试释放被测快照。
+def _discard_check_views(disposable, pinned):
+    if disposable is None or not disposable.record.get('mounts'):
+        try:
+            if disposable is not None:
+                disposable.discard()
+        finally:
+            if pinned is not None and not pinned.record.get('mounts'):
+                pinned.discard()
+
+
 def _invoke(root, operation, resource_id, release_action, /, **args):
     from .tools import current_stop
 
@@ -1590,7 +2419,6 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
     }.get(operation)
     op = thread = background = None
     history_id = None
-    result_sources = None
     effect_started = False
     disposable = None
     pinned = None
@@ -1641,65 +2469,10 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                         if operation in {'check','write','restore'} or operation == 'inspect' and args.get('include_check_revision') else None)
         if operation == 'check':
             args['directory'] = check_directory(thread, resource_id, ws, args)
-        if operation == "search":
-            view = project_task_view.lookup(thread['id'], resource_id)
-            result = _search_code(dict(ws, projectView=view) if view else ws, args, stopped)
-            context_resource(root, resource_id, register_workspace=False)
-            return result
-        if operation == "output":
-            process = W.process_record(args["process_id"])
-            if process["conversationId"] != thread["id"] or process["workspaceId"] != ws["id"]:
-                raise W.Problem("wrong_source", "检查输出不属于所选代码资源", 403)
-            if "query" in args:
-                if "after" in args or 'stream' in args:
-                    raise W.Problem("invalid_arguments", "日志查询与定点偏移需分别使用")
-                return search_check_output(process, args["query"], stopped)
-            return dict(output_page(thread["id"], args["process_id"], args.get("after", 0), args.get('stream')), ok=True)
-        if operation == "inspect":
-            path = args.get("relative_path")
-            if 'cursor' in args and (not isinstance(args['cursor'], str) or not path or path == '.'
-                                      or set(args) & {'line','offset','line_count','definition','include_check_revision'}):
-                raise W.Problem('invalid_cursor', '按行续读只传资源、文件相对路径和上次的 nextCursor')
-            if (type(args.get('include_check_revision', False)) is not bool
-                    or args.get('include_check_revision') and path not in (None, '', '.')):
-                raise W.Problem('invalid_arguments', 'include_check_revision 只用于资源根目录')
-            line, count, offset = args.get("line"), args.get("line_count"), args.get("offset", 0)
-            if ('definition' in args and type(args['definition']) is not bool
-                    or args.get('definition') and line is None):
-                raise W.Problem('invalid_arguments', 'definition为可选布尔值，启用时需传line；不支持时仍按行读取')
-            if (type(offset) is not int or offset < 0
-                    or "line" in args and (type(line) is not int or line < 1 or "offset" in args)
-                    or "line_count" in args and (line is None or type(count) is not int or not 1 <= count <= 2000)):
-                raise W.Problem("invalid_arguments", "line（从1开始）与 offset（字符偏移）不能同时提供；line_count 仅与 line 一起使用，允许1–2000")
-            result = projects.read_resource(
-                thread["id"], resource_id, path if path is not None else ".", offset, confirm=True, line=line,
-                text_page=args, stopped=stopped
-            )
-            require_running()
-            page = result if result.get('readMode') == 'stream' else _read_code_page(result, args)
-            if "text" in page:
-                return dict(page, ok=True)
-            selected = resolve_path(ws['path'])
-            if W.local_writer_root(selected) != selected:
-                git = dict(available=False, files=[], revision=None, reason='所选资源是 Git 工作树的子目录')
-            elif not os.path.lexists(io_path(selected / ".git")):
-                extra = {}
-                if args.get('include_check_revision'):
-                    check_state = project_task_view.check_state(ws, project_view)
-                    extra['checkRevision'] = check_state['revision']
-                    if check_state.get('recordRevision'):
-                        extra['recordCheckRevision'] = check_state['recordRevision']
-                return dict(page, ok=True, git=dict(available=False, files=[], revision=None),
-                            projectRevision="non-git", **extra)
-            else:
-                git = W.git_status(ws)
-            return dict(
-                page,
-                ok=True,
-                git=git,
-                **({'checkRevision': project_view.revision() if project_view.generation else git['revision']}
-                   if project_view else {}),
-                projectRevision=git["revision"] or "non-git",
+        if operation in {"search", "output", "inspect"}:
+            return _invoke_read(
+                root, operation, resource_id, thread, ws, args, project_view=project_view,
+                stopped=stopped, require_running=require_running,
             )
         # File edits share the checkout gate, but serialize capture/write/receipt
         # for the same target. Snapshots and worktree switches use it exclusively.
@@ -1707,151 +2480,25 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                      if operation == "write" else nullcontext())
         with FileLock(W.writer_lock_path(ws["path"]), check=require_running, shared=operation == "write") as writer_lock, file_lock:
             locked = time.monotonic()
-            # Recheck grants after waiting for the cross-process writer lock.
-            thread, resource, ws, source = context_resource(
-                root, resource_id, capability
+            bindings, state = _locked_preflight(
+                root, resource_id, capability, operation, args, project_view, require_running,
             )
-            require_running()
-            W.guard_workspace_writer(
-                ws["path"], RuntimeView(), exclude_thread=thread["id"]
-            )
-            isolated_check = operation == "check" and args.get("capture_changes", False) is False
-            with W.git_observation.phase('preflight'):
-                if project_view is not None and (operation == 'check' or operation == 'restore' and args.get('source_operation_id')):
-                    state = project_task_view.check_state(ws, project_view)
-                elif isolated_check or operation == "restore":
-                    state = W.check_source_state(ws)
-                    if isolated_check:
-                        state['revision'] = W.selected_check_revision(state, includes_record(args))
-                    if state.get('folderObservation') and not state['revision']:
-                        raise W.Problem('folder_version_unavailable', '无法确认此目录的当前版本，未执行操作', 409)
-                elif operation == "write":
-                    state = W.file_workspace_state(ws)
-                else:
-                    state = W.git_status(ws)
+            thread, resource, ws, source = bindings
             if operation == "initialize":
                 from . import code_bootstrap
-                return code_bootstrap.initialize(thread,resource,ws,source,args)
-            if operation != "write" and not state.get("folderObservation") and (not state.get("available") or not state.get("head")):
-                raise W.Problem(
-                    "git_required",
-                    "此操作需要已提交的 Git 基线。普通目录可直接隔离运行命令，并用文件编辑工具保存改动。",
-                    409,
-                )
-            if operation != "branch" and not isolated_check and project_view is None and (
-                state.get("protected") or state.get("branch") == "(detached)"
-            ):
-                raise W.Problem(
-                    "protected_branch",
-                    "请先让 Agent 创建 agent/ 功能分支，禁止直接修改保护分支",
-                    403,
-                )
+                return code_bootstrap.initialize(thread, resource, ws, source, args)
             if operation == "branch":
-                branch = args.get("branch", "")
-                if (not isinstance(branch, str) or not branch.startswith("agent/")
-                        or W.safe_git(ws, ["check-ref-format", "--branch", branch], check=False).returncode):
-                    raise W.Problem("invalid_branch", "分支需为合法的 agent/ 功能分支")
-                if args.get("expected_revision") != state["revision"]:
-                    raise W.Problem("revision_conflict", "代码版本已变化，请刷新并重新审阅", 409)
+                branch = _prepare_branch(ws, state, args)
             if operation == "check":
-                from . import check_material
-                scenario_identity = None
-                script_origin = None
-                if 'script_operation_id' in args:
-                    if set(args) & {'argv','script','material','scenario','parameters'} or args.get('capture_changes'):
-                        raise W.Problem('invalid_arguments','引用旧脚本时只选择 script_operation_id，不可混用其他检查入口或回写')
-                    script, script_origin = check_material.operation_script(root,thread['id'],resource_id,ws['id'],
-                                                                          args['script_operation_id'])
-                    args = dict(args,script=script)
-                elif 'scenario' in args:
-                    if any(k in args for k in ('argv','script','material')) or args.get('capture_changes'):
-                        raise W.Problem('invalid_arguments','scenario与argv/script/material或写回不能同时使用')
-                    if not native_check_scope(thread,source,ws,state):
-                        raise W.Problem('scenario_scope','场景运行需要当前L0任务身份',403)
-                    from . import test_workroom
-                    staged, scenario_identity = test_workroom.resolve(thread['id'],source['logicalTaskId'],args['scenario'],args.get('parameters'))
-                    args = dict(args,script=staged)
-                elif 'parameters' in args:
-                    raise W.Problem('invalid_arguments','parameters只用于场景')
-                if 'script' in args:
-                    if 'argv' in args and args['argv'] != ['python', '.harness-check/input.py']:
-                        raise W.Problem('invalid_arguments', 'script 会直接作为隔离副本 .harness-check/input.py 执行，请省略argv')
-                    args = dict(args, argv=['python', '.harness-check/input.py'])
-                argv, timeout = args.get("argv"), args.get("timeout")
-                if args.get("purpose", "acceptance") not in {"exploration", "acceptance"}:
-                    raise W.Problem("invalid_arguments", "purpose 为 exploration 或 acceptance")
-                scope_reason = args.get("scope_reason", "")
-                if not isinstance(scope_reason, str) or len(scope_reason) > 320:
-                    raise W.Problem("invalid_arguments", "补充检查理由不能超过 320 字")
-                # 可写隔离副本只影响副本；capture_changes 会影响源工作区，另需执行者身份和写权限。
-                capture_changes = args.get("capture_changes", False)
-                check_scope = native_check_scope(thread, source, ws, state)
-                environment_id = args.get('environment_id')
-                if environment_id is not None and (not check_scope or capture_changes):
-                    raise W.Problem('invalid_scope','准备环境只用于当前 L0 任务的隔离检查',409)
-                writable_copy = args.get('writable_copy', False)
-                if type(writable_copy) is not bool:
-                    raise W.Problem('invalid_arguments', 'writable_copy 必须为布尔值')
-                if type(capture_changes) is not bool:
-                    raise W.Problem("invalid_arguments", "capture_changes 必须是布尔值")
-                if capture_changes:
-                    if source.get("role", "executor") != "executor":
-                        raise W.Problem("policy_denied", "复核者只可在隔离副本内执行检查", 403)
-                    context_resource(root, resource_id, "write")
-                if (not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv)
-                        or not argv[0].strip() or argv[0].lstrip().startswith("-")):
-                    raise W.Problem("invalid_arguments", "argv 需要非空的字符串数组")
-                if timeout is not None and (type(timeout) is not int or timeout < 1):
-                    raise W.Problem("invalid_timeout", "指定检查时限时请使用正整数秒")
-                # 普通检查绑定锁内观察到的当前版本；显式候选或写回必须匹配预期版本，冲突时不启动。
-                expected = args.get("expected_revision")
-                if (project_view is not None and expected and expected != state['revision']
-                        and not str(expected).startswith('stage:') and not project_view.changes()):
-                    # Existing callers may pin an observed checkout or record revision.
-                    observed = W.check_source_state(ws)
-                    if expected == W.selected_check_revision(observed, includes_record(args)):
-                        args = dict(args, include_conversation_record=includes_record(args), expected_revision=state['revision'])
-                        expected = state['revision']
-                if expected is None and not capture_changes:
-                    args = dict(args, expected_revision=state["revision"])
-                elif state["revision"] != expected:
-                    version_field = ('recordCheckRevision' if W.record_revision(state['revision']) else 'checkRevision'
-                                     if state.get('folderObservation') else 'projectRevision')
-                    return dict(ok=False, code="revision_conflict",
-                                error=f"版本已变化，未启动检查。指定版本请重新核对 {version_field}；普通检查可省略 expected_revision。",
-                                expectedProjectRevision=expected, projectRevision=state["revision"])
-                if check_changes_stash(argv):
-                    raise W.Problem("check_changes_git_state",
-                                    "检查工具不能暂存、应用或清理 Git stash。保留当前改动，在独立工作树核对基线。", 403)
-                environment = None if capture_changes else check_environment()
-                material_data, retain_output = check_material.prepare(thread["id"], args)
-                boundary = None if source.get('nativeExecutor') or script_origin else check_boundary(thread["id"], resource_id, ws["id"], source, state, argv, timeout,
-                                          capture_changes, environment, args.get("material"), retain_output,
-                                          scope_reason=scope_reason if source.get("role", "executor") == "executor" else None,
-                                          purpose=args.get("purpose", "acceptance"), writable_copy=writable_copy,
-                                          script=args.get('script'),environment_id=environment_id, directory=args['directory'])
-                if boundary and environment_id is None:
-                    previous, status, message = boundary
-                    prior = previous.get("result") or {}
-                    return dict(check_tool_result(prior), ok=status=='passed', reused=True,
-                                summary='复用同版本、同条件的原命令回执；覆盖范围仍需核对。',
-                                verification=dict(status=status, revision=state['revision']),
-                                operationId=previous['id'], evidenceActionId=previous['source'].get('actionId'))
+                check, early_receipt = _prepare_check_invocation(
+                    root, thread, resource_id, ws, source, state, args, project_view,
+                )
+                if early_receipt is not None:
+                    return early_receipt
+                args = check.args
+                capture_changes = check.capture_changes
             if operation == "restore":
-                from . import restorations
-
-                # 原动作撤销与人工恢复计划二选一；范围、授权和版本校验交给既有恢复流程。
-                plan_id = args.get("plan_id")
-                if "source_operation_id" in args:
-                    if plan_id:
-                        raise W.Problem("invalid_arguments", "仅提供原写入操作编号或人工批准的恢复计划之一")
-                    if project_view is None:
-                        plan = restorations.prepare(thread["id"], args["source_operation_id"], actor="agent",
-                                                    own_source=source, resource_id=resource_id)
-                        plan_id = plan["id"]
-                        args["plan_id"] = plan_id
-                restore_target = (restorations.load(thread["id"], plan_id)["path"] if plan_id else
-                                  staged_restore_path(thread["id"], args["source_operation_id"], resource_id, source))
+                plan_id, restore_target = _prepare_restore(thread, resource_id, source, args, project_view)
             # 先记录 running 动作，再准备基线并触发效果；中途失败仍可通过原 operationId 核对。
             op = {
                 "id": uuid.uuid4().hex,
@@ -1877,27 +2524,7 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             if background:
                 op.update(id=background.operation_id, started=background.started, preparationOnly=False)
             if operation == "check":
-                op["target"]["capture_changes"] = capture_changes
-                op["target"]["directory"] = args['directory']
-                if W.record_revision(state['revision']):
-                    op['target']['include_conversation_record'] = True
-                op['target']['writable_copy'] = writable_copy
-                op["target"]["purpose"] = args.get("purpose", "acceptance")
-                op["target"]["environment"] = environment
-                if 'script' in args:
-                    op['target']['scriptHash'] = W.digest(material_data)
-                    if script_origin:
-                        op['target']['scriptSourceOperationId'] = script_origin
-                    elif not background and not scenario_identity:
-                        op['checkScript'] = args['script']
-                if scenario_identity:
-                    op['target']['scenario'] = scenario_identity
-                op['target']['checkLabel'] = check_label(argv,
-                    script=material_data.decode('utf8',errors='replace') if material_data else args.get('script'),
-                    scope_reason=scope_reason)
-                if scenario_identity:op['target']['checkLabel']='测试场景：'+scenario_identity['name']
-                if environment_id is not None:
-                    op['target']['environment_id'] = environment_id
+                _describe_check_target(op, check, state, background)
                 if background:
                     background.confirm_preparation_source(ws, state)
             if operation == "restore":
@@ -1909,53 +2536,8 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                 record(thread["id"], op)
             file_effect = None
             if operation == "write":
-                path = args["relative_path"]
-                target = W.agent_file_path(ws, path, write=True)
-                allowed, why = Policy("workspace", root=Path(ws["path"])).check(
-                    "write_file", {"path": path}, kind="write")
-                if not allowed:
-                    raise W.Problem("policy_denied", why, 403)
-                create = args.get("create") is True
-                if project_view is not None:
-                    try:
-                        exists = project_view.info(path) is not None
-                    except FileNotFoundError:
-                        exists = False
-                else:
-                    exists = io_path(target).exists()
-                if create and exists:
-                    raise W.Problem("revision_conflict", "文件已存在，未覆盖", 409)
-                if project_view is not None and not create:
-                    original = project_view.read(path, 0, W.LIMIT + 1)
-                    if len(original) > W.LIMIT:
-                        raise W.Problem('large_file','文件超过单文件编辑上限',413)
-                else:
-                    original = None if create else W.editable_bytes(ws, path)
-                old = W._file_text(path, original) if original is not None else None
-                if old and old["revision"] != args.get("expected_revision"):
-                    raise W.Problem("revision_conflict", "文件版本已变化，请重新读取后再编辑", 409)
-                if "edits" in args:
-                    replacement = edit_hunks(original, args["edits"])
-                elif "old_text" in args or "new_text" in args:
-                    replacement = edit_bytes(original, args.get("old_text"), args.get("new_text"))
-                else:
-                    from .worker_plugins import compose_transcription, default_transcription_parts
-                    text = args.get("text")
-                    parts = args.get("parts")
-                    if "parts" not in args and (text is None or not old or not old["bom"] and old["eol"] != "CRLF"):
-                        parts = default_transcription_parts(thread, source, text, guard_changed_copy=create)
-                    if parts is not None or "parts" in args:
-                        text, result_sources = compose_transcription(thread, source, parts)
-                    if text is None:
-                        raise W.Problem("invalid_arguments", "提供 parts、唯一已采用的转写成果或完整 text")
-                    if old:
-                        previous = old["text"]
-                        removed = len(previous.splitlines()) - len(text.splitlines())
-                        if (removed >= 100 or removed >= 30 and len(text) * 2 < len(previous)
-                                or len(previous) >= 2048 and len(text) * 4 < len(previous)):
-                            raise W.Problem("unsafe_replacement", "整文件保存会丢失大量原文。使用 edit_project_file 提供唯一原文片段和替换文本。", 409)
-                    replacement = W.file_text_bytes(text, None if result_sources else old)
-                file_effect = original, replacement
+                edit = _prepare_file_edit(thread, source, ws, args, project_view)
+                file_effect = edit.original, edit.replacement
             from . import change_history as history
             history_start = time.monotonic()
             if project_view is None and (operation in {"branch", "write"} or operation == "check" and capture_changes):
@@ -1971,46 +2553,11 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                     W.safe_git(ws, ["switch", "-c", branch])
                 result = {"git": W.git_status(ws)}
             elif operation == "write" and project_view is not None:
-                require_running()
-                context_resource(root, resource_id, "write", register_workspace=False)
-                project_view.edit(path, op['id'], original, replacement)
-                result = dict(path=path, revision=W.digest(replacement), previousRevision=old["revision"] if old else None,
-                              projectRevision=project_view.revision(), staged=True,
-                              summary="改动已暂存。正常收尾时在具备写权限和回滚版本的情况下自动写回；暂停时保留草稿。")
-                if result_sources:
-                    result["resultSources"] = result_sources
+                result = _stage_file_edit(root, resource_id, project_view, edit, op["id"], require_running)
             elif operation == "write":
-                from .project_activity import watch
-
-                watch(thread, resource, target.relative_to(Path(ws["path"])).as_posix())
-                atomic_json(W.home() / "code-backups" / (op["id"] + ".json"), {
-                    "path": path,
-                    "original": base64.b64encode(original).decode() if original is not None else None,
-                })
-                require_running()
-                _, _, current, _ = context_resource(root, resource_id, "write")
-                if (current["path"] != ws["path"] or W.agent_file_path(ws, path, write=True) != target
-                        or W.file_workspace_state(ws).get("gitContext") != state.get("gitContext")):
-                    raise W.Problem("revision_conflict", "文件准备期间工作树或分支变化，未写入", 409)
+                _prepare_direct_save(root, resource_id, thread, resource, ws, state, edit, op["id"], require_running)
                 effect_started = True
-                saved = (W.create_file_bytes(ws, path, replacement) if create
-                         else W.save_bytes(ws, path, replacement, old["revision"]))
-                result = {
-                    "path": path,
-                    "revision": saved["revision"],
-                    "previousRevision": old["revision"] if old else None,
-                    # A file hash/event is not a project revision. Resolve the
-                    # latter only at a project/check/candidate boundary.
-                    "projectRevision": None,
-                    "fileChangeRevision": "pending:" + op["id"],
-                    "backupId": op["id"],
-                }
-                if result_sources:
-                    if W.editable_bytes(ws, path) != replacement:
-                        raise W.Problem("write_unverified", "写入后读取到的字节与组装正文不同，请核对文件版本", 409)
-                    result["resultSources"] = result_sources
-            elif operation == "restore" and project_view is not None and not plan_id:
-                result = project_view.undo(args['source_operation_id'])
+                result = _save_direct_file_edit(ws, edit, op["id"])
             elif operation == "restore":
                 def retain_restoration(before, after):
                     nonlocal history_id
@@ -2024,276 +2571,36 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                     if current["path"] != ws["path"]:
                         raise W.Problem("revision_conflict", "恢复准备期间工作树变化，未写入", 409)
                     effect_started = True
-                result = restorations.execute(
-                    thread, resource, ws, source, op, plan_id, on_write=mark_restore_write,
-                    retain_history=retain_restoration if project_view is None else None, project_view=project_view
+                result = _apply_restore(
+                    thread, resource, ws, source, op, args, plan_id, project_view,
+                    on_write=mark_restore_write, retain_history=retain_restoration,
                 )
             elif operation == "check":
-                from .control import benchmark_deadline
-                from .project_activity import watch
-
-                if capture_changes:
-                    watch(thread, resource, "")
-                    context_resource(root, resource_id, "write")
-                    if project_view is None:
-                        W.check_revision(ws, args.get("expected_revision"))
-                argv = args["argv"]
-                from .subtasks import command_policy
-
-                command_policy(thread["id"], argv)
-                allowed, why = Policy("workspace", root=Path(ws["path"])).check(
-                    "run_check", {"cmd": argv}, kind="exec"
+                attempt = _CheckLaunch()
+                try:
+                    process, tested_stage, cutoff, launch_start, launched = _launch_check(
+                        root, thread, resource, ws, source, state, op, check,
+                        project_view=project_view, background=background, writer_lock=writer_lock,
+                        release_action=release_action, require_running=require_running, attempt=attempt,
+                    )
+                finally:
+                    pinned, disposable = attempt.pinned, attempt.disposable
+                    effect_started = attempt.effect_started
+                result, timed_out, cancelled, receipt_start, revision_start = _wait_and_read_check(
+                    thread["id"], process["id"], args.get("timeout"), cutoff, stopped,
                 )
-                if not allowed:
-                    raise W.Problem("policy_denied", why, 403)
-                timeout = args.get("timeout")
-                launch_start = time.monotonic()
-                cutoff = benchmark_deadline(W.P.data_root() / "runs" / thread["id"], source.get("role"))
-                material_hooks = {}
-                if not capture_changes and check_scope:
-                    material_hooks['workspace_scope'] = check_scope
-                    material_hooks['environment_id'] = environment_id
-                if not capture_changes and not writable_copy:
-                    material_hooks['readonly_source'] = True
-                if material_data is not None or retain_output or not capture_changes and not writable_copy:
-                    material_hooks["stage_material"] = lambda target: check_material.stage(target, material_data)
-                if retain_output:
-                    artifact_source = dict(source, actor="agent", codeRevision=state["revision"],
-                                           checkOperationId=op["id"], material=args.get("material"))
-                    material_hooks["retain_output"] = lambda target: check_material.collect(
-                        thread["id"], target, retain_output, artifact_source
-                    )
-                if scenario_identity:
-                    previous_collector = material_hooks.get('retain_output')
-                    def collect_scenario(target):
-                        from .test_workroom import collect
-                        try: report = collect(target)
-                        except (OSError,ValueError) as error: report = dict(status='unknown',error=str(error)[:300])
-                        kept = previous_collector(target) if previous_collector and (Path(target)/'.harness-check'/retain_output).is_file() else {}
-                        return dict(kept,workroom=report)
-                    collect_scenario.collect_on_failure = True
-                    material_hooks['retain_output'] = collect_scenario
-                # 隔离准备可能耗时，真正启动前再次核对执行权、写回权和运行时，防止沿用过期授权/环境。
-                def authorize_check():
-                    require_running()
-                    context_resource(root, resource_id, "execute")
-                    if capture_changes:
-                        context_resource(root, resource_id, "write")
-                    if not capture_changes and check_environment() != environment:
-                        raise W.Problem("sandbox_runtime", "检查准备期间运行时或依赖版本已变化，未启动命令", 409)
-                    if pinned is not None:
-                        pinned.verify_for_check()
-                try:
-                    # Once the check owns its inputs, it can outlive edits to the task view.
-                    if (background and background.uses_task_view and project_view is not None
-                            and not capture_changes and not includes_record(args)):
-                        try:
-                            pinned = project_view.pin_for_check()
-                        except W.Problem as error:
-                            if error.code != 'check_source_unobserved':
-                                raise
-                        if pinned is not None and not state.get('folderObservation'):
-                            # An empty Git overlay is identified by the checkout revision.
-                            # Recheck it after the source watch is in place.
-                            if project_task_view.check_state(ws, project_view)['revision'] != state['revision']:
-                                raise W.Problem('check_source_changed', '检查准备期间项目版本已变化，未启动命令', 409)
-                            pinned.verify_for_check()
-                    tested_stage = project_view.revision() if project_view is not None else None
-                    # 普通检查释放工程写锁后在隔离环境运行；源版本由启动/退出时的观察继续核对。
-                    if not capture_changes:
-                        writer_lock.release()
-                    if pinned is not None:
-                        background.uses_task_view = False
-                        release_action()
-                    effect_started = True
-                    with W.git_observation.phase('preparation'):
-                        if source.get('nativeExecutor') and not capture_changes:
-                            material_hooks['separate_output'] = True
-                        if project_view is not None and writable_copy and not capture_changes:
-                            disposable = project_task_view.disposable(pinned or project_view)
-                        process = W.launch(ws, argv, source=source, operation_id=op["id"],
-                                           check=authorize_check, start_deadline=cutoff,
-                                           force_isolated=project_view is not None or not capture_changes,
-                                            project_view=disposable or pinned or project_view, expected_revision=state["revision"],
-                                           include_project_record=includes_record(args) if project_view is not None else False,
-                                           working_directory=args['directory'],
-                                           **material_hooks)
-                    if environment_id == 'new' and process.get('environmentId'):
-                        op['target']['environment_id'] = process['environmentId']
-                except W.Problem as error:
-                    # The runtime check happens while preparing the sandbox, before spawning.
-                    if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime",
-                                      "verification_retire_failed", "check_source_changed"}:
-                        effect_started = False
-                    raise
-                launched = time.monotonic()
-                op["processId"] = process["id"]
-                try:
-                    with database() as db:
-                        db.execute(
-                            "UPDATE operations SET data=json_set(data,'$.processId',?,'$.target',json(?)) WHERE thread=? AND id=?",
-                            (process['id'], json.dumps(op['target']), thread["id"], op["id"]),
-                        )
-                except (W.Problem, OSError, sqlite3.Error):
-                    # The live view is optional. Still supervise the launched check.
-                    pass
-                if background:
-                    background.launched(process)
-                deadline = time.monotonic() + timeout if timeout is not None else None
-                timed_out = False
-                cancelled = False
-                while W.process_record(process["id"])["state"] in {
-                    "running",
-                    "starting",
-                    "stopping",
-                }:
-                    expired = deadline is not None and time.monotonic() >= deadline
-                    if stopped() or expired:
-                        timed_out = expired or cutoff is not None and time.monotonic() >= cutoff
-                        cancelled = not timed_out
-                        W.stop_process(process["id"])
-                        terminal_deadline = time.monotonic() + 3
-                        while (
-                            W.process_record(process["id"])["state"]
-                            in {"running", "starting", "stopping"}
-                            and time.monotonic() < terminal_deadline
-                        ):
-                            time.sleep(0.05)
-                        break
-                    time.sleep(0.05)
-                receipt_start = time.monotonic()
-                result = output_page(thread["id"], process["id"])
-                if result["process"]["state"] in {"running", "starting", "stopping"}:
-                    result["process"] = dict(result["process"], state="unknown")
-                    result["error"] = (
-                        "尚未确认检查进程退出，请核对运行记录；不会宣称检查通过"
-                    )
-                revision_start = time.monotonic()
+                result = _complete_check_receipt(
+                    thread, ws, state, op, check, result, project_view=project_view, pinned=pinned,
+                    background=background, cutoff=cutoff, stopped=stopped, timed_out=timed_out, cancelled=cancelled,
+                )
                 process = result["process"]
-                cancelled = cancelled or bool(process.get('stopRequested')) or bool(background and background.cancel.is_set())
-                timed_out = timed_out or cutoff is not None and process.get("exitCode") == 124 and stopped()
-                result["projectRevisionAfter"] = None
-                pin_changed = False
-                if not cancelled:
-                    try:
-                        with W.git_observation.phase('after_exit'):
-                            live_view = project_view
-                            if pinned is not None:
-                                live_view = project_task_view.for_run(thread['id'], source['runId'], resource_id)
-                            result["projectRevisionAfter"] = W.selected_check_revision(
-                                project_task_view.check_state(ws, live_view), W.record_revision(state["revision"]))
-                            if pinned is not None:
-                                pinned.verify_for_check()
-                    except W.Problem as error:
-                        if pinned is not None and error.code == 'check_source_changed':
-                            pin_changed = True
-                        elif error.code == 'cancelled' and stopped():
-                            cancelled = True
-                        else:
-                            raise
-                # 版本变化及未确认终态优先于超时/取消和退出码；passed 是命令层事实，测试与验收另记。
-                matches_current = state['revision'] == result['projectRevisionAfter']
-                source_changed = pin_changed if pinned is not None else (
-                    not matches_current and not (project_view and capture_changes))
-                verification = (
-                    "stale" if not cancelled and source_changed else
-                    "unknown" if process["state"] == "unknown" else
-                    "timed_out" if timed_out else
-                    "cancelled" if cancelled else
-                    "passed" if not cancelled and process["state"] == "completed" and process["exitCode"] == 0 else
-                    "failed"
-                )
-                result["verification"] = dict(status=verification, revision=state["revision"])
-                tested_after = result['projectRevisionAfter']
-                if pinned is not None:
-                    tested_after = None if pin_changed or cancelled else state['revision']
-                    result["verification"]['pinned'] = True
-                    if pin_changed:
-                        result["verification"]['reason'] = 'check_source_changed'
-                    result['matchesCurrentRevision'] = matches_current and not (pin_changed or cancelled)
-                result["environment"] = environment
-                result['diagnostics'] = check_diagnostics(result)
-                if scenario_identity:
-                    report = (process.get('retainedOutput') or {}).get('workroom') or dict(status='unknown',error='场景未提交结果')
-                    result['workroom'] = dict(scenario=scenario_identity,**report)
-                    if verification == 'passed':
-                        status = report.get('status')
-                        if status in {'failed','blocked','preparation_failed','error'}: verification = 'failed'
-                        elif status != 'passed' and not (report.get('commands',0) and result['diagnostics']['counts'].get('passed',0)): verification = 'unknown'
-                        result['verification']['status'] = verification
-                    if report.get('status') == 'blocked':result['environmentBlocker']='scenario_environment'
-                result['assessment'] = dict(kind='test_report' if result['diagnostics']['counts'] else 'command',
-                    testCounts=result['diagnostics']['counts'], requirementAcceptance='not_inferred',
-                    purpose=args.get('purpose', 'acceptance'))
-                if scenario_identity and verification == 'unknown':
-                    result['assessment'].update(kind='unconfirmed',testCounts={})
-                if verification != "passed":
-                    blockers = result["diagnostics"]["environmentBlockers"]
-                    if verification == "failed" and blockers:
-                        result["environmentBlocker"] = blockers[0]["kind"]
-                result["summary"] = {
-                    "passed":"命令执行成功（退出码0）。测试数量见diagnostics.counts；未自动判定需求验收通过。",
-                    "stale":"检查期间项目版本变化，结果不能作为新版本已通过的凭据。",
-                    "failed":"检查未通过。核对失败原因，只在修正原因或能扩大有效覆盖时再检查。",
-                    "timed_out":"检查超时。保留输出，改用范围明确的检查或说明未验证范围。",
-                    "cancelled":"检查已取消。保留当前版本和已确认回执。",
-                    "unknown":"检查退出状态未确认，需核对原回执。",
-                }[verification]
-                result['executionEnvironment'] = process.get('executionEnvironment')
-                if script_origin:
-                    result['scriptSourceOperationId'] = script_origin
-                    result['scriptHash'] = op['target']['scriptHash']
-                if source.get('nativeExecutor'):
-                    report = result['diagnostics'].setdefault('testReport',dict(state='not_reported',requirementAcceptance='not_inferred'))
-                    if args.get('purpose', 'acceptance') == 'acceptance':
-                        workroom_report = result.get('workroom') or {}
-                        if workroom_report.get('status') in {'passed','failed'}:
-                            selectors = Counter(row.get('selector') for row in workroom_report['assertions'])
-                            assertions = [dict(selector=row['selector'], framework='workroom',
-                                               state='passed' if row['passed'] else 'failed',text=redact(row['name']))
-                                          for row in workroom_report['assertions'] if row.get('selector')
-                                          and selectors[row['selector']]==1 and redact(row['selector'])==row['selector']]
-                            if assertions:
-                                report['cases'] = report.get('cases', []) + assertions[:24]
-                                if report['state']!='failed':
-                                    report['state'] = 'failed' if any(not r['passed'] for r in workroom_report['assertions']) else 'passed'
-                                result['assessment']['kind'] = 'test_report'
-                        failed_assertion = any(case['state'] == 'failed' for case in report.get('cases', ()))
-                        if (verification in {'passed','failed'} and process.get('exitCode')==0
-                                and not result['diagnostics']['environmentBlockers']
-                                and (failed_assertion or result['diagnostics'].get('outputFailure'))):
-                            verification = 'failed'
-                            result['verification'].update(status=verification,
-                                reason='assertion_failed' if failed_assertion else 'output_reported_failure')
-                    result['execution'] = dict(executed=True, processId=process['id'],
-                        state=process['state'], exitCode=process.get('exitCode'),
-                        timedOut=timed_out, cancelled=cancelled,
-                        sourceRevision=state['revision'], sourceRevisionAfter=tested_after)
-                    result['summary'] = ('命令状态 '+process['state']+'（退出码 '+str(process.get('exitCode'))+
-                        '）。检查判定 '+verification+'，测试报告 '+report['state']+'。')
-                    from .tool_results import command_summary
-                    result['summary'] = command_summary(result) or result['summary']
-                result['checkKey'] = check_key(op['target'])
-                result['checkLabel'] = op['target']['checkLabel']
-                if scenario_identity and verification == 'unknown':result['summary']='场景已运行但没有有效断言/测试报告，或结果不完整；未证明验收通过。'
-                if any(str(arg).replace('\\','/').startswith('.harness-check/') for arg in args.get('argv',[])) and not args.get('material') and 'script' not in args:
-                    result['summary'] += ' .harness-check为隔离保留目录，工作区同名文件不会复制；临时探针请直接传script，或使用material指定脚本成果。'
+                if project_view is not None and args.get("purpose", "acceptance") == "acceptance":
+                    _record_tested_stage_check(
+                        thread, op, result, project_view, tested_stage, pinned=pinned, disposable=disposable,
+                        delivery_cursor=attempt.delivery_cursor,
+                    )
             else:
                 raise W.Problem("invalid_operation", "未知代码操作")
-            if project_view is not None and operation == 'check' and args.get('purpose','acceptance') == 'acceptance':
-                report = result['diagnostics'].get('testReport', {})
-                if disposable and disposable.changes():
-                    result['disposableChanges'] = list(disposable.changes())[:50]
-                    report = dict(state='modified_test_copy')
-                with project_task_view.action_gate(resource_id) if pinned is not None else nullcontext():
-                    live_view = (project_task_view.for_run(thread['id'], source['runId'], resource_id)
-                                 if pinned is not None else project_view)
-                    project_task_view.note_check(live_view, process['id'], report,
-                                                 passed=result['verification']['status'] == 'passed', check_key=result['checkKey'],
-                                                 revision=tested_stage, exit_code=process.get('exitCode'), diagnostics=result['diagnostics'],
-                                                 acceptance=True, pinned=pinned is not None,
-                                                 started=op['started'] if pinned is not None else None,
-                                                 matches_current=result.get('matchesCurrentRevision', True))
             finalize_start = time.monotonic()
             if history_id:
                 outcome = result.get("state", result.get("process", {}).get("state"))
@@ -2349,62 +2656,14 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             "error": getattr(error, "message", str(error)),
         }
         if op is not None:
-            state = "failed"
-            if operation == 'check':
-                result['checkKey'] = check_key(op['target'])
-                result['checkLabel'] = op['target'].get('checkLabel') or check_label(op['target'].get('argv'))
-                result['argv'] = op['target'].get('argv')
-                if background and not effect_started:
-                    if result['code'] == 'cancelled':
-                        state = 'cancelled'
-                    result['operationId'] = op['id']
-                    result['execution'] = dict(executed=False, state=state, exitCode=None)
-                elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed"}:
-                    result['execution'] = dict(executed=False, state=state, exitCode=None)
-            if operation == "check" and result["code"] == "check_source_changed":
-                result["verification"] = dict(status="stale", revision=op["beforeRevision"], reason=result["code"])
-            if operation == "check" and result["code"] in {"sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime", "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full", "verification_retire_failed"}:
-                result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
-            if history_id:
-                result["changeId"] = history_id
-                # 已可能产生副作用却无法完整记账时保留 unknown；记录失败不代表文件未改变，不能自动重放。
-                uncertain = effect_started and getattr(error, "code", None) not in {
-                    "revision_conflict", "invalid_branch", "invalid_timeout", "policy_denied", "cancelled"}
-                try:
-                    history.finish(thread["id"], history_id, ws, "unknown" if uncertain else "failed",
-                                   [args.get("relative_path")],
-                                   cancelled_before_effect=not effect_started and result["code"] == "cancelled")
-                except (W.Problem, OSError, ValueError, TimeoutError, sqlite3.Error):
-                    uncertain = effect_started
-                if uncertain:
-                    state = "unknown"
-                    result.update(state="unknown", error="操作或历史回执无法完整确认，请核对保留记录与实际文件；不会自动重放。")
-            if operation == "restore" and args.get("plan_id"):
-                try:
-                    from . import restorations
-
-                    plan = restorations.load(thread["id"], args.get("plan_id"))
-                    if plan["state"] in {"applying", "unknown", "completed"}:
-                        state = "unknown"
-                        result.update(
-                            state="unknown",
-                            restorationPlanId=plan["id"],
-                            backupId=op["id"],
-                            error="恢复回执无法确认，请核对恢复记录及实际文件；不会自动重放",
-                        )
-                except (W.Problem, OSError, ValueError):
-                    state = "unknown"
-                    result["state"] = "unknown"
-            finish(thread["id"], op["id"], state, result)
+            _record_operation_failure(
+                thread, ws, op, args, error, result,
+                history_id=history_id, background=background, effect_started=effect_started,
+            )
         return result
     finally:
-        if disposable is None or not disposable.record.get('mounts'):
-            try:
-                if disposable is not None:
-                    disposable.discard()
-            finally:
-                if pinned is not None and not pinned.record.get('mounts'):
-                    pinned.discard()
+        _discard_check_views(disposable, pinned)
+
 
 
 def finish(ident, oid, state, result, *, only_running=False):

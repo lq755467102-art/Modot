@@ -70,17 +70,15 @@ class CheckGitRuntime(ConversationFixture, unittest.TestCase):
     setup_code = fixtures.ExecutorReuse.setup_code
     grant = fixtures.ExecutorReuse.grant
     actor = fixtures.ExecutorReuse.actor
-    release_retained_leases = fixtures.ExecutorReuse.release_retained_leases
 
     def setUp(self):
-        super().setUp()
+        super().setUp(cleanup_verification=True)
         if not W.git_exe():
             self.skipTest('requires host Git to create the project fixture')
         self.code = self.setup_code()
         env = patch.dict(os.environ, HARNESS_SANDBOX_PYTHON_ROOT=str(Path(sys.executable).parent))
         env.start()
         self.addCleanup(env.stop)
-        self.addCleanup(self.release_retained_leases)
         self.action = 0
 
     def check(self, script, *, native=False, **options):

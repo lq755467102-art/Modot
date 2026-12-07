@@ -294,7 +294,12 @@ class WorkerContractTests(ConversationFixture,unittest.TestCase):
 
         self.setup_worker(model_role='vision')
         with (patch.object(models, 'path', return_value=self.root / 'models.json'),
-              patch.object(models, '_creds', return_value={})):
+              patch.object(models, '_creds', return_value={}),
+              patch.dict(os.environ, {
+                  'HARNESS_BASE_URL': '',
+                  'HARNESS_API_KEY': '',
+                  'HARNESS_MODEL': '',
+              })):
             main = connect('main', 'https://api.deepseek.com/v1', 'fixture-main', 'main-fixture-key')
             visual = connect('visual', 'https://open.bigmodel.cn/api/paas/v4',
                              'fixture-vision', 'vision-fixture-key')

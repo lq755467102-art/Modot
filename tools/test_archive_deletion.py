@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from loop import workbench as W
+from loop.windows_paths import io_path
 from tools.test_conversations import ConversationFixture
 
 
@@ -81,7 +82,7 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         remove = shutil.rmtree
 
         def deny_workspace_removal(path):
-            if path != run:
+            if path != io_path(run, tree=True):
                 raise PermissionError("sharing violation")
             remove(path)
 
@@ -102,3 +103,15 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         W.change_registry(lambda data: data["workspaces"][workspace_id].update(path=str(unrelated)))
         self.assertEqual(self.delete(ident)[1].get("code"), "invalid_path")
         self.assertTrue(unrelated.is_dir())
+
+    def test_private_tree_can_contain_long_paths(self):
+        ident = self.create()
+        workspace_id = W.registry()["threads"][ident]["workspaceId"]
+        private = Path(W.workspace(workspace_id)["path"])
+        fixture = private / ("nested-" + "a" * 90) / ("nested-" + "b" * 90) / ("nested-" + "c" * 90)
+        io_path(fixture).mkdir(parents=True)
+        io_path(fixture / "test.txt").write_text("archive fixture", encoding="utf-8")
+        self.assertGreater(len(str(fixture)), 260)
+        self.assertEqual(self.archive(ident)[0], 200)
+        self.assertEqual(self.delete(ident)[0], 200)
+        self.assertFalse(private.exists())

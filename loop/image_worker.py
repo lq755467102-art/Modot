@@ -17,6 +17,8 @@ def transform(request):
 
     Image.MAX_IMAGE_PIXELS = 20_000_000
     warnings.simplefilter("error", Image.DecompressionBombWarning)
+    if request.get("file_input"):
+        return prepare_streamed(request)
     raw = Path(request["path"]).read_bytes()
     import hashlib
 
@@ -83,6 +85,42 @@ def transform(request):
             "height": image.height,
             "before": before,
         }
+
+
+def prepare_streamed(request):
+    from PIL import Image, ImageOps
+
+    with Image.open(sys.stdin.buffer) as original:
+        expected = request["format"]
+        if original.format != expected or original.width * original.height > 20_000_000:
+            raise ValueError("输入图片格式不符或像素超限")
+        metadata = dict(width=original.width, height=original.height,
+                        format=expected, mime="image/png" if expected == "PNG" else "image/jpeg")
+        if request.get("inspect"):
+            original.verify()
+            return metadata
+        ImageOps.exif_transpose(original, in_place=True)
+        original.thumbnail((560, 320) if request.get("thumbnail") else (1600, 1600))
+        rgb = Image.new("RGB", original.size, "white")
+        rgba = original.convert("RGBA")
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+        with BytesIO() as output:
+            for quality in (87, 75, 60):
+                output.seek(0)
+                output.truncate()
+                rgb.save(output, "JPEG", quality=quality)
+                if output.tell() <= 2 * 1024 * 1024:
+                    break
+            else:
+                rgb.thumbnail((1000, 1000))
+                output.seek(0)
+                output.truncate()
+                rgb.save(output, "JPEG", quality=60)
+            data = output.getvalue()
+            if len(data) > 2 * 1024 * 1024:
+                raise ValueError("图片衍生预览超限")
+        return dict(data=base64.b64encode(data).decode("ascii"), mime="image/jpeg",
+                    format="JPEG", width=rgb.width, height=rgb.height)
 
 
 if __name__ == "__main__":

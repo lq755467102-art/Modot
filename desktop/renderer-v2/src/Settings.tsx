@@ -130,6 +130,7 @@ export function Settings({
   initialTab,conversationId,workflowSettings,defaults,onDefaults,display,onDisplay,
   onChange,
   onClose,
+  onConversationDeleted,
   canLeave,
   onError,
   onPolicy,
@@ -142,6 +143,7 @@ export function Settings({
   display:DisplayPreferences;onDisplay:(v:DisplayPreferences)=>void;
   onChange: (p: Preferences) => void;
   onClose: () => void;
+  onConversationDeleted: (id: string) => void;
   canLeave: RefObject<(() => boolean) | null>;
   onError: (e: unknown) => void;
   onPolicy: (policy: string) => void;
@@ -363,11 +365,11 @@ export function Settings({
     </section>
     <section id="settings-storage" hidden={tab!=='storage'}>
       <p className="settings-intro">{t("查看和管理此设备上的 Modot 数据。")}</p>
-      {tab==='storage'&&<LocalStorageSettings onWorktrees={()=>go('worktrees','worktree')} focusItem={jump?.item}/>}
+      {tab==='storage'&&<LocalStorageSettings onWorktrees={()=>go('worktrees','worktree')} onConversationDeleted={onConversationDeleted} focusItem={jump?.item}/>}
     </section>
     <section id="settings-worktrees" hidden={tab!=='worktrees'}>
       <p className="settings-intro">查看托管工作树。初始化脚本、命令和切换从项目会话右侧总览打开。</p>
-      {tab==='worktrees'&&<LocalStorageSettings worktreesOnly onWorktrees={()=>go('storage','storage')} focusItem={jump?.item}/>}
+      {tab==='worktrees'&&<LocalStorageSettings worktreesOnly onWorktrees={()=>go('storage','storage')} onConversationDeleted={onConversationDeleted} focusItem={jump?.item}/>}
     </section>
     <section id="settings-extensions" hidden={tab!=='extensions'} data-setting-item="extensions" data-highlight={highlight("extensions")}>
       {tab==='extensions'&&<button onClick={onOpenPlugins}>{t("打开插件管理")}</button>}

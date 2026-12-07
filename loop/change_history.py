@@ -448,6 +448,13 @@ def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancell
 
         record_change(db, row)
         metadata_capacity(db)
+    if changed:
+        from .index import note_atlas_change
+        try:
+            note_atlas_change(ws["path"], [item["path"] for item in changed])
+        except (OSError, ValueError, sqlite3.Error):
+            # The graph is a derived index. The sealed history remains authoritative.
+            pass
     return row
 
 
