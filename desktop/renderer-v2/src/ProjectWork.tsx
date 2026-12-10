@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
 import { RetainedDialog } from "./RetainedDialog";
+import { Badge, Button, InlineAlert, UiIcon } from "./ui";
 
 type Change = {
   id: string; taskId: string; projectPath: string; branch?: string; paths: string[];
@@ -23,8 +24,17 @@ const confirmation = {
 };
 const done = { writeback: "已写回，可回滚。", discard: "草稿已丢弃。", rollback: "已回滚这批改动。", clear: "临时产物已清理。" };
 
-export function ProjectWork({ conversationId }: { conversationId: string }) {
-  const [open, setOpen] = useState(false);
+export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange }: {
+  conversationId: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}) {
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = (next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setLocalOpen(next);
+  };
   const [choice, setChoice] = useState<Action>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -66,43 +76,58 @@ export function ProjectWork({ conversationId }: { conversationId: string }) {
     const details = row.branch ? row.projectPath + " · " + row.branch : row.projectPath;
     const disabled = busy || row.active || row.uncertain;
     return <li key={row.id}>
-      <div className="project-work-location" title={details}>{details}</div>
+      <div className="project-work-head">
+        <div className="project-work-location" title={details}>{details}</div>
+        {row.active && <Badge tone="accent">运行中</Badge>}
+        {row.uncertain && <Badge tone="warning">写回状态待核对</Badge>}
+        {kind === "rollbacks" && row.reverted && <Badge tone="neutral">已回滚</Badge>}
+      </div>
       <small>任务 {row.taskId.slice(0, 8)} · {new Date(row.updated * 1000).toLocaleString()}</small>
       <details><summary>{row.pathCount} 个文件或目录</summary>
         <ul>{row.paths.map(name => <li key={name}>{name}</li>)}</ul>
         {row.pathCount > row.paths.length && <small>还有 {row.pathCount - row.paths.length} 项</small>}
       </details>
-      {row.active && <small>运行中</small>}
-      {row.uncertain && <small>写回状态待核对</small>}
       <div className="project-work-actions">
         {kind === "drafts" ? <>
-          <button disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "writeback"})}>写回</button>
-          <button disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "discard"})}>丢弃草稿</button>
-        </> : row.reverted ? <small>已回滚</small> :
-          <button disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "rollback"})}>回滚</button>}
+          <Button variant="primary" size="sm" disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "writeback"})}>写回</Button>
+          <Button variant="danger" size="sm" disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "discard"})}>丢弃草稿</Button>
+        </> : row.reverted ? null :
+          <Button variant="secondary" size="sm" disabled={disabled} onClick={() => setChoice({kind, id: row.id, action: "rollback"})}>回滚</Button>}
       </div>
     </li>;
   }
 
   return <>
-    <button type="button" className="project-activity-trigger" onClick={() => { setOpen(true); setFailure(""); setNotice(""); }}>
-      草稿与产物
+    <button type="button" className="project-activity-trigger" aria-pressed={open} onClick={() => {
+      if (open) { setOpen(false); setChoice(undefined); return; }
+      setOpen(true); setFailure(""); setNotice("");
+    }}>
+      <UiIcon name="folder" size="sm" />
+      <span>草稿与产物</span>
     </button>
-    <RetainedDialog open={open} label="草稿与产物" onClose={() => { setOpen(false); setChoice(undefined); }}>
+    <RetainedDialog open={open} docked label="草稿与产物" onClose={() => { setOpen(false); setChoice(undefined); }}>
       <div className="project-work">
-        {query.isPending && <p role="status">正在读取</p>}
-        {(failure || query.error) && <p role="alert">{failure || query.error?.message}</p>}
-        {notice && <p role="status">{notice}</p>}
+        {query.isPending && <p className="project-panel-muted" role="status">正在读取</p>}
+        {(failure || query.error) && <InlineAlert tone="danger" title={failure || query.error?.message || ""} />}
+        {notice && <InlineAlert tone="success" title={notice} />}
         {choice && <div className="project-work-confirm">
           <p>{confirmation[choice.action]}</p>
           <div className="project-work-actions">
-            <button type="button" disabled={busy} onClick={() => setChoice(undefined)}>取消</button>
-            <button type="button" disabled={busy} onClick={() => void execute(choice)}>{actionLabels[choice.action]}</button>
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => setChoice(undefined)}>取消</Button>
+            <Button
+              variant={choice.action === "discard" || choice.action === "clear" ? "danger" : "primary"}
+              size="sm"
+              disabled={busy}
+              loading={busy}
+              onClick={() => void execute(choice)}
+            >
+              {actionLabels[choice.action]}
+            </Button>
           </div>
         </div>}
         {query.data && <>
           <section aria-label="未写回的草稿"><h3>未写回的草稿</h3>
-            {query.data.drafts.length ? <ul>{query.data.drafts.map(row => change(row, "drafts"))}</ul> : <p>暂无草稿</p>}
+            {query.data.drafts.length ? <ul>{query.data.drafts.map(row => change(row, "drafts"))}</ul> : <p className="project-panel-muted">暂无草稿</p>}
           </section>
           <section aria-label="临时产物"><h3>临时产物</h3>
             {query.data.outputs.length ? <ul>{query.data.outputs.map(row => <li key={row.id}>
@@ -112,13 +137,13 @@ export function ProjectWork({ conversationId }: { conversationId: string }) {
                 {row.hasMore && <small>打开文件夹查看其余项目</small>}
               </details>
               <div className="project-work-actions">
-                <button type="button" disabled={busy} onClick={() => void openOutput(row.id)}>打开文件夹</button>
-                <button type="button" disabled={busy} onClick={() => setChoice({kind: "outputs", id: row.id, action: "clear"})}>清理</button>
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => void openOutput(row.id)}>打开文件夹</Button>
+                <Button variant="danger" size="sm" disabled={busy} onClick={() => setChoice({kind: "outputs", id: row.id, action: "clear"})}>清理</Button>
               </div>
-            </li>)}</ul> : <p>暂无临时产物</p>}
+            </li>)}</ul> : <p className="project-panel-muted">暂无临时产物</p>}
           </section>
           <section aria-label="已写回的改动"><h3>已写回的改动</h3>
-            {query.data.rollbacks.length ? <ul>{query.data.rollbacks.map(row => change(row, "rollbacks"))}</ul> : <p>暂无可回滚的改动</p>}
+            {query.data.rollbacks.length ? <ul>{query.data.rollbacks.map(row => change(row, "rollbacks"))}</ul> : <p className="project-panel-muted">暂无可回滚的改动</p>}
           </section>
         </>}
       </div>

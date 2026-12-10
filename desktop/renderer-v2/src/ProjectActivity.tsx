@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
 import { RetainedDialog } from "./RetainedDialog";
+import { Badge, Button, InlineAlert, UiIcon, type SemanticTone } from "./ui";
 
 // `runId` 与 `conversationId` 一起定位来源，列表标题只用于展示。
 // `started` 和 `finished` 是 Unix 秒。
@@ -20,14 +21,28 @@ const states: Record<string, string> = {
   running: "进行中", completed: "已完成", failed: "未完成", interrupted: "已暂停",
   waiting_approval: "等待确认", unknown: "结果待核对",
 };
+const stateTone = (state: string): SemanticTone => {
+  if (state === "running") return "accent";
+  if (state === "completed") return "success";
+  if (state === "failed") return "danger";
+  if (state === "waiting_approval" || state === "interrupted") return "warning";
+  return "neutral";
+};
 const time = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 
-// 按当前会话的项目范围查询活动；点击记录把原会话及运行交回调用方定位。
-export function ProjectActivity({ conversationId, onSelect }: {
+// 按当前会话的项目范围查询活动；点击记录把原会话及运行交回调用方定位，侧挂对照时不挡主正文。
+export function ProjectActivity({ conversationId, onSelect, open: controlledOpen, onOpenChange }: {
   conversationId: string;
   onSelect: (id: string, run: string) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = (next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setLocalOpen(next);
+  };
   const [pages, setPages] = useState<Activity[]>([]);
   const [loading, setLoading] = useState(false);
   const [pageError, setPageError] = useState("");
@@ -42,14 +57,17 @@ export function ProjectActivity({ conversationId, onSelect }: {
   });
   const archive = activity.error ? undefined : activity.data;
   // 重新打开时从最新页展开，避免复用上次的分页位置。
-  function openActivity() {
+  function toggleActivity() {
+    if (open) {
+      setOpen(false);
+      return;
+    }
     setPages([]);setPageError("");
     setActivePages([]);
     setOpen(true);
   }
-  // 跳转的是运行来源会话，可能与发起查看的会话不同。
+  // 跳转的是运行来源会话，侧挂对照时保留任务留档栏不关闭，便于连续对照多个轮次。
   function source(run: Run) {
-    setOpen(false);
     onSelect(run.conversationId,run.runId);
   }
   const next = (pages.at(-1) ?? archive)?.nextBefore;
@@ -64,9 +82,12 @@ export function ProjectActivity({ conversationId, onSelect }: {
   const description = (run:Run) => run.result || (run.task ? "任务："+run.task : "查看原轮次");
   function item(run: Run, showTitle = true) {
     return <button type="button" className="project-activity-entry" onClick={()=>source(run)}>
-      {showTitle&&<strong>{run.title}</strong>}<time>{time(run.finished ?? run.started)}</time>
+      <span className="project-activity-row-head">
+        {showTitle&&<strong>{run.title}</strong>}
+        {run.state!=="completed"&&<Badge tone={stateTone(run.state)}>{states[run.state] ?? "结果待核对"}</Badge>}
+        <time>{time(run.finished ?? run.started)}</time>
+      </span>
       <span className="project-activity-task">{description(run)}</span>
-      {run.state!=="completed"&&<small>{states[run.state] ?? "结果待核对"}</small>}
     </button>;
   }
   const groups: Run[][] = [];
@@ -80,24 +101,31 @@ export function ProjectActivity({ conversationId, onSelect }: {
     else groups.push([run]);
   }
   return <>
-    <button type="button" className="project-activity-trigger" onClick={openActivity}>
-      项目动态
+    <button type="button" className="project-activity-trigger" aria-pressed={open} onClick={toggleActivity}>
+      <UiIcon name="activity" size="sm" />
+      <span>项目动态</span>
     </button>
-    <RetainedDialog open={open} label="项目动态" onClose={() => setOpen(false)}>
+    <RetainedDialog open={open} docked label="项目动态" onClose={() => setOpen(false)}>
       <div className="project-activity">
-        {activity.isPending && <p role="status">正在读取会话进度</p>}
-        {activity.error && <p role="alert">{String(activity.error)}</p>}
+        {activity.isPending && <p className="project-panel-muted" role="status">正在读取会话进度</p>}
+        {activity.error && <InlineAlert tone="danger" title={String(activity.error)} />}
         {archive && <>
-          <section aria-label="进行中"><h3>进行中</h3>{archive.active.length?<ul className="project-activity-list">{archive.active.map(run=><li key={run.runId}>{item(run)}</li>)}</ul>:<p>暂无记录</p>}
-            {activePages.length > 0 && <button type="button" onClick={() => setActivePages(activePages.slice(0, -1))}>较新的进行中任务</button>}
-            {archive.nextActive !== null && <button type="button" onClick={() => setActivePages([...activePages, archive.nextActive!])}>更早的进行中任务</button>}
+          <section aria-label="进行中">
+            <h3>进行中</h3>
+            {archive.active.length?<ul className="project-activity-list">{archive.active.map(run=><li key={run.runId}>{item(run)}</li>)}</ul>:<p className="project-panel-muted">暂无记录</p>}
+            {(activePages.length > 0 || archive.nextActive !== null) && <div className="project-panel-pager">
+              {activePages.length > 0 && <Button variant="secondary" size="sm" onClick={() => setActivePages(activePages.slice(0, -1))}>较新的进行中任务</Button>}
+              {archive.nextActive !== null && <Button variant="secondary" size="sm" onClick={() => setActivePages([...activePages, archive.nextActive!])}>更早的进行中任务</Button>}
+            </div>}
           </section>
-          <section aria-label="任务留档"><h3>任务留档</h3>{groups.length?<ul className="project-activity-list">{groups.map(([run,...rest])=><li key={run.runId}>
-            {rest.length?<details className="project-activity-group"><summary><strong>{run.title}</strong><time>{time(rest.at(-1)!.finished??rest.at(-1)!.started)} – {time(run.finished??run.started)}</time><span className="project-activity-task">{description(run)}</span><small>{rest.length+1} 条</small></summary>
-              <ol>{[run,...rest].map(entry=><li key={entry.runId}>{item(entry,false)}</li>)}</ol></details>:item(run)}
-          </li>)}</ul>:<p>暂无记录</p>}
-            {pageError&&<p role="alert">{pageError}</p>}
-            {!!next&&<button type="button" disabled={loading} onClick={loadOlder}>{loading?"正在读取…":"更早任务"}</button>}
+          <section aria-label="任务留档">
+            <h3>任务留档</h3>
+            {groups.length?<ul className="project-activity-list">{groups.map(([run,...rest])=><li key={run.runId}>
+              {rest.length?<details className="project-activity-group"><summary><strong>{run.title}</strong><time>{time(rest.at(-1)!.finished??rest.at(-1)!.started)} – {time(run.finished??run.started)}</time><span className="project-activity-task">{description(run)}</span><Badge tone="neutral">{rest.length+1} 条</Badge></summary>
+                <ol>{[run,...rest].map(entry=><li key={entry.runId}>{item(entry,false)}</li>)}</ol></details>:item(run)}
+            </li>)}</ul>:<p className="project-panel-muted">暂无记录</p>}
+            {pageError&&<InlineAlert tone="danger" title={pageError} />}
+            {!!next&&<div className="project-panel-pager"><Button variant="secondary" size="sm" disabled={loading} loading={loading} onClick={loadOlder}>{loading?"正在读取…":"更早任务"}</Button></div>}
           </section>
         </>}
       </div>

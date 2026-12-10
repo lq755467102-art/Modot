@@ -104,8 +104,8 @@ module.exports = function install({
     origin(event);
     return displayLanguage(value);
   });
-  const chromeColors={light:['#f6f5f9','#1c1a22'],dark:['#16161f','#eeedf5'],contrast:['#0a0a0e','#ffffff']};
-  const windowBackgrounds={light:'#fcfbfd',dark:'#111117',contrast:'#000000'};
+  const chromeColors={light:['#f6f5f9','#1c1a22'],dark:['#191817','#f0eeea'],contrast:['#0c0b0a','#ffffff']};
+  const windowBackgrounds={light:'#fcfbfd',dark:'#141312',contrast:'#000000'};
   const win11Mica=process.platform==='win32'&&Number(os.release().split('.')[2]||0)>=22000;
   let chromeTheme=chromeThemeStore?chromeThemeStore():'light';
   function updateChromeOverlay(factor) {

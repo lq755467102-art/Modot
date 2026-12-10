@@ -235,20 +235,20 @@
   accent-color: var(--accent);
 }
 
-/* ── Dark Theme (Deep Midnight Mauve — echoing Modot icon base) ───────────── */
+/* ── Dark Theme (Warm Neutral Graphite — zero purple tint) ─────────────────── */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --mauve-1: #111117;
-  --mauve-2: #16161f;
-  --mauve-3: #1d1d28;
-  --mauve-4: #242432;
-  --mauve-6: #333246;
-  --mauve-7: #424159;
-  --mauve-8: #585673;
-  --mauve-9: #767491;
-  --mauve-11: #b4b1c7;
-  --mauve-12: #eeedf5;
+  --mauve-1: #141312;
+  --mauve-2: #191817;
+  --mauve-3: #21201e;
+  --mauve-4: #292725;
+  --mauve-6: #3a3734;
+  --mauve-7: #4c4844;
+  --mauve-8: #66615b;
+  --mauve-9: #87817a;
+  --mauve-11: #bcb7b0;
+  --mauve-12: #f0eeea;
 
   --orange-3: #2d1c12;
   --orange-4: #3c2416;
@@ -279,15 +279,15 @@
 
   --bg-canvas: var(--mauve-1);
   --bg-sidebar: var(--mauve-2);
-  --bg-rail: #0d0d13;
+  --bg-rail: #0f0e0d;
   --bg-surface: var(--mauve-3);
   --bg-surface-raised: var(--mauve-4);
-  --bg-hover: var(--mauve-4);
+  --bg-hover: #312e2b;
   --bg-active: var(--mauve-6);
   --bg-selected: var(--orange-3);
   --bg-selected-hover: var(--orange-4);
   --bg-code: var(--mauve-2);
-  --bg-backdrop: rgb(8 8 14 / 0.62);
+  --bg-backdrop: rgb(10 9 8 / 0.62);
 
   --fg-default: var(--mauve-12);
   --fg-secondary: var(--mauve-11);
@@ -322,14 +322,14 @@
   color-scheme: dark;
 
   --mauve-1: #000000;
-  --mauve-2: #0a0a0e;
-  --mauve-3: #14141a;
-  --mauve-4: #24242e;
-  --mauve-6: #8e8ea3;
-  --mauve-7: #b4b4c9;
+  --mauve-2: #0c0b0a;
+  --mauve-3: #161514;
+  --mauve-4: #242220;
+  --mauve-6: #96918b;
+  --mauve-7: #bbb6af;
   --mauve-8: #ffffff;
-  --mauve-9: #dcdce8;
-  --mauve-11: #f0f0f8;
+  --mauve-9: #e0ddd8;
+  --mauve-11: #f4f2ee;
   --mauve-12: #ffffff;
 
   --orange-3: #3d1d00;
@@ -364,7 +364,7 @@
   --bg-rail: #000000;
   --bg-surface: var(--mauve-3);
   --bg-surface-raised: var(--mauve-4);
-  --bg-hover: var(--mauve-4);
+  --bg-hover: #312e2b;
   --bg-active: var(--mauve-4);
   --bg-selected: var(--orange-3);
   --bg-selected-hover: var(--orange-4);

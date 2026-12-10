@@ -194,8 +194,8 @@ function createWindow() {
   const initialTheme = lifecycle.chromeTheme()
   const themeChrome = {
     light: { bg: '#fcfbfd', overlay: '#f6f5f9', symbol: '#1c1a22' },
-    dark: { bg: '#111117', overlay: '#16161f', symbol: '#eeedf5' },
-    contrast: { bg: '#000000', overlay: '#0a0a0e', symbol: '#ffffff' },
+    dark: { bg: '#141312', overlay: '#191817', symbol: '#f0eeea' },
+    contrast: { bg: '#000000', overlay: '#0c0b0a', symbol: '#ffffff' },
   }[initialTheme] || { bg: '#fcfbfd', overlay: '#f6f5f9', symbol: '#1c1a22' }
   win = new BrowserWindow({
     width: 1260, height: 830,

@@ -57,7 +57,7 @@ export function useNarrowConversationSidebar() {
 
 export function ConversationLayout({
   slots, feedRef, conversationDock, onFeedMoved, children, theme, fontSize, reviewOpen, review,
-  history, sidebarOpen, sidebarDrawerOpen, onHideSidebar, chatSetup, compact = false,
+  history, sidebarOpen, sidebarDrawerOpen, onHideSidebar, chatSetup, compact = false, dockedPanelOpen = false,
 }: {
   slots: ConversationSlots;
   feedRef: RefObject<HTMLElement | null>;
@@ -69,6 +69,7 @@ export function ConversationLayout({
   reviewOpen: boolean;
   review?: ReactNode;
   compact?: boolean;
+  dockedPanelOpen?: boolean;
   history?: ReactNode;
   sidebarOpen: boolean;
   sidebarDrawerOpen: boolean;
@@ -216,6 +217,7 @@ export function ConversationLayout({
 
   return <div className={"legacy-conversation restored-legacy agent-home theme-" + theme} data-theme={theme}
     data-sidebar-hidden={!sidebarOpen} data-history-rail={!!history} data-chat-setup={chatSetup} data-density={compact ? "compact" : "normal"}
+    data-docked-panel={dockedPanelOpen || undefined}
     onKeyDown={event => {
       const drawer = drawerRef.current;
       if (drawer?.open && drawer.contains(event.target as Node) && !drawerComposing.current) wrapDialogTab(event.nativeEvent, drawer);

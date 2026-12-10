@@ -2345,7 +2345,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             raise Problem("atlas_arguments", "请选择刷新、停止或补充图谱白话")
         if parts[3:] == ["fork"]:
             from . import shared_conversations as shared
-            return shared.route(parts[2], method, q, sv)
+            return shared.route(parts[2], method, q, sv, b)
         if len(parts) == 4 and parts[3] == "discussions":
             from . import discussions
 

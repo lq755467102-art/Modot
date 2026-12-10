@@ -64,15 +64,33 @@ def _directory(ident):
     return directory
 
 
-def create(source_id, sv):
+def create(source_id, sv, body=None):
     parent = _reader(W.registry(), source_id)
     if parent.get("archived"):
         _denied()
     project = parent.get("projectId")
-    rows, _, meta = event_index.page(_directory(source_id) / "events.jsonl", tail=True, limit=1)
-    if meta.get("catchingUp"):
-        raise W.Problem("history_indexing", "历史正在建立索引，请稍后再创建分支", 425)
-    last = rows[-1] if rows else {}
+    payload = body if isinstance(body, dict) else {}
+    position = payload.get("position")
+    expected_generation = payload.get("generation")
+    path = _directory(source_id) / "events.jsonl"
+    if position is None:
+        rows, _, meta = event_index.page(path, tail=True, limit=1)
+        if meta.get("catchingUp"):
+            raise W.Problem("history_indexing", "历史正在建立索引，请稍后再创建分支", 425)
+        last = rows[-1] if rows else {}
+    else:
+        if type(position) is not int or position < 0:
+            raise W.Problem("invalid_cursor", "分支起点位置无效")
+        if expected_generation is not None and not isinstance(expected_generation, str):
+            raise W.Problem("invalid_cursor", "分支版本标识无效")
+        rows, _, meta = event_index.page(path, after_position=position - 1, limit=1)
+        if meta.get("catchingUp"):
+            raise W.Problem("history_indexing", "历史正在建立索引，请稍后再创建分支", 425)
+        if expected_generation is not None and expected_generation != meta["generation"]:
+            raise W.Problem("history_changed", "源记录已变化，请刷新后重试", 409)
+        if not rows or rows[0].get("sourceOffset") != position:
+            raise W.Problem("invalid_cursor", "未找到该消息对应的分支起点", 409)
+        last = rows[0]
     origin = dict(conversationId=source_id, title=redact(parent["title"]), projectId=project,
                   generation=meta["generation"], before=last.get("sourceOffset", -1) + 1,
                   seq=last.get("seq", 0))
@@ -182,9 +200,9 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
                 boundary=origin["seq"] if origin else None)
 
 
-def route(ident, method, query, sv):
+def route(ident, method, query, sv, body=None):
     if method == "POST":
-        return create(ident, sv)
+        return create(ident, sv, body=body)
     if method != "GET":
         raise W.Problem("invalid_method", "分支操作需要 GET 或 POST", 405)
     try:

@@ -16,6 +16,7 @@ import {callResult,groupToolActivity,timelineToolCall} from "./toolActivityGroup
 import { parentEvent, pendingQuestion, projectConversation, recordedNativeRuns, roleLabel } from "./conversationProjection";
 import { CodeReviewDrawer } from "./CodeReviewDrawer";
 import { RunningChanges, useRunChanges } from "./RunChanges";
+import { BackgroundTasksDock } from "./BackgroundTasksDock";
 import { BrowserPane } from "./BrowserPane";
 import { ConversationSidebar } from "./ConversationSidebar";
 import { ContextInspection } from "./ContextInspection";
@@ -23,7 +24,8 @@ import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./C
 import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, agentReadKey, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, loadJSON, saveJSON, reconcileReceipts } from "./client";
+import { api, APIError, loadJSON, queryString, saveJSON, reconcileReceipts } from "./client";
+import { useToast } from "./ui";
 import { useThreadReader } from "./useThreadReader";
 import { ConversationTimeline } from "./ConversationTimeline";
 import { useConversationScroll } from "./useConversationScroll";
@@ -82,9 +84,10 @@ const base = "/api/v2/conversations";
 
 // 草稿、待确认操作和侧栏按所有者保存，异步回执归属于发起时的会话。
 const LinkedFileReview=lazy(()=>import("./LinkedFileReview"));
-export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, selected, onSelection: select, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact, atlasWatchOwner, onAtlasActivity }: {
+export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, selected, onSelection: select, onConversationDeleted, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact, atlasWatchOwner, onAtlasActivity }: {
   onWorkbench: () => void; onOpenWorkroomFile: (file: WorkroomFileTarget) => void;
   handoff?: PendingHandoff; onHandoffHandled: () => void; selected: string; onSelection: (id: string) => void;
+  onConversationDeleted?: (id: string) => void;
   onNewChatBlockedReason: (reason: string) => void;
   onDraftTarget?: (target: DraftTarget | undefined) => void;
   draftWriter?: Ref<WriteActiveDraft>;
@@ -97,6 +100,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   onAtlasActivity?: (activity: AtlasActivity) => void;
 }) {
   const { t, locale } = useUiLanguage();
+  const { toast } = useToast();
+  const [forkingMessage, setForkingMessage] = useState(false);
+  const forkingMessageRef = useRef(false);
+  const [dockedProjectPanel, setDockedProjectPanel] = useState<"" | "activity" | "work">("");
   const emptyDraftFeedback = t("输入内容后发送。");
   const { preferences, theme, openSettings,openSettingsAt,closeSettings,workflowSettings,newExecution,setNewExecution, display:look, settingsVisible } = useApplicationSettings();
   const visible = chatActive && !settingsVisible;
@@ -238,6 +245,40 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const { discussion, openDiscussion, closeDiscussion } = useConversationDiscussion(
     selected, thread, selectionRef, select, openConversationDetails, conversations.refetch,
   );
+  async function forkFromMessage(offset: number) {
+    const owner = selected;
+    if (!owner || forkingMessageRef.current || thread?.archived || thread?.readonlyEvidence || thread?.subtaskOf) return;
+    forkingMessageRef.current = true;
+    setForkingMessage(true);
+    try {
+      const payload: Record<string, unknown> = { position: offset };
+      if (visibleHistory?.generation) payload.generation = visibleHistory.generation;
+      const child = await api<Conversation>(
+        "/api/v2/conversations/threads/" + queryString(owner) + "/fork",
+        payload,
+      );
+      await conversations.refetch();
+      if (selectionRef.current === owner) showConversation(child.id);
+      toast({
+        id: `fork-message:${child.id}`,
+        title: t("已从此处创建分支会话"),
+        description: child.title,
+        tone: "success",
+        durationMs: 3000,
+      });
+    } catch (failure) {
+      toast({
+        id: "fork-message-error",
+        title: t("创建分支失败"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4200,
+      });
+    } finally {
+      forkingMessageRef.current = false;
+      setForkingMessage(false);
+    }
+  }
   const agents = useSubtaskOverview(thread?.subtaskOf ? "" : selected);
   useEffect(()=>{
     if(!selected||!agents.isSuccess||agents.error||agents.data.tasks.length||!side.tabs.includes("agents"))return;
@@ -588,6 +629,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     onRemoveProject={openProjectRemoval}
     onRestoreProject={project=>changeProjectVisibility(project, false)}
     onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
+    onConversationDeleted={onConversationDeleted}
     conversationActive={chatActive}
     onCloseDrawer={sidebarDrawerOpen?onHideSidebar:undefined} onManageProjects={openProjectCreation}
  scopeBusy={scopeBusy} newChatBlockedReason={newChatBlockedReason} seen={seen} onChanged={()=>conversations.refetch()} error={conversations.error?.message}/>;
@@ -604,9 +646,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <button type="button" onClick={()=>openScheduledPage(thread.scheduledPlanId)}>{t("计划设置")}</button>
     </div>}
     {thread?.projectId&&!thread.readonlyEvidence&&<ProjectActivity key={selected + thread.projectId} conversationId={selected}
+      open={dockedProjectPanel==="activity"}
+      onOpenChange={next=>setDockedProjectPanel(next?"activity":"")}
       onSelect={(owner,id)=>{showConversation(owner);historyNavigation.jumpToRound(owner,id);}}/>}
     {thread&&!thread.readonlyEvidence&&(thread.projectId||currentScope.data?.resources.some(resource=>resource.kind==="code"))&&
-      <ProjectWork key={selected} conversationId={selected}/>}
+      <ProjectWork key={selected} conversationId={selected}
+        open={dockedProjectPanel==="work"}
+        onOpenChange={next=>setDockedProjectPanel(next?"work":"")}/>}
   </> : null;
   // 进度入口可定位时间线和工具原动作。
   const progress=(close:()=>void)=><><StageProgress conversationId={selected} onInspect={(run,gap)=>{
@@ -773,6 +819,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const composer=<>
     {thread?.runtime?.active&&thread.runtime.run_id&&<RunningChanges key={selected+":"+thread.runtime.run_id}
       conversationId={selected} runId={thread.runtime.run_id} accessVersion={currentScope.error?undefined:currentScope.data?.revision} onReview={openCodeReview}/>}
+    {selected&&!thread?.subtaskOf&&!thread?.readonlyEvidence&&<BackgroundTasksDock
+      key={"bg:"+selected}
+      conversationId={selected}
+      events={history.data?.events ?? []}
+      subtasks={agents.error ? undefined : agents.data?.tasks}
+      runId={thread?.runtime?.run_id}
+      active={!!thread?.runtime?.active && !nativeEnd}
+      onOpenSubtask={task=>openAgent(task.id,task.runId)}
+      onInspectEvidence={(actionId, run)=>inspectEvidence(actionId, run)}/>}
           {thread?.readonlyEvidence && (
             <section aria-label="只读证据追问">
               <strong>正在讨论这一步</strong>
@@ -885,7 +940,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     : tab.startsWith("chat:")
     ? related.find(chat => chat.id === tab.slice(5))?.title || "侧边聊天"
     : t(sideLabels[tab as keyof typeof sideLabels]);
-  return <WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} chatSetup={!selected}
+  const hasActivityDock = !!selected && !!thread?.projectId && !thread.readonlyEvidence;
+  const hasWorkDock = !!selected && !!thread && !thread.readonlyEvidence &&
+    (!!thread.projectId || !!currentScope.data?.resources.some(resource=>resource.kind==="code"));
+  const dockedPanelOpen = (dockedProjectPanel === "activity" && hasActivityDock) || (dockedProjectPanel === "work" && hasWorkDock);
+  return <WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} dockedPanelOpen={dockedPanelOpen} chatSetup={!selected}
     conversationDock={conversationDock} onFeedMoved={scroll.viewportMoved}
     history={selected&&<ConversationHistoryRail key={selected} conversation={selected} feed={messageElement} revision={`${historyBefore}:${lastVisible?.seq}:${visibleHistory?.generation}`} running={!!thread?.runtime?.active}
       menuOpen={historyNavigation.menuOpen} onCloseMenu={historyNavigation.closeMenu}
@@ -931,6 +990,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
                 openSettingsAt("resources");
               }}
               onDiscuss={openDiscussion}
+              onForkAt={!thread?.archived && !thread?.readonlyEvidence && !thread?.subtaskOf ? forkFromMessage : undefined}
+              forkBusy={forkingMessage}
               onEvidence={(id, run) => {
                 inspectEvidence(id, run, id && thread?.questionOf?.actionId === id
                   ? thread.questionOf.conversationId : "");
@@ -1005,7 +1066,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         {projectRemovalError && <p role="alert">{projectRemovalError}</p>}
         <footer>
           <button type="button" disabled={removingProject} onClick={() => setProjectRemoval(undefined)}>{t("取消")}</button>
-          <button type="button" disabled={removingProject} onClick={() => void confirmProjectRemoval()}>
+          <button type="button" className="remove-project-confirm" disabled={removingProject} onClick={() => void confirmProjectRemoval()}>
             {removingProject ? t("正在移除…") : t("移除项目")}
           </button>
         </footer>

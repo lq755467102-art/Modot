@@ -3,7 +3,7 @@
 import {useRef, useState} from "react";
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {api, queryString} from "./client";
-import {Dialog} from "./Dialog";
+import {ArchiveDeleteDialog, deleteArchivedConversation} from "./ArchiveDeleteDialog";
 import type {Conversation} from "./generated";
 import {UiIcon} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
@@ -57,13 +57,14 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
     if(action)return;
     setAction({id:row.id,kind});setError("");setNotice("");
     try{
-      await api("/api/v2/conversations/threads/"+queryString(row.id)+"/"+kind,
-        kind==="delete"?{confirm:true}:{archived:false},true);
-      if(kind==="delete")onConversationDeleted(row.id);
-      client.setQueryData<{threads:Conversation[]}>(["conversations"],old=>old&&({
-        ...old,threads:kind==="delete"?old.threads.filter(item=>item.id!==row.id):
-          old.threads.map(item=>item.id===row.id?{...item,archived:false}:item),
-      }));
+      if(kind==="delete"){
+        await deleteArchivedConversation(row,client,onConversationDeleted);
+      }else{
+        await api("/api/v2/conversations/threads/"+queryString(row.id)+"/archive",{archived:false},true);
+        client.setQueryData<{threads:Conversation[]}>(["conversations"],old=>old&&({
+          ...old,threads:old.threads.map(item=>item.id===row.id?{...item,archived:false}:item),
+        }));
+      }
       const title=row.title||t("未命名会话");
       setNotice(kind==="delete"?t("已删除「{title}」。",{title}):t("已恢复「{title}」。",{title}));
       setDeleteTarget(undefined);
@@ -128,25 +129,24 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
               {!row.deletionPending&&<button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>void updateArchive(row,"archive")}>
                 {action?.id===row.id&&action.kind==="archive"?t("恢复中…"):t("恢复")}
               </button>}
-              {!row.scheduledPlanId&&<button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>{setDeleteTarget(row);setError("");}}>
-                {row.deletionPending?t("重试删除"):t("删除")}
-              </button>}
+              {row.scheduledPlanId ? (
+                <span className="settings-archive-managed" title={t("这条会话是定时计划的运行记录，请前往定时任务管理。")}>{t("由定时计划管理")}</span>
+              ) : (
+                <button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>{setDeleteTarget(row);setError("");}}>
+                  {row.deletionPending?t("重试删除"):t("删除")}
+                </button>
+              )}
             </div>
           </li>)}</ul>}
         {error&&!deleteTarget&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
       </section>
-      {deleteTarget&&<div className="new-project-backdrop" onClick={closeDelete}>
-        <Dialog className="new-project-dialog" label={t("永久删除会话")} onClose={closeDelete}>
-          <header><h2>{t("永久删除会话")}</h2></header>
-          <p>{t("将永久删除「{title}」的聊天记录和导入的附件副本。",{title:deleteTarget.title||t("未命名会话")})}</p>
-          {error&&<p role="alert">{error}</p>}
-          <footer>
-            <button type="button" disabled={!!action} onClick={closeDelete}>{t("取消")}</button>
-            <button className="settings-archive-confirm" type="button" disabled={!!action}
-              onClick={()=>void updateArchive(deleteTarget,"delete")}>{action?t("删除中…"):t("确认删除")}</button>
-          </footer>
-        </Dialog>
-      </div>}
+      <ArchiveDeleteDialog
+        target={deleteTarget}
+        busy={!!action}
+        error={error}
+        onCancel={closeDelete}
+        onConfirm={()=>{ if (deleteTarget) void updateArchive(deleteTarget,"delete"); }}
+      />
     </>}
   </>;
 }

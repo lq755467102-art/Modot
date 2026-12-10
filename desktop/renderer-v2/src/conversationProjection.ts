@@ -84,6 +84,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   const streams = new Map<string, { turn: unknown; parts: number[] }>();
   const closedReplies = new Map<string, Map<number, number[]>>();
   const contextPreparation = new Map<string, number>();
+  const preparingTools = new Map<string, ConversationItem>();
   const recoveries = new Map<string, number>();
   const backgroundWaits = new Map<string, number>();
   const removed = new Set<number>();
@@ -161,7 +162,19 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       }
       continue;
     }
+    if (e.act === "tool_prepare") {
+      const toolName = typeof e.tool === "string" && e.tool.trim() ? e.tool.trim() : "工具";
+      preparingTools.set(scope, {
+        id: `${scope}:prepare:${e.turn ?? "live"}`,
+        kind: "activity",
+        role,
+        text: `正在准备调用 ${toolName}`,
+        event: { ...e, state: "running" },
+      });
+      continue;
+    }
     if (e.act === 'provider_stream_interrupted') {
+      preparingTools.delete(scope);
       closeThought(scope, '本次响应中断'); closeText(scope); streams.delete(scope); thoughtTurns.delete(scope);
       if (typeof e.turn === "number") closedReplies.get(scope)?.delete(e.turn);
       else closedReplies.delete(scope);
@@ -229,6 +242,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       continue;
     }
     if (e.act === "role_phase" && ["completed","failed","paused","timed_out","waiting_human","skipped"].includes(String(e.state))) {
+      preparingTools.delete(scope);
       const label=e.state==="paused"?"已暂停 · 保留思考":
         e.state==="timed_out"?"复核超时 · 保留思考":
         e.state==="failed"?"本阶段未完成 · 保留思考":
@@ -249,6 +263,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (["delta", "agent_message_chunk", "agent_thought_chunk"].includes(e.act)) {
       if (!text) continue;
+      preparingTools.delete(scope);
       if (e.kind === "think" || e.act === "agent_thought_chunk") {
         closeTextBeforeThought(scope, e.turn);
         const index = explanations.get(scope);
@@ -290,6 +305,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       continue;
     }
     if (["user", "say", "ask_human", "needs_human"].includes(e.act)) {
+      preparingTools.delete(scope);
       const action = e.action_id ? `${scope}:${e.action_id}` : null;
       if (e.act === "needs_human" && action && questions.has(action)) continue;
       if (e.act === "ask_human" && action && text) questions.add(action);
@@ -348,6 +364,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (["action", "tool", "tool_start", "tool_started"].includes(e.act) ||
         (e.act === "not_run" && e.state === "waiting_approval")) {
+      preparingTools.delete(scope);
       const key = e.action_id ? `${scope}:action:${e.action_id}` : id;
       const oldIndex = actions.get(key);
       const old = oldIndex === undefined ? undefined : items[oldIndex];
@@ -394,6 +411,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (["end", "paused", "paused_mid_tools", "error"].includes(e.act)) {
       const belongsToOwner = (key: string) => e.role ? key === scope : key.startsWith(`${owner}:`);
+      for (const key of [...preparingTools.keys()]) if (belongsToOwner(key)) preparingTools.delete(key);
       for (const [key,index] of contextPreparation) if (belongsToOwner(key)) {
         removed.add(index);
         contextPreparation.delete(key);
@@ -403,5 +421,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (e.error) items.push({ id, kind: "error", role, text, event: e });
   }
-  return items.filter((_, index)=>!removed.has(index));
+  const projected = items.filter((_, index)=>!removed.has(index));
+  for (const item of preparingTools.values()) projected.push(item);
+  return projected;
 }

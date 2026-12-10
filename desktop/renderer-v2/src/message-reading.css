@@ -1,7 +1,50 @@
 .message-reading { min-width:0;max-width:100%;overflow-wrap:anywhere; }
+/* Unified reading & streaming prose typography */
+.message-reading > :is(h1,h2,h3,h4) {
+  color:var(--fg-default);
+  font-weight:600;
+  letter-spacing:-0.01em;
+  line-height:1.4;
+  margin-block:var(--space-5) var(--space-2);
+}
+.message-reading > :is(h1,h2,h3,h4):first-child { margin-block-start:0; }
+.message-reading > blockquote {
+  margin:var(--space-3) 0;
+  padding:var(--space-1_5) var(--space-3);
+  border-inline-start:3px solid var(--accent-border);
+  border-radius:var(--radius-sm);
+  background:var(--bg-surface);
+  color:var(--fg-secondary);
+}
+.message-reading > blockquote > :first-child { margin-block-start:0; }
+.message-reading > blockquote > :last-child { margin-block-end:0; }
+.message-reading > :is(ul,ol) { margin-block:var(--space-2) var(--space-3);padding-inline-start:1.45em; }
+.message-reading > :is(ul,ol) li { margin-block:var(--space-1); }
+.message-reading > hr { border:0;border-top:1px solid var(--border-hairline);margin-block:var(--space-4); }
+
+/* Live streaming brand caret on active prose tail */
+.message-reading[data-streaming="true"] > :is(p,h1,h2,h3,h4):last-child::after,
+.message-reading[data-streaming="true"] > :is(ul,ol):last-child > li:last-child::after {
+  content:"";
+  display:inline-block;
+  width:2px;
+  height:1.05em;
+  margin-inline-start:3px;
+  vertical-align:-0.16em;
+  border-radius:var(--radius-full);
+  background:var(--accent);
+}
 @media(prefers-reduced-motion:no-preference) {
-  .message-stream-fade {animation:message-stream-in 240ms cubic-bezier(.35,.05,.45,1) both;}
-  @keyframes message-stream-in {from{opacity:.10;}to{opacity:1;}}
+  .message-stream-fade {animation:message-stream-in var(--dur-slow) var(--ease-enter) both;}
+  @keyframes message-stream-in {from{opacity:.12;}to{opacity:1;}}
+  .message-reading[data-streaming="true"] > :is(p,h1,h2,h3,h4):last-child::after,
+  .message-reading[data-streaming="true"] > :is(ul,ol):last-child > li:last-child::after {
+    animation:stream-caret-blink 1s ease-in-out infinite;
+  }
+  @keyframes stream-caret-blink {
+    0%, 45% { opacity:1; }
+    55%, 100% { opacity:.18; }
+  }
 }
 .message-table-scroll { max-width:100%;min-width:0;overflow:auto;overscroll-behavior-y:auto;overscroll-behavior-x:contain;margin-block:4px 14px; }
 .message-reading .message-table-scroll:focus-visible { outline:2px solid var(--link,var(--accent));outline-offset:2px; }

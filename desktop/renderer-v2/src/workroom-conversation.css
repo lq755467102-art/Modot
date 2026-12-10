@@ -139,7 +139,7 @@
 .workroom-input-host .composer-send-feedback[data-notice] {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .workroom-input-host .composer-feedback:not(:has(.composer-run-status[data-state],.composer-latest)):has(#composer-feedback:empty) {display:none}
 .workroom-input-host .cmain:has(textarea:placeholder-shown) #composer-feedback:not([data-notice]) {display:none}
-.workroom-input-host :is(.composer-model-popover,.composer-permissions-menu,.context-popover) {position:absolute;z-index:var(--z-sticky);inset:auto 0 43px auto;box-sizing:border-box;display:grid;gap:5px;width:100%;max-height:min(50vh,390px);overflow:auto;padding:9px;border:1px solid var(--app-line);border-radius:var(--radius-md);background:var(--room-paper);box-shadow:var(--shadow-md)}
+.workroom-input-host :is(.composer-model-popover,.composer-permissions-menu,.context-popover) {position:absolute;z-index:var(--z-sticky);inset:auto 0 43px auto;box-sizing:border-box;display:grid;gap:var(--space-1);width:100%;max-height:min(50vh,390px);overflow:auto;padding:var(--space-2);border:1px solid var(--border-hairline);border-radius:var(--radius-xl);background:var(--bg-surface-raised);box-shadow:var(--shadow-lg)}
 .workroom-input-host .cring circle {fill:none;stroke:var(--app-line);stroke-width:2}
 .workroom-input-host .cring .cring-fg {stroke:var(--room-active);transform:rotate(-90deg);transform-origin:center}
 .workroom-input-host .context-popover {font-size:var(--text-xs)}

@@ -4,7 +4,7 @@ import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState,
 import {createPortal} from "react-dom";
 import {useQuery} from "@tanstack/react-query";
 import {api, APIError, queryString} from "./client";
-import {UiIcon} from "./UiIcon";
+import {Badge, Button, InlineAlert, UiIcon, type SemanticTone} from "./ui";
 import {useUiLanguage} from "./UiLanguage";
 import type {UiMessage} from "./uiMessages";
 import "./answer-citation.css";
@@ -26,6 +26,13 @@ function label(header:Header):UiMessage {
   if(header.status==="timeout" && header.isTest)return "测试超时";
   if(header.status==="timeout" && header.shell)return "命令超时";
   return labels[header.status];
+}
+function statusTone(status: Status, exitCode?: number): SemanticTone {
+  if (status === "completed") return typeof exitCode === "number" && exitCode !== 0 ? "warning" : "success";
+  if (status === "running" || status === "starting") return "accent";
+  if (status === "failed" || status === "timeout" || status === "not_started" || status === "child_not_started") return "danger";
+  if (status === "waiting_approval" || status === "interrupted" || status === "stopping" || status === "approval_expired") return "warning";
+  return "neutral";
 }
 const pending = (status?:Status) => status==="running" || status==="starting" || status==="stopping" || status==="waiting_approval";
 const path = (thread:string,id:string) => "/api/v2/conversations/threads/"+queryString(thread)+"/evidence/"+queryString(id)+"/citation";
@@ -96,28 +103,37 @@ function CitationDialog({source,id,close}:{source:Source;id:string;close:()=>voi
   return <dialog ref={dialog} className="citation-backdrop" aria-label={t("引用记录")}
     onClick={event=>{if(event.target===event.currentTarget)close();}} onCancel={event=>{event.preventDefault();close();}}>
     <section className="citation-panel" data-citation-action={bound?.actionId} data-citation-run={bound?.runId}>
-      <header><h2>{t("引用记录")}</h2><button onClick={close} aria-label={t("关闭")}><UiIcon name="close"/></button></header>
-      {!source.accessVersion ? <p role="status">{t("暂时无法核对读取权限。")}</p>
-        : problem ? <p role="alert">{problem.message} <button onClick={()=>{void header.refetch();if(bound)void page.refetch();}}>{t("重试")}</button></p>
-        : !log ? <p role="status">{t("正在读取…")}</p> : <>
-          <p className="citation-result" data-status={log.status}>{t(label(log))}
-            {typeof log.exitCode==="number" && <small>{t("退出码 {n}",{n:log.exitCode})}</small>}</p>
-          {typeof log.counts.passed==="number" && typeof log.counts.failed==="number" &&
-            <p>{t(log.status==="timeout"?"超时前记录了 {passed} 项通过、{failed} 项失败":"已记录 {passed} 项通过、{failed} 项失败",
-              {passed:log.counts.passed,failed:log.counts.failed})}
-              {!!log.counts.errors && " · "+t("{n} 项出错",{n:log.counts.errors})}
-              {!!log.counts.skipped && " · "+t("{n} 项跳过",{n:log.counts.skipped})}</p>}
-          {log.command && <pre className="citation-command" aria-label={t("实际命令")}>$ {log.command}</pre>}
-          {log.reason && <p>{log.reason}</p>}
-          {log.text ? <pre key={log.after} className="citation-output" tabIndex={0} aria-label={t("工具调用日志")}>{log.text}</pre>
-            : <p>{t("这次运行没有可显示的日志。")}</p>}
-          {log.notice && <small>{log.notice}</small>}
-          {(log.after>0 || log.hasMore || positions.length>1) && <nav>
-            {log.after>0 && <button onClick={()=>setPositions([0])}>{t("日志开头")}</button>}
-            {positions.length>1 && <button onClick={()=>setPositions(old=>old.slice(0,-1))}>{t("上一页")}</button>}
-            {log.hasMore && log.next>log.after && <button onClick={()=>setPositions(old=>[...old,log.next])}>{t("下一页")}</button>}
-          </nav>}
-        </>}
+      <header>
+        <h2>{t("引用记录")}</h2>
+        <Button variant="icon" size="sm" icon="close" aria-label={t("关闭")} onClick={close}/>
+      </header>
+      <div className="citation-body">
+        {!source.accessVersion ? <p className="citation-muted" role="status">{t("暂时无法核对读取权限。")}</p>
+          : problem ? <InlineAlert tone="danger" title={problem.message} action={
+              <Button variant="secondary" size="sm" onClick={()=>{void header.refetch();if(bound)void page.refetch();}}>{t("重试")}</Button>
+            } />
+          : !log ? <p className="citation-muted" role="status">{t("正在读取…")}</p> : <>
+            <div className="citation-result" data-status={log.status}>
+              <Badge tone={statusTone(log.status, log.exitCode)} dot>{t(label(log))}</Badge>
+              {typeof log.exitCode==="number" && <Badge tone={log.exitCode===0?"neutral":"warning"}>{t("退出码 {n}",{n:log.exitCode})}</Badge>}
+            </div>
+            {typeof log.counts.passed==="number" && typeof log.counts.failed==="number" &&
+              <p className="citation-counts">{t(log.status==="timeout"?"超时前记录了 {passed} 项通过、{failed} 项失败":"已记录 {passed} 项通过、{failed} 项失败",
+                {passed:log.counts.passed,failed:log.counts.failed})}
+                {!!log.counts.errors && " · "+t("{n} 项出错",{n:log.counts.errors})}
+                {!!log.counts.skipped && " · "+t("{n} 项跳过",{n:log.counts.skipped})}</p>}
+            {log.command && <pre className="citation-command" aria-label={t("实际命令")}>$ {log.command}</pre>}
+            {log.reason && <p className="citation-reason">{log.reason}</p>}
+            {log.text ? <pre key={log.after} className="citation-output" tabIndex={0} aria-label={t("工具调用日志")}>{log.text}</pre>
+              : <p className="citation-muted">{t("这次运行没有可显示的日志。")}</p>}
+            {log.notice && <small className="citation-notice">{log.notice}</small>}
+            {(log.after>0 || log.hasMore || positions.length>1) && <nav className="citation-nav">
+              {log.after>0 && <Button variant="secondary" size="sm" onClick={()=>setPositions([0])}>{t("日志开头")}</Button>}
+              {positions.length>1 && <Button variant="secondary" size="sm" onClick={()=>setPositions(old=>old.slice(0,-1))}>{t("上一页")}</Button>}
+              {log.hasMore && log.next>log.after && <Button variant="secondary" size="sm" onClick={()=>setPositions(old=>[...old,log.next])}>{t("下一页")}</Button>}
+            </nav>}
+          </>}
+      </div>
     </section>
   </dialog>;
 }

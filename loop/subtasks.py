@@ -35,9 +35,13 @@ def nickname(ident, used):
                 if _CALL_SIGNS[(start + offset) % len(_CALL_SIGNS)] not in used)
 
 
+def metadata_directory(home, parent):
+    return home / "subtasks" / parent
+
+
 def directory(parent):
     projects.conversation(parent)
-    return W.home() / "subtasks" / parent
+    return metadata_directory(W.home(), parent)
 
 
 def load(parent, ident):

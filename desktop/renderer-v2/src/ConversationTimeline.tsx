@@ -93,9 +93,24 @@ function CallIcon({label, icon, activate, disabled}: {
   </button>;
 }
 
+function LiveElapsed({startedAt, prefix}: {startedAt?: number; prefix?: string}) {
+  const [elapsed, setElapsed] = useState(() =>
+    typeof startedAt === "number" ? Math.max(0, Math.floor(Date.now() / 1000 - startedAt)) : 0,
+  );
+  useEffect(() => {
+    const origin = typeof startedAt === "number" ? startedAt : Date.now() / 1000;
+    const update = () => setElapsed(Math.max(0, Math.floor(Date.now() / 1000 - origin)));
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+  const text = elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${String(elapsed % 60).padStart(2, "0")}s`;
+  return <span className="tool-call-elapsed">{prefix ? `${prefix} · ${text}` : text}</span>;
+}
+
 // 协调同一工具记录的展开和输出定位，把原证据跳转留给上层。
-function CallDetails({open, onToggle, title, status, running, evidence, onEvidence, control, children}: {
-  open: boolean; onToggle: (open: boolean) => void; title: string; status: ToolStatus; running: boolean;
+function CallDetails({open, onToggle, title, status, liveTimer, running, evidence, onEvidence, control, children}: {
+  open: boolean; onToggle: (open: boolean) => void; title: string; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
   evidence?: string; onEvidence: () => void; control?:ReactNode;
   children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
 }) {
@@ -108,7 +123,7 @@ function CallDetails({open, onToggle, title, status, running, evidence, onEviden
         {control}
         {evidence && <CallIcon label={evidence} icon="search" activate={onEvidence}/>}
       </span>
-      {status.label && <small className="tool-call-status" data-tone={status.tone}>{status.label}</small>}
+      {(status.label || liveTimer) && <small className="tool-call-status" data-tone={status.tone}>{status.label}{status.label && liveTimer ? " · " : ""}{liveTimer}</small>}
     </summary>}>
     {present=><div className="tool-call-body">{children(tail,present)}</div>}
   </StepDisclosure>;
@@ -300,12 +315,14 @@ export function PendingMessageBubble({message,conversationId}: {message:PendingU
   </article>;
 }
 
-export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, active,runId,runStatus,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
+export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onForkAt, forkBusy, active,runId,runStatus,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
   events: EventRow[];
   nativeRuns: ReadonlySet<string>;
   importRecovery?: {runId: string; actionId: string; panel: ReactNode};
   onEvidence: (actionId: string | null, runId?: string) => void;
   onDiscuss: (text: string) => void;
+  onForkAt?: (offset: number) => void;
+  forkBusy?: boolean;
   active?: boolean;
   runId?: string;
   runStatus?: string;
@@ -506,8 +523,10 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       </article>;
     }
     const toolStatus = item.kind === "activity" ? timelineToolStatus(e) : undefined;
+    const isLiveMessage = item.kind === "message" && !!item.streaming && inActiveRun;
     const canStartChat = item.kind === "message" && item.role !== "user" &&
-      !item.streaming && e.toolPreludeFallback !== true;
+      !isLiveMessage && e.toolPreludeFallback !== true;
+    const canForkHere = canStartChat && !!onForkAt && typeof e.sourceOffset === "number";
     return <article key={item.id} data-conversation-item-id={item.id} data-role={item.role} data-history-run={e.run_id} data-history-offset={e.sourceOffset}
       data-tool-prelude={e.toolPrelude===true||undefined}
       data-generated-tool-prelude={e.toolPreludeFallback===true||undefined}
@@ -515,13 +534,15 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       data-live-step={isLive(item)||undefined}
       data-role-summary={item.roleSummary||undefined} aria-label={streaming ? t("正在生成") : undefined} className={`conversation-item ${item.kind}`}>
       {item.kind === "activity" ? <CallDetails open={open} running={running}
-        title={e.act==="background_wait" ? t(item.text as Parameters<UiTranslator>[0]) :
+        title={e.act==="tool_prepare" ? t("正在准备工具 · {tool}", {tool: t(toolTitle(String(e.tool || "")) as Parameters<UiTranslator>[0])}) :
+          e.act==="background_wait" ? t(item.text as Parameters<UiTranslator>[0]) :
           item.thoughtOnly && item.text==="梳理当前步骤" ? t("思考详情") :
           typeof e.tool === "string" && titleText(item.text)===progressTitles.get(activityStep(item))
             ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : item.text}
         control={command&&conversationId?<StopProjectCommand conversationId={conversationId} operationId={command}/>:undefined}
         status={{label: [label,toolStatus && t(toolStatus.label)].filter(Boolean).join(" · "), tone: toolStatus?.tone}}
-        evidence={!item.thoughtOnly ? action ? t("审查这次调用") : e.run_id ? t("查看本轮证据") : undefined : undefined}
+        liveTimer={running && (item.thoughtOnly || e.act === "tool_prepare") ? <LiveElapsed startedAt={typeof e.at === "number" ? e.at : undefined} /> : undefined}
+        evidence={!item.thoughtOnly && e.act !== "tool_prepare" ? action ? t("审查这次调用") : e.run_id ? t("查看本轮证据") : undefined : undefined}
         onEvidence={()=>onEvidence(action,e.run_id??undefined)} onToggle={next=>{
         if(next===open)return;
         setDisclosure(item.id,next);
@@ -536,7 +557,8 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
             conversationId={conversationId} actionId={action} accessVersion={scope.data.revision}
             running={e.state === "running" || (!!active && e.state === "waiting_approval")} tail={tail}/>}
         </>}
-        {!item.thoughtOnly && !action && <p>{t("旧记录没有精确动作引用，可从本轮证据核对。")}</p>}
+        {e.act === "tool_prepare" && <p>{t("模型正在流式构建参数，完成后将立即执行。")}</p>}
+        {!item.thoughtOnly && e.act !== "tool_prepare" && !action && <p>{t("旧记录没有精确动作引用，可从本轮证据核对。")}</p>}
         {detailsVisible&&open&&action&&conversationId&&onReview&&scope.data&&!scope.error&&<InlineCodeChanges key={scope.data.revision} accessVersion={scope.data.revision} conversationId={conversationId} actionId={action} active={active} onReview={onReview}/>}
         </>}
       </CallDetails> : <>
@@ -559,8 +581,22 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
         {item.kind === "error" && (e.act === "context_blocked" && e.inputBudget
           ? <InputBudgetDetails budget={e.inputBudget}/>
           : <p>{t("这一步遇到问题，后续结果请继续核对。")}</p>)}
-        {item.role !== "user" && typeof e.t === "string" &&
-          <div className="conversation-message-footer"><span className="ts">{e.t}</span></div>}
+        {((item.role !== "user" && typeof e.t === "string") || canStartChat || action) && (
+          <div className="conversation-message-meta-row">
+            <div className="conversation-message-footer">
+              {item.role !== "user" && typeof e.t === "string" && <span className="ts">{e.t}</span>}
+            </div>
+            {(canStartChat || action) && <div className="conversation-message-side">
+              {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
+              {canForkHere && <button type="button" disabled={forkBusy}
+                title={t("从此处分支（保留到此回复为止的完整上下文）")} aria-label={t("从此处分支")}
+                onClick={() => onForkAt(e.sourceOffset!)}><UiIcon name="branch" size="sm"/></button>}
+              {canStartChat && <button type="button" title={t("引用到新会话（仅带入这段回复）")} aria-label={t("用这段回复开新会话")}
+                onClick={() => onDiscuss(item.text)}><UiIcon name="compose" size="sm"/></button>}
+              {action && <CallIcon label={t("查看这一步的证据")} icon="search" activate={() => onEvidence(action,e.run_id??undefined)}/>}
+            </div>}
+          </div>
+        )}
         {look.think!=="hide" && item.progressThought?.explanation && <StepDisclosure
           className="progress-thought" open={disclosureOpen(item.progressThought.id, look.think==="expand")}
           onOpen={value=>setDisclosure(item.progressThought!.id,value)}
@@ -568,12 +604,6 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
           {present=>present&&<ThoughtBlock text={item.progressThought!.explanation!}
             revealing={false} streaming={false} settle={true}/>}
         </StepDisclosure>}
-        {(canStartChat || action) && <div className="conversation-message-side">
-          {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
-          {canStartChat && <button type="button" title={t("用这段回复开新会话")} aria-label={t("用这段回复开新会话")}
-            onClick={() => onDiscuss(item.text)}><UiIcon name="compose" size="sm"/></button>}
-          {action && <CallIcon label={t("查看这一步的证据")} icon="search" activate={() => onEvidence(action,e.run_id??undefined)}/>}
-        </div>}
       </>}
     </article>;
   }

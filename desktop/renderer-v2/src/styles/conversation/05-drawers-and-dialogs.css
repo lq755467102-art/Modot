@@ -111,9 +111,9 @@
 /* ── 滚动条：细、半透明，不抢注意力 ── */
 :where(.legacy-conversation):is(::-webkit-scrollbar), :where(.legacy-conversation) :is(::-webkit-scrollbar){width:9px;height:9px}
 :where(.legacy-conversation):is(::-webkit-scrollbar-track), :where(.legacy-conversation) :is(::-webkit-scrollbar-track){background:transparent}
-:where(.legacy-conversation):is(::-webkit-scrollbar-thumb), :where(.legacy-conversation) :is(::-webkit-scrollbar-thumb){background:var(--fg-default);border-radius:var(--radius-full);
+:where(.legacy-conversation):is(::-webkit-scrollbar-thumb), :where(.legacy-conversation) :is(::-webkit-scrollbar-thumb){background:var(--app-scroll-thumb);border-radius:var(--radius-full);
   border:2px solid transparent;background-clip:content-box}
-:where(.legacy-conversation):is(::-webkit-scrollbar-thumb:hover), :where(.legacy-conversation) :is(::-webkit-scrollbar-thumb:hover){background:var(--fg-default);
+:where(.legacy-conversation):is(::-webkit-scrollbar-thumb:hover), :where(.legacy-conversation) :is(::-webkit-scrollbar-thumb:hover){background:var(--fg-subtle);
   border:2px solid transparent;background-clip:content-box}
 /* ── 状态色统一走变量，不再各处各写一个灰 ── */
 :where(.legacy-conversation):is(.cap), :where(.legacy-conversation) :is(.cap){color:var(--dim);letter-spacing:.06em}
@@ -297,7 +297,7 @@
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .sess.on), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .sess.on){border-color:var(--border-control)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .membar), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .membar){background:var(--bg-hover)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] #drawer input[type=checkbox]), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] #drawer input[type=checkbox]){background:var(--bg-hover);border-color:var(--border-control)}
-:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] ::-webkit-scrollbar-thumb), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] ::-webkit-scrollbar-thumb){background:var(--bg-hover);
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] ::-webkit-scrollbar-thumb), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] ::-webkit-scrollbar-thumb){background:var(--app-scroll-thumb);
   border:2px solid transparent;background-clip:content-box}
 /* 外观浮窗：顶栏一个小按钮，点开三行设置 */
 :where(.legacy-conversation):is(.lookbtn), :where(.legacy-conversation) :is(.lookbtn){cursor:pointer}
