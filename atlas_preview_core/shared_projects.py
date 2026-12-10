@@ -165,6 +165,26 @@ class SharedProjects:
         )
         return sorted((entry for entry in entries if entry), key=lambda entry: entry["updatedAt"], reverse=True)
 
+    def prune_unavailable(self) -> dict[str, int]:
+        """Remove cached graph packages whose original checkout directory no longer exists."""
+        removed = 0
+        for package_path in list(self.cache_root.glob(f"*/{_PACKAGE}")):
+            project_id = package_path.parent.name
+            path = self._path(project_id)
+            if path is None:
+                continue
+            # Another host may already be waiting to open this same lock.
+            with write_lock(path.parent / "shared-graph.lock"):
+                entry = self._read_path(path, project_id)
+                if entry is None or entry["available"]:
+                    continue
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                removed += 1
+        return {"removed": removed, "remaining": len(self.list_projects())}
+
     def metadata(self, project_id: str) -> dict | None:
         return self._load(project_id)
 

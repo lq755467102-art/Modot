@@ -275,16 +275,32 @@ export const wsPath = (id: string, action = "") =>
   "/api/v2/workspaces/" + encodeURIComponent(id) + (action ? "/" + action : "");
 export const queryString = (value: string) => encodeURIComponent(value);
 let reconciling = false;
+
+// Earlier releases persisted these Atlas operations in the generic request log.
+// Their live status now comes from the Atlas view.
+function isLegacyAtlasReceipt(row: Receipt) {
+  const path = row.path?.split("?", 1)[0] ?? "";
+  return /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/(sidecar|baseline|publish)$/.test(path);
+}
+
 // 批量核对已登记且已离开当前发送栈的请求，根据后端事实更新本地回执。
 async function reconcileStoredReceipts(sealMissing: boolean): Promise<string[]> {
-  const pending = Object.entries(receipts())
+  const stored = receipts();
+  const pending = Object.entries(stored)
     .filter(([, row]) => outstanding(row) && !inFlight.has(row.id))
     .slice(0, 256);
-  if (!pending.length) return [];
-  const states = await operationStates(pending.map(([, row]) => row.id), sealMissing);
-  const saved = receipts();
+  const states = pending.length
+    ? await operationStates(pending.map(([, row]) => row.id), sealMissing)
+    : {};
+  const saved = pending.length ? receipts() : stored;
   const notes: string[] = [];
   let changed = false;
+  for (const [key, row] of Object.entries(saved)) {
+    if (row.state === "confirmed" && isLegacyAtlasReceipt(row) && !inFlight.has(row.id)) {
+      delete saved[key];
+      changed = true;
+    }
+  }
   for (const [key, original] of pending) {
     const row = saved[key];
     // 核对期间可能有新发送或回执替换，只能更新仍对应原请求且不在传输中的那一项。
@@ -294,7 +310,7 @@ async function reconcileStoredReceipts(sealMissing: boolean): Promise<string[]> 
       if (state === "failed") notes.push("原请求失败，请查看对应会话：" + (row.path || row.id));
       delete saved[key];
     } else if (state === "completed") {
-      if (row.state === "queued") delete saved[key];
+      if (row.state === "queued" || isLegacyAtlasReceipt(row)) delete saved[key];
       else {
         row.state = "confirmed";
         notes.push("原请求已确认收讫，请查看对应会话的实际进度：" + (row.path || row.id));

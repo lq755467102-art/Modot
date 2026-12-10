@@ -99,7 +99,57 @@
   min-height: 0;
 }
 .atlas-shared-library > p { margin: 12px; }
-.atlas-shared-library [aria-pressed="true"] { border-color: var(--app-accent); }
+.atlas-shared-library [aria-pressed="true"] { border-color: var(--app-accent); background: var(--bg-selected); color: var(--accent-text); }
+.atlas-shared-nav {
+  gap: 6px 8px;
+}
+.atlas-shared-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.atlas-shared-chip-name {
+  font-weight: 500;
+}
+.atlas-shared-chip-parent,
+.atlas-shared-chip-branch {
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+}
+.atlas-shared-chip-parent::before {
+  content: "(";
+}
+.atlas-shared-chip-parent::after {
+  content: ")";
+}
+.atlas-shared-chip-branch::before {
+  content: "· ";
+}
+.atlas-shared-chip.is-unavailable {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.atlas-shared-unavailable-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+.atlas-shared-toggle,
+.atlas-shared-prune {
+  color: var(--fg-muted);
+}
+.atlas-shared-unavailable-list {
+  background: var(--bg-sidebar);
+  max-height: 168px;
+  overflow-y: auto;
+  gap: 6px 8px;
+}
+.atlas-shared-notice {
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+}
 .atlas-shared-location code { overflow-wrap: anywhere; }
 .atlas-summary-editor select, .atlas-summary-editor textarea {
   font: inherit;

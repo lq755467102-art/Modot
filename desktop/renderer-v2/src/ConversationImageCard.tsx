@@ -66,7 +66,7 @@ export function ConversationImageCard({conversation, action, version, title, sta
     {enabled && (authority.error || thumb.error) && <small role="status">{(authority.error || thumb.error)?.message}</small>}
     {modal && <dialog className="conversation-image-dialog image-reader-dialog" ref={dialog} aria-label="大图预览" onCancel={e=>e.stopPropagation()} onClose={close}>
       <header><strong>{preview.name}</strong><button type="button" onClick={()=>dialog.current?.close()}>关闭大图</button></header>
-      {large.error ? <p role="alert">{large.error.message}</p> : full ? <ImageViewport key={JSON.stringify([conversation,action,version,full.hash])} src={full.dataUrl} name={full.name}/> : <p role="status">正在读取原图…</p>}
+      {large.error ? <p role="alert">{large.error.message}</p> : full ? <ImageViewport key={JSON.stringify([conversation,action,version,full.hash])} src={full.dataUrl} name={full.name} allowPopout={false}/> : <p role="status">正在读取原图…</p>}
     </dialog>}
   </div>;
 }

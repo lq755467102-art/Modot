@@ -13,9 +13,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from atlas_preview_core.annotations import AnnotationStore
-from atlas_preview_core.engine import AtlasEngine, ScanLimits
+from atlas_preview_core.engine import ATLAS_GRAPH_VERSION, AtlasEngine, ScanLimits
 from atlas_preview_core.graph import build_graph
-from atlas_preview_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_preview_core.shared_projects import SharedProjects, read_lock, shared_cache_root
 
 
 class SharedProjectsTests(unittest.TestCase):
@@ -84,6 +84,26 @@ class SharedProjectsTests(unittest.TestCase):
         self.assertFalse(changed["available"])
         self.assertEqual(self.store.read(entry["id"])["graph"]["overview"], graph["overview"])
         self.assertIsNone(self.store.read("../shared"))
+
+    def test_pruning_preserves_lock_for_a_preview_already_opening(self):
+        source = "def original(): return 1\n"
+        (self.root / "main.py").write_text(source, encoding="utf-8")
+        graph = {"version": ATLAS_GRAPH_VERSION, "overview": {}, "symbols": {}}
+        entry = self.store.publish(self.root, graph, host="modot")
+        moved = self.root.rename(self.temp / "elsewhere")
+        lock = self.cache / entry["id"] / "shared-graph.lock"
+        lock_inode = lock.stat().st_ino
+
+        def prune_before_read_lock(path):
+            # Another host prunes after the reader has located the package.
+            self.assertEqual(SharedProjects(self.cache).prune_unavailable(), {"removed": 1, "remaining": 0})
+            return read_lock(path)
+
+        with patch("atlas_preview_core.shared_projects.read_lock", side_effect=prune_before_read_lock):
+            self.assertIsNone(self.store.read(entry["id"]))
+        self.assertEqual(lock.stat().st_ino, lock_inode)
+        self.assertIsNone(self.store.read(entry["id"]))
+        self.assertEqual((moved / "main.py").read_text(encoding="utf-8"), source)
 
     def test_stale_annotation_projection_cannot_replace_a_newer_graph(self):
         source = "def first(): return 1\n"

@@ -281,18 +281,21 @@ export function EvidenceInspector({
               {questionError && <p role="alert">{questionError}</p>}
             </fieldset>
           )}
-          {!d.review.restricted && <details className="evidence-card-body" onToggle={e=>setRecordOpen(e.currentTarget.open)}>
+          {!d.review.restricted && <details className="evidence-card-body evidence-record-drawer" onToggle={e=>setRecordOpen(e.currentTarget.open)}>
           <summary>查看调用记录</summary>
-          {recordOpen && <>
-          <p>工具 <code>{d.tool||"未知"}</code> · 状态 <code>{d.state}</code></p>
-          <code>{d.id}</code>
+          {recordOpen && <div className="evidence-record-content">
+          <div className="evidence-record-pills">
+            <span className="evidence-record-pill">工具 <code>{d.tool||"未知"}</code></span>
+            <span className="evidence-record-pill">状态 <code>{d.state}</code></span>
+            <code className="evidence-record-id" title={d.id}>{d.id}</code>
+          </div>
           <dl className="evidence-record-grid">
             <dt>角色 / 轮次</dt>
             <dd>
-              {d.role || "未记录"} / {d.runId || "未记录"}
+              {d.role || "未记录"} / <code>{d.runId || "未记录"}</code>
             </dd>
             <dt>执行进程位置</dt>
-            <dd>{d.location || "未记录"}</dd>
+            <dd><code>{d.location || "未记录"}</code></dd>
             <dt>开始 / 结束</dt>
             <dd>
               {d.startedAt
@@ -303,26 +306,30 @@ export function EvidenceInspector({
                 ? new Date(d.finishedAt * 1000).toLocaleString()
                 : "未记录"}
             </dd>
+            <dt>审批引用</dt>
+            <dd>
+              {d.approvalRefs?.length
+                ? d.approvalRefs.join("、")
+                : "没有记录到审批关联，不能据此认定已审批"}
+            </dd>
           </dl>
           {!!d.missingFields.length && (
-            <p>缺失关联：{d.missingFields.join("、")}。未知字段保留未知。</p>
+            <p className="evidence-record-warning">缺失关联：{d.missingFields.join("、")}。未知字段保留未知。</p>
           )}
           {d.identityKind === "legacy-record" && (
-            <p>此编号仅定位历史记录，不代表恢复了原动作身份。</p>
+            <p className="evidence-record-warning">此编号仅定位历史记录，不代表恢复了原动作身份。</p>
           )}
-          <h4>输入（已脱敏，超限会标注）</h4>
-          <pre>{JSON.stringify(d.input ?? "未记录", null, 2)}</pre>
-          <h4>工具报告的资源影响</h4>
-          <pre>{JSON.stringify(d.impact || {}, null, 2)}</pre>
-          <h4>审批引用</h4>
-          <p>
-            {d.approvalRefs?.length
-              ? d.approvalRefs.join("、")
-              : "没有记录到审批关联，不能据此认定已审批"}
-          </p>
+          <details className="evidence-payload-card" open>
+            <summary>输入（已脱敏，超限会标注）</summary>
+            <pre>{JSON.stringify(d.input ?? "未记录", null, 2)}</pre>
+          </details>
+          <details className="evidence-payload-card" open>
+            <summary>工具报告的资源影响</summary>
+            <pre>{JSON.stringify(d.impact || {}, null, 2)}</pre>
+          </details>
           {d.error && !output.data?.text.includes(d.error) && <p className="evidence-result-note" data-state="failed">{d.error}</p>}
-          {canRead && panel==="output" ? <p>工具输出显示在上方的读取记录。</p> : outputBody}
-          </>}
+          {canRead && panel==="output" ? <p className="evidence-record-note">工具输出显示在上方的读取记录。</p> : outputBody}
+          </div>}
           </details>}
         </section>
        ) : null;

@@ -1097,7 +1097,7 @@ h4 {
 
 .evidence-inspector {
   position: fixed;
-  inset: 55px 0 0 auto;
+  inset: max(34px, env(titlebar-area-height, 34px)) 0 0 auto;
   width: min(720px, 96vw);
   z-index: var(--z-dropdown);
   overflow: auto;

@@ -402,6 +402,31 @@ class SharedAtlasProtocolTests(unittest.TestCase):
         self.assertEqual(workbench.handle("GET", route, {**args, "revision": ["0" * 64]}, {}, None)[0], 409)
         self.assertEqual(workbench.handle("POST", route + "/open", {}, {}, None)[0], 400)
 
+        # Removing one checkout makes it unavailable; prune removes only unavailable entries.
+        second.rmdir()
+        status, listed = workbench.handle("GET", base, {}, {}, None)
+        self.assertEqual(status, 200)
+        by_name = {item["name"]: item["available"] for item in listed["projects"]}
+        self.assertEqual(by_name, {"main": True, "second": False})
+        self.assertEqual(workbench.handle("POST", base + "/prune", {}, {}, None)[0], 400)
+        status, pruned = workbench.handle("POST", base + "/prune", {}, {"confirm": True}, None)
+        self.assertEqual(status, 200)
+        self.assertEqual(pruned, {"removed": 1, "remaining": 1})
+        status, after = workbench.handle("GET", base, {}, {}, None)
+        self.assertEqual([item["name"] for item in after["projects"]], ["main"])
+
+    def test_sidecar_and_baseline_schemas_accept_server_request_id(self):
+        from loop.workbench_protocol import SCHEMA
+
+        for name in ("NativeAtlasSidecarStatus", "NativeAtlasBaseline", "AtlasSharedOpened", "AtlasSharedPruned"):
+            definition = SCHEMA["$defs"][name]
+            self.assertIn("request_id", definition["properties"])
+            self.assertEqual(definition["properties"]["request_id"], {"type": "string"})
+            self.assertNotIn("request_id", definition["required"])
+        self.assertIs(SCHEMA["$defs"]["NativeAtlasSidecarStatus"]["additionalProperties"], False)
+        self.assertIs(SCHEMA["$defs"]["NativeAtlasBaseline"]["additionalProperties"], False)
+        self.assertIs(SCHEMA["$defs"]["AtlasSharedPruned"]["additionalProperties"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

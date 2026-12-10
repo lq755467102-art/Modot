@@ -925,19 +925,22 @@ obj("NativeAtlasSearchResult", "results totalMatched",
     results=array(ref("NativeAtlasSearchItem")), totalMatched={"type": "integer", "minimum": 0})
 obj("NativeAtlasBaseline", "ok revision baselineId title fileCount",
     ok={"const": True}, revision=ref("NativeAtlasSha256"), baselineId=S, title=S,
-    fileCount={"type": "integer", "minimum": 0})
+    fileCount={"type": "integer", "minimum": 0}, request_id=S)
 obj("NativeAtlasSidecarStatus", "state mode revision updatedAt generation message",
     state={"enum": ["idle", "queued", "running", "ready", "error", "unavailable"]},
     mode={"enum": ["cold", "incremental", "targeted", None]},
     revision={"anyOf": [ref("NativeAtlasSha256"), {"type": "null"}]},
     updatedAt={"type": ["integer", "null"], "minimum": 0}, generation={"type": "integer", "minimum": 0},
-    message=S, partial=B)
+    message=S, partial=B, request_id=S)
 obj("AtlasSharedProject", "id path name branch host updatedAt revision available",
     id=ref("NativeAtlasSha256"), path=S, name=S, branch=S, host=S, updatedAt=S,
     revision=ref("NativeAtlasSha256"), available=B)
 obj("AtlasSharedProjects", "projects cachePath", projects=array(ref("AtlasSharedProject")), cachePath=S)
 obj("AtlasSharedOpened", "conversationId resourceId scopeRevision path",
-    conversationId=S, resourceId=S, scopeRevision=S, path=S)
+    conversationId=S, resourceId=S, scopeRevision=S, path=S, request_id=S)
+obj("AtlasSharedPruned", "removed remaining",
+    removed={"type": "integer", "minimum": 0}, remaining={"type": "integer", "minimum": 0}, request_id=S)
 for _name in ("NativeAtlasPage", "NativeAtlasSource", "NativeAtlasCheckReceipt", "NativeAtlasCheckReceipts",
-              "NativeAtlasSearchItem", "NativeAtlasSearchResult", "NativeAtlasBaseline", "NativeAtlasSidecarStatus"):
+              "NativeAtlasSearchItem", "NativeAtlasSearchResult", "NativeAtlasBaseline", "NativeAtlasSidecarStatus",
+              "AtlasSharedPruned"):
     SCHEMA["$defs"][_name]["additionalProperties"] = False

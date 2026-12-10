@@ -83,6 +83,10 @@ def route(method, parts, query, body, sv, *, page_chars):
     store = SharedProjects()
     if not parts and method == "GET":
         return 200, {"projects": store.list_projects(), "cachePath": str(store.cache_root)}
+    if parts == ["prune"] and method == "POST":
+        if body.get("confirm") is not True:
+            raise W.Problem("confirmation", "请确认后再清理失效的共享图谱记录。")
+        return 200, store.prune_unavailable()
     if not parts or len(parts) > 2:
         raise W.Problem("not_found", "没有这个共享图谱接口。", 404)
     project = store.metadata(parts[0])

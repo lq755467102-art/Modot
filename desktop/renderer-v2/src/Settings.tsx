@@ -24,11 +24,19 @@ import { InterfaceZoomControl, type InterfaceZoom } from "./InterfaceZoom";
 import { Badge, Button, InlineAlert, UiDialog, type UiIconName } from "./ui";
 
 export type Theme = "light" | "dark" | "contrast";
+export type ReadingWidth = "standard" | "wide" | "xwide" | "full";
+export const READING_WIDTH_VALUES: Record<ReadingWidth, string> = {
+  standard: "760px",
+  wide: "980px",
+  xwide: "1200px",
+  full: "9999px",
+};
 // 本机展示偏好。
 // `system` 让外观跟随系统，`shortcuts` 只存用户覆盖项，其余从默认快捷键表读取。
 export type Preferences = {
   fontSize: number;
   codeSize?: number;
+  readingWidth?: ReadingWidth;
   theme: Theme | "system";
   compact: boolean;
   shortcuts?: Partial<typeof DEFAULT_SHORTCUTS>;
@@ -54,6 +62,12 @@ const themeSwatches: readonly { value: Preferences["theme"]; label: UiMessage; i
   { value: "contrast", label: "高对比度", icon: "contrast" },
   { value: "system", label: "跟随系统", icon: "sparkles" },
 ];
+const readingWidthChoices: readonly { value: ReadingWidth; label: UiMessage }[] = [
+  { value: "standard", label: "标准 (760px)" },
+  { value: "wide", label: "宽屏 (980px)" },
+  { value: "xwide", label: "超宽 (1200px)" },
+  { value: "full", label: "自适应铺满" },
+];
 const options = [
   ["general", "language", "界面语言", "language English 中文 语言 locale"],
   ["general", "close-window", "关闭窗口时", "退出 后台 托盘 保留"],
@@ -61,6 +75,7 @@ const options = [
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
   ["appearance", "density", "紧凑密度", "密度 紧凑 舒适 间距 导航 compact density"],
   ["appearance", "zoom", "界面缩放", "比例 120% 放大 缩小 scale"],
+  ["appearance", "reading-width", "正文阅读宽度", "正文 宽度 宽屏 全屏 铺满 reading width wide full"],
   ["appearance", "font", "界面字号", "字体 大小 font"],
   ["appearance", "code", "代码字号", "终端 差异 字体 font"],
   ["shortcuts", "shortcuts", "键盘快捷键", "按键 Ctrl Enter Ctrl P Ctrl S"],
@@ -724,7 +739,7 @@ export function Settings({
                 size="sm"
                 disabled={zoom.pending !== undefined}
                 onClick={() => {
-                  onChange({ ...preferences, theme: "system", fontSize: 14, codeSize: 12, compact: false });
+                  onChange({ ...preferences, theme: "system", fontSize: 14, codeSize: 12, readingWidth: "standard", compact: false });
                   if (zoom.setting && zoom.setting.percent !== zoom.setting.defaultPercent) {
                     zoom.change(zoom.setting.defaultPercent);
                   }
@@ -732,6 +747,37 @@ export function Settings({
               >
                 {t("恢复默认外观")}
               </Button>
+            </div>
+            <div className="settings-line-block" data-setting-item="reading-width" data-highlight={highlight("reading-width")}>
+              <label className="settings-line">
+                <span className="settings-line-copy">
+                  <strong>{t("正文阅读宽度")}</strong>
+                  <small>{t("控制宽屏或全屏窗口下对话正文与输入栏的最大排版宽度。")}</small>
+                </span>
+                <select
+                  aria-label={t("正文阅读宽度")}
+                  value={preferences.readingWidth ?? "standard"}
+                  onChange={e => onChange({ ...preferences, readingWidth: e.target.value as ReadingWidth })}
+                >
+                  {readingWidthChoices.map(item => (
+                    <option key={item.value} value={item.value}>{t(item.label)}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="settings-theme-swatches" role="group" aria-label={t("快捷切换正文宽度")}>
+                {readingWidthChoices.map(item => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className="settings-theme-chip"
+                    data-reading-width-choice={item.value}
+                    aria-pressed={(preferences.readingWidth ?? "standard") === item.value}
+                    onClick={() => onChange({ ...preferences, readingWidth: item.value })}
+                  >
+                    <span>{t(item.label)}</span>
+                  </button>
+                ))}
+              </div>
             </div>
             <label className="settings-line" data-setting-item="font" data-highlight={highlight("font")}>
               <span className="settings-line-copy">
