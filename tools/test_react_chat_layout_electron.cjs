@@ -193,6 +193,60 @@ async function exercise(driver, data, report) {
   await geometry("resized");
   report.cases.push("Keyboard resizing adjusts the real sidebar and composer geometry");
 
+  const rightHandle = "#right-splitter";
+  const rightPreference = 'JSON.parse(localStorage.getItem("workbench-v2-legacy-right-width-v1"))';
+  const rightGeometry = `(() => {
+    const chat = document.querySelector(".agent-dialogue").getBoundingClientRect();
+    const right = document.querySelector(".conversation-side-tabs").getBoundingClientRect();
+    const shell = document.querySelector(".shell.has-code-review").getBoundingClientRect();
+    return {viewport:innerWidth, chat:chat.width, right:right.width, overflow:right.right-shell.right};
+  })()`;
+  await viewport(1500);
+  await click('button[aria-label="新标签页"]');
+  await check(node(rightHandle) + "?.checkVisibility()", "The right separator appears with an open tab");
+  const drag = await driver.evaluate(`(() => {
+    const bounds = document.querySelector("${rightHandle}").getBoundingClientRect();
+    return {x:bounds.left+bounds.width/2, y:bounds.top+bounds.height/2};
+  })()`);
+  const pointer = (type, x, buttons) => driver.page.call("Input.dispatchMouseEvent", {
+    type, x, y:drag.y, button:"left", buttons, clickCount:type === "mouseMoved" ? 0 : 1,
+  });
+  await pointer("mousePressed", drag.x, 1);
+  await pointer("mouseMoved", drag.x-400, 1);
+  await pointer("mouseReleased", drag.x-400, 0);
+  await check(rightPreference + "===960", "Dragging to the maximum saves the wide panel");
+  const wideRight = await driver.evaluate(rightGeometry);
+  assert.equal(wideRight.right,960);
+
+  await viewport(900);
+  const narrowRight = await driver.evaluate(rightGeometry);
+  assert.ok(narrowRight.chat >= 220 && narrowRight.right <= 648 && narrowRight.overflow <= 1,
+    "With the left sidebar visible, narrowing the window keeps the chat and right tab on screen");
+  await click(nativeToggle);
+  const sidebarHidden = node(".restored-legacy") + "?.dataset.sidebarHidden";
+  await check(sidebarHidden + "==='true'", "Hide the left sidebar without closing the right tab");
+  const hiddenLeft = await driver.evaluate(rightGeometry);
+  assert.ok(hiddenLeft.chat >= 220 && hiddenLeft.right <= 648 && hiddenLeft.overflow <= 1,
+    "The chat also retains space when the left sidebar is hidden");
+  await click(nativeToggle);
+  await check(sidebarHidden + "==='false'", "Restore the left sidebar");
+  await driver.page.call("Page.reload");
+  await check(node(rightHandle) + "?.checkVisibility() && " + rightPreference + "===960",
+    "Reload at the smaller size preserves the wide preference");
+  const reloaded = await driver.evaluate(rightGeometry);
+  assert.ok(reloaded.chat >= 220 && reloaded.right <= 648 && reloaded.overflow <= 1);
+
+  await viewport(1500);
+  const expandedRight = await driver.evaluate(rightGeometry);
+  assert.equal(expandedRight.right,960,"Widening restores the preferred width");
+  await dimensionKey(rightHandle,"Home",36);
+  await check(rightPreference + "===null", "Home restores the default width preference");
+  assert.ok((await driver.evaluate(rightGeometry)).right < 960);
+  await click(".side-toggle");
+  await viewport(1360);
+  report.rightSidebar = {wide:wideRight,narrow:narrowRight,hiddenLeft,reloaded,expanded:expandedRight};
+  report.cases.push("A wide right tab preserves room for chat through window resize and reload, then restores its saved width");
+
   const textA = "甲的草稿第一行\nsecond line – unsent";
   const textB = "乙的独立草稿\n第二行";
   const positionA = await markPosition(0.43);

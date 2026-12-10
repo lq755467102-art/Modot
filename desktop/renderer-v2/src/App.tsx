@@ -7,6 +7,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, loadJSON,saveJSON} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
 import {ApplicationSettings,useApplicationSettings} from "./ApplicationSettings";
+import type {ReadingWidth} from "./Settings";
 import {InterfaceZoomControl} from "./InterfaceZoom";
 import { UiLanguageProvider, useUiLanguage } from "./UiLanguage";
 import type { UiMessage } from "./uiMessages";
@@ -525,6 +526,25 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
         toast({ title: t(next ? "紧凑密度已开启" : "已恢复舒适密度"), tone: "info", durationMs: 2200 });
       },
     },
+    ...(
+      [
+        ["standard", "标准 (760px)"],
+        ["wide", "宽屏 (980px)"],
+        ["xwide", "超宽 (1200px)"],
+        ["full", "自适应铺满"],
+      ] as readonly [ReadingWidth, UiMessage][]
+    ).map(([width, label]) => ({
+      id: `reading-width:${width}`,
+      group: t("外观与密度"),
+      label: `${t("正文阅读宽度")} · ${t(label)}`,
+      keywords: `reading width wide full 宽屏 全屏 正文 宽度 ${width}`,
+      icon: "sidebar" as const,
+      badge: (preferences.readingWidth ?? "standard") === width ? t("当前") : undefined,
+      onSelect: () => {
+        updatePreferences({ readingWidth: width });
+        toast({ title: `${t("正文阅读宽度")}：${t(label)}`, tone: "info", durationMs: 2000 });
+      },
+    })),
     {
       id: "gallery:open",
       group: t("外观与密度"),
@@ -557,6 +577,19 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
             {id==="edit"&&(Object.keys(editCommands) as (keyof typeof editCommands)[]).map(command=>menuButton(command,editCommands[command],()=>editField(command),!canEdit))}
             {id==="view"&&<>
               <InterfaceZoomControl zoom={zoom} className="application-menu-zoom"/>
+              <label className="application-menu-zoom">
+                <span>{t("正文宽度")}</span>
+                <select
+                  aria-label={t("正文阅读宽度")}
+                  value={preferences.readingWidth ?? "standard"}
+                  onChange={event => updatePreferences({ readingWidth: event.currentTarget.value as ReadingWidth })}
+                >
+                  <option value="standard">{t("标准 (760px)")}</option>
+                  <option value="wide">{t("宽屏 (980px)")}</option>
+                  <option value="xwide">{t("超宽 (1200px)")}</option>
+                  <option value="full">{t("自适应铺满")}</option>
+                </select>
+              </label>
               {menuButton("left-sidebar",leftOpen?"收起会话侧栏":"展开会话侧栏",()=>setLeftOpen(open=>!open),panelDisabled)}
               {menuButton("right-sidebar","切换右侧栏",()=>dispatchChrome("right-sidebar"),panelDisabled||!conversationId)}
               {menuButton("history","对话历史",()=>dispatchChrome("history"),panelDisabled||!conversationId)}
@@ -655,9 +688,39 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
       {settingsPage}
       <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
       <ToastHost />
-      {help&&<div className="modal-backdrop" onClick={()=>setHelp("")}><Dialog className="application-help" label={t(helpPages[help])} onClose={()=>setHelp("")}>
+      {help&&<div className="modal-backdrop" onClick={()=>setHelp("")}><Dialog className={"application-help"+(help==="about"?" application-about":"")} label={t(helpPages[help])} onClose={()=>setHelp("")}>
         <header><h2>{t(helpPages[help])}</h2><button type="button" className="application-help-close" onClick={()=>setHelp("")}>{t("关闭")}</button></header>
-        {help==="shortcuts"?<dl>{(Object.keys(DEFAULT_SHORTCUTS) as ShortcutName[]).map(key=><div key={key}><dt>{t(({files:"打开文件",commands:"打开命令",terminal:"终端",send:"发送",save:"保存",previous:"前个会话",next:"下个会话"} as const)[key])}</dt><dd><kbd>{bound(key,preferences.shortcuts)}</kbd></dd></div>)}</dl>:<p className="application-help-version">Modot {desktopPackage.version}</p>}
+        {help==="shortcuts"?<dl>{(Object.keys(DEFAULT_SHORTCUTS) as ShortcutName[]).map(key=><div key={key}><dt>{t(({files:"打开文件",commands:"打开命令",terminal:"终端",send:"发送",save:"保存",previous:"前个会话",next:"下个会话"} as const)[key])}</dt><dd><kbd>{bound(key,preferences.shortcuts)}</kbd></dd></div>)}</dl>:
+        <div className="application-about-body">
+          <div className="application-about-hero">
+            <span className="application-about-mark" aria-hidden="true"><ModotBrandMark framed/></span>
+            <div className="application-about-meta">
+              <strong>Modot</strong>
+              <p className="application-help-version">Modot {desktopPackage.version}</p>
+            </div>
+          </div>
+          <p className="application-about-desc">{t("面向工程任务与长期项目的本地优先 AI 桌面工作台，内置可核验执行证据、可控工作间与 4D 代码架构图谱。")}</p>
+          <div className="application-about-links" aria-label={t("开源仓库")}>
+            <a className="application-about-link" href="https://github.com/lq755467102-art/Modot" target="_blank" rel="noreferrer">
+              <span className="application-about-link-icon"><UiIcon name="code" size="sm"/></span>
+              <span className="application-about-link-copy">
+                <strong>{t("Modot 主仓库")}</strong>
+                <small>{t("桌面端工作台、任务编排、证据审查与模型路由")}</small>
+                <code>github.com/lq755467102-art/Modot</code>
+              </span>
+              <UiIcon name="open" size="sm"/>
+            </a>
+            <a className="application-about-link" href="https://github.com/lq755467102-art/atlas" target="_blank" rel="noreferrer">
+              <span className="application-about-link-icon"><UiIcon name="atlas" size="sm"/></span>
+              <span className="application-about-link-copy">
+                <strong>{t("Modot Atlas 图谱")}</strong>
+                <small>{t("四层代码架构图谱与独立副核心语义解读引擎")}</small>
+                <code>github.com/lq755467102-art/atlas</code>
+              </span>
+              <UiIcon name="open" size="sm"/>
+            </a>
+          </div>
+        </div>}
       </Dialog></div>}
     </div>
     </ResourceLinks>

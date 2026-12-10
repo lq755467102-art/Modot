@@ -69,7 +69,7 @@ export function loadAtlasSection<T>(owner: AtlasOwner, query: Record<string, str
 export function pinAtlasBaseline(owner: AtlasOwner, title?: string) {
   return api<NativeAtlasBaseline>(atlasThreadPath(owner.conversationId) + "/atlas-preview/baseline", {
     resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, title,
-  });
+  }, true);
 }
 
 export function readAtlasSidecar(owner: AtlasOwner) {
@@ -80,7 +80,7 @@ export function updateAtlasSidecar(owner: AtlasOwner,
   action: { action: "refresh" | "cancel" } | { action: "annotate"; target: AtlasAnnotationTarget }) {
   return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar", {
     resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, ...action,
-  });
+  }, true);
 }
 
 export async function readAtlasPages<T>(partPath: (query: Record<string, string>) => string, signal: AbortSignal) {
@@ -113,7 +113,7 @@ export function readSharedAtlasPage<T>(project: AtlasSharedProject, section: "ov
 export function refreshSharedAtlas(owner: AtlasOwner) {
   return api(atlasThreadPath(owner.conversationId) + "/atlas-preview/publish", {
     resourceId: owner.resourceId, scopeRevision: owner.scopeRevision,
-  });
+  }, true);
 }
 
 export async function verifyAtlasCheckReceipt(

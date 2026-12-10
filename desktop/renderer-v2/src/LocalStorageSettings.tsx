@@ -101,9 +101,10 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
           <div className="settings-storage-bar" role="img" aria-label={inventory.data.categories.map(item=>categories[item.id][0]+" "+size(item.bytes)).join("，")}>
             {inventory.data.categories.filter(item=>item.bytes>0).map(item=><span key={item.id} data-category={item.id} style={{flexGrow:item.bytes}}/>)}
           </div>
-          <div className="settings-storage-legend" aria-label="存储分类">{inventory.data.categories.map(item=><button key={item.id} data-category={item.id}
+          <div className="settings-storage-legend" aria-label="存储分类">{inventory.data.categories.map(item=><button key={item.id} type="button" className="settings-storage-chip" data-category={item.id}
             aria-pressed={selected===item.id} onClick={()=>setSelected(selected===item.id?undefined:item.id)}>
-            <span className="settings-storage-dot" aria-hidden="true"/>{categories[item.id][0]}<small data-category-bytes={item.bytes}>{size(item.bytes)}</small>
+            <span className="settings-storage-chip-label"><span className="settings-storage-dot" aria-hidden="true"/><span>{categories[item.id][0]}</span></span>
+            <small data-category-bytes={item.bytes}>{size(item.bytes)}</small>
           </button>)}</div>
           <p className="settings-storage-meta"><span title={inventory.data.dataRoot}>范围 · 应用数据与托管工作树</span><span>上次统计 · {new Date(inventory.data.scannedAt*1000).toLocaleString()}</span></p>
           {inventory.data.partial&&<p role="status">部分统计。{inventory.data.reason==="scan_limit"&&"已到扫描上限。"}{inventory.data.skipped>0&&`跳过 ${inventory.data.skipped} 个链接、已变化或不可读条目。`}</p>}

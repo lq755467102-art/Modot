@@ -99,6 +99,7 @@ export function validateReply(
   if (method === "POST" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/baseline$/.test(route))
     return valid("NativeAtlasBaseline", body);
   if (method === "GET" && route === "/api/v2/atlas/shared-projects") return valid("AtlasSharedProjects", body);
+  if (method === "POST" && route === "/api/v2/atlas/shared-projects/prune") return valid("AtlasSharedPruned", body);
   if (method === "GET" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+$/.test(route)) return valid("NativeAtlasPage", body);
   if (method === "POST" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+\/open$/.test(route)) return valid("AtlasSharedOpened", body);
   if(route==='/api/v2/workroom')return valid('WorkroomContext',body);

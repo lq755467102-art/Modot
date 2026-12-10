@@ -102,8 +102,10 @@ export function ActionFileReview({action, title, review, conversationId, onDiff,
   return <div className="action-file-review" aria-label="调用与文件关系">
     <div className="action-file-graph" ref={graph} data-has-targets={groups.size > 0}>
       <div className="action-file-source" ref={source}>
-        <small>{action.role ? roleLabel(action.role) : "角色未记录"}</small>
-        <h3>{title}</h3>
+        <div className="action-file-source-head">
+          <small>{action.role ? roleLabel(action.role) : "角色未记录"}</small>
+          <h3>{title}</h3>
+        </div>
         {review?.conflict ? <span className="evidence-status" data-state="failed">版本冲突 · 未写入</span> : <AuditStatus state={evidenceActionState(action)}/>}
       </div>
       {groups.size > 0 && <div className="action-file-tree" ref={tree} aria-label="涉及的文件">
@@ -145,7 +147,7 @@ export function ActionFileReview({action, title, review, conversationId, onDiff,
         {lines.branches.map((branch, index) => <path key={index} d={branch.path} data-kind={branch.kind} markerEnd={"url(#" + markerId + ")"}/>)}
       </svg>}
     </div>
-    {review?.restricted && <p role="status">{review.reason || "这次调用的资料已不在读取范围内。"}</p>}
-    {review && !review.restricted && !review.files.length && <p>未记录具体文件。</p>}
+    {review?.restricted && <p className="action-file-empty-note" role="status">{review.reason || "这次调用的资料已不在读取范围内。"}</p>}
+    {review && !review.restricted && !review.files.length && <p className="action-file-empty-note">未记录具体文件。</p>}
   </div>;
 }

@@ -136,12 +136,12 @@ function SnapshotConfiguration({ snapshot }: { snapshot: ContextSnapshot }) {
 function RequestParameters({ snapshot }: { snapshot: ContextSnapshot }) {
   const { t, locale } = useUiLanguage();
   const parameters = snapshot.requestParameters;
-  if (!parameters) return <p>{t("此快照没有实际请求参数记录。")}</p>;
+  if (!parameters) return <p className="context-inspection-empty-param">{t("此快照没有实际请求参数记录。")}</p>;
 
   const nativeGemini = parameters.protocol === "gemini_generate_content";
   const value = (input?: string | number) => typeof input === "number"
     ? input.toLocaleString(locale) : input ?? t("未发送该字段");
-  return <section aria-label={t("实际请求参数")} data-request-parameters>
+  return <section className="context-inspection-params" aria-label={t("实际请求参数")} data-request-parameters>
     <h4>{t("实际请求参数")}</h4>
     <dl className="context-inspection-identity">
       <dt>{t("请求协议")}</dt><dd data-request-param="protocol"><code>{parameters.protocol}</code></dd>
@@ -165,30 +165,60 @@ function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapsh
   const capacity = snapshot.capacity;
   const [checkpointOpen, setCheckpointOpen] = useState(false);
   const checkpointSummaryId = useId();
+  const capacityPct = capacity && capacity.capacity && capacity.capacity > 0
+    ? Math.min(100, Math.max(0, (capacity.estimatedTotal / capacity.capacity) * 100))
+    : undefined;
+  const capacityTone = capacityPct === undefined ? undefined : capacityPct >= 92 ? "danger" : capacityPct >= 78 ? "warning" : "normal";
   return <article className="context-inspection-snapshot" aria-label="所选请求快照">
-    <h3>实际请求 · {roleLabel(snapshot.role)}</h3>
-    <p>{snapshot.state === "prepared" ? "已构建请求。" : <>
-      请求构建状态无法核对{snapshot.state && <> · <code>{snapshot.state}</code></>}。
-    </>}{snapshot.delivery?.status === "confirmed"
-      ? t("收到模型端点回复。") : t("送达暂无可核对记录。")}</p>
-    <p>{snapshot.model.name} · {snapshot.messageCount} 条请求消息</p>
-    <RequestParameters snapshot={snapshot}/>
-    {capacity?.budget ? <InputBudgetDetails budget={capacity.budget}/> : capacity && <p>
-      请求容量{capacity.estimated ? "估算" : "计数"} {capacity.estimatedTotal.toLocaleString()} / {capacity.capacity?.toLocaleString() || "窗口未知"} token
-      {" · "}输出预留 {capacity.outputReservationKnown ? capacity.reservedOutput.toLocaleString() : "未知"}
-      {" · "}安全余量 {capacity.safetyReserve.toLocaleString()}
-    </p>}
-    {snapshot.checkpointId && <>
-      <p className="context-inspection-checkpoint-link">
-        <span>此请求使用的检查点 <code>{snapshot.checkpointId}</code></span>
-        <button type="button" aria-expanded={checkpointOpen} aria-controls={checkpointOpen ? checkpointSummaryId : undefined}
-          onClick={() => setCheckpointOpen(!checkpointOpen)}>
-          {checkpointOpen ? "收起整理记录" : "定位整理记录"}
-        </button>
-      </p>
-      {checkpointOpen && <RequestCheckpoint id={checkpointSummaryId} conversationId={conversationId}
-        snapshot={snapshot} checkpointId={snapshot.checkpointId}/>}
-    </>}
+    <div className="context-inspection-overview">
+      <header className="context-inspection-overview-head">
+        <h3>实际请求 · {roleLabel(snapshot.role)}</h3>
+        <div className="context-inspection-badges">
+          <span className="context-inspection-pill" data-tone={snapshot.state === "prepared" ? "success" : "warning"}>
+            {snapshot.state === "prepared" ? "已构建请求。" : <>请求构建状态无法核对{snapshot.state && <> · <code>{snapshot.state}</code></>}。</>}
+          </span>
+          <span className="context-inspection-pill" data-tone={snapshot.delivery?.status === "confirmed" ? "success" : "muted"}>
+            {snapshot.delivery?.status === "confirmed" ? t("收到模型端点回复。") : t("送达暂无可核对记录。")}
+          </span>
+        </div>
+      </header>
+      <div className="context-inspection-meta-strip">
+        <span className="context-inspection-chip"><code>{snapshot.model.name}</code></span>
+        <span className="context-inspection-chip">{snapshot.messageCount} 条请求消息</span>
+      </div>
+      <RequestParameters snapshot={snapshot}/>
+      {capacity?.budget ? <InputBudgetDetails budget={capacity.budget}/> : capacity && (
+        <div className="context-inspection-capacity" data-tone={capacityTone}>
+          <div className="context-inspection-capacity-head">
+            <span>请求容量{capacity.estimated ? "估算" : "计数"}</span>
+            <strong>
+              {capacity.estimatedTotal.toLocaleString()} / {capacity.capacity?.toLocaleString() || "窗口未知"} token
+              {capacityPct !== undefined && <small> ({capacityPct.toFixed(1)}%)</small>}
+            </strong>
+          </div>
+          {capacityPct !== undefined && (
+            <div className="context-inspection-capacity-bar" role="presentation">
+              <span style={{ width: `${capacityPct.toFixed(1)}%` }} />
+            </div>
+          )}
+          <div className="context-inspection-capacity-meta">
+            <span>输出预留 {capacity.outputReservationKnown ? capacity.reservedOutput.toLocaleString() : "未知"}</span>
+            <span>安全余量 {capacity.safetyReserve.toLocaleString()}</span>
+          </div>
+        </div>
+      )}
+      {snapshot.checkpointId && <>
+        <p className="context-inspection-checkpoint-link">
+          <span>此请求使用的检查点 <code>{snapshot.checkpointId}</code></span>
+          <button type="button" aria-expanded={checkpointOpen} aria-controls={checkpointOpen ? checkpointSummaryId : undefined}
+            onClick={() => setCheckpointOpen(!checkpointOpen)}>
+            {checkpointOpen ? "收起整理记录" : "定位整理记录"}
+          </button>
+        </p>
+        {checkpointOpen && <RequestCheckpoint id={checkpointSummaryId} conversationId={conversationId}
+          snapshot={snapshot} checkpointId={snapshot.checkpointId}/>}
+      </>}
+    </div>
     <details>
       <summary>快照身份与版本</summary>
       <dl className="context-inspection-identity">

@@ -4,7 +4,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { loadJSON, saveJSON } from "./client";
-import { Settings, type Preferences, type Theme } from "./Settings";
+import { READING_WIDTH_VALUES, Settings, type Preferences, type ReadingWidth, type Theme } from "./Settings";
 import {defaultExecution} from "./ExecutionControl";
 import {executorConfig} from "./executorEntry";
 import type {ExecutionConfig} from "./generated";
@@ -56,7 +56,9 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
     const defaults=oldLook();
     const saved=loadJSON<Partial<Preferences>|null>("preferences",null);
     const theme=saved?.theme;
-    return {...defaults,...saved,theme:theme&&["light","dark","contrast","system"].includes(theme)?theme:defaults.theme};
+    const width=saved?.readingWidth;
+    const readingWidth:ReadingWidth=width&&["standard","wide","xwide","full"].includes(width)?width:"standard";
+    return {...defaults,...saved,readingWidth,theme:theme&&["light","dark","contrast","system"].includes(theme)?theme:defaults.theme};
   });
   const [systemDark,setSystemDark]=useState(()=>matchMedia("(prefers-color-scheme: dark)").matches);
   const theme=preferences.theme==="system"?(systemDark?"dark":"light"):preferences.theme;
@@ -90,7 +92,8 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.density = preferences.compact ? "compact" : "comfortable";
     document.documentElement.style.setProperty("--app-code-size",(preferences.codeSize??12)+"px");
-  }, [theme,preferences.compact,preferences.codeSize]);
+    document.documentElement.style.setProperty("--app-reading-width", READING_WIDTH_VALUES[preferences.readingWidth ?? "standard"]);
+  }, [theme,preferences.compact,preferences.codeSize,preferences.readingWidth]);
   useEffect(() => saveJSON("preferences", preferences), [preferences]);
   useLayoutEffect(()=>{
     if(!open&&restoreFocus.current){restoreFocus.current=false;if(opener.current?.isConnected)opener.current.focus({preventScroll:true});}
