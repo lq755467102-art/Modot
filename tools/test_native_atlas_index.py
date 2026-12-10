@@ -1,17 +1,13 @@
-"""Verify native Atlas reads against real project scope and retained source versions."""
+"""Exercise native Atlas source and checkout scope through the paged preview."""
 
-from contextlib import closing
-from hashlib import sha256
+import json
 import os
-from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import unittest
-import uuid
 from unittest.mock import patch
 
-from loop import change_history, index, native_atlas as atlas, project_workroom, projects, project_transaction
+from loop import native_atlas as atlas, native_atlas_preview as preview, project_workroom, projects, project_transaction
 from loop import workbench as W
 from tools import test_agent_code, test_change_ranges, test_project_workroom
 from tools.test_conversations import ConversationFixture
@@ -26,193 +22,156 @@ class NativeAtlasIndexTests(ConversationFixture, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.addCleanup(self._close_snapshots)
-        env = patch.dict(os.environ, {
+        self.enterContext(patch.dict(os.environ, {
             "HARNESS_INDEX_DIR": str(self.root / "indexes"),
+            "MODOT_ATLAS_SHARED_CACHE": str(self.root / "atlas-shared"),
             "GIT_CONFIG_GLOBAL": str(self.root / "no-global-config"),
             "GIT_CONFIG_NOSYSTEM": "1",
-        })
-        env.start()
-        self.addCleanup(env.stop)
-
-    def _close_snapshots(self):
-        for root in list(atlas._WORKSPACES):
-            if root.is_relative_to(self.root):
-                atlas._close(atlas._WORKSPACES.pop(root).engine)
-        for key in list(atlas._VIEWS):
-            if Path(key[3]).is_relative_to(self.root):
-                del atlas._VIEWS[key]
+        }))
 
     def grant_scope(self, ident, rid):
         return ident, rid, project_workroom.context(ident)["scopeRevision"]
 
-    def find(self, view, path, name):
-        return next(node for node in view["frames"][0]["document"]["codeGraph"]["nodes"]
-                    if node["path"] == path and node["name"] == name)
+    def get(self, owner, section, **fields):
+        ident, resource, scope_revision = owner
+        args = dict(section=section, resourceId=resource, scopeRevision=scope_revision, **fields)
+        return preview.get(ident, {key: [value] for key, value in args.items()}, page_chars=4096)
 
-    def snippet(self, scope, view, node):
-        return atlas.source(*scope, view["revision"], view["activeId"], node["id"])
+    def document(self, owner, section="overview", **fields):
+        page = self.get(owner, section, **fields)
+        chunks = [page["chunk"]]
+        while page["nextOffset"] is not None:
+            page = self.get(owner, section, **fields, offset=str(page["nextOffset"]),
+                            pageRevision=page["pageRevision"])
+            chunks.append(page["chunk"])
+        return json.loads("".join(chunks))
 
-    def test_workspace_without_git_reads_only_changed_candidate_files(self):
-        path, _, resource, thread = self.setup_project()
-        (path / "api.py").write_text("from util import helper\ndef entry():\n    return helper()\n", encoding="utf-8")
-        util = path / "util.py"
-        util.write_text("def helper():\n    return 1\n", encoding="utf-8")
-        (path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
-        for name in (".env", "ignored.py", "credentials.json", ".scratch/draft.py"):
-            file = path / name
-            file.parent.mkdir(exist_ok=True)
-            file.write_text("PRIVATE_MARKER", encoding="utf-8")
-        scope = self.grant_scope(thread["id"], resource["id"])
-        with patch.object(atlas, "_read_source", wraps=atlas._read_source) as reads:
-            first = atlas.view(*scope)
-            self.assertEqual({c.args[1] for c in reads.call_args_list}, {"api.py", "util.py"})
-            self.assertEqual(first["coverage"], "workspace-initial")
-            self.assertIn("首次", first["notice"])
-            self.assertEqual(first["frames"][0]["document"]["scope"]["baseRevision"],
-                             first["frames"][0]["document"]["scope"]["headRevision"])
-            reads.reset_mock()
-            self.assertEqual(first, atlas.view(*scope))
-            reads.assert_not_called()
+    def snippet(self, owner, view, symbol):
+        return self.get(owner, "source", revision=view["revision"], scope=view["activeScope"], symbolId=symbol)
 
-            captured = util.stat()
-            util.write_text("def helper():\n    return 2\n", encoding="utf-8")
-            os.utime(util, ns=(captured.st_atime_ns, captured.st_mtime_ns))
-            index.note_atlas_change(path, [util])
-            updated = atlas.view(*scope)
-            self.assertEqual([c.args[1] for c in reads.call_args_list], ["util.py"])
-        self.assertNotEqual(first["revision"], updated["revision"])
-        node = self.find(updated, "util.py", "helper")
-        self.assertIn("return 2", self.snippet(scope, updated, node)["text"])
-        with self.assertRaises(W.Problem) as caught:
-            self.snippet(scope, first, self.find(first, "util.py", "helper"))
-        self.assertEqual(caught.exception.code, "atlas_changed")
-        external = index.atlas_graph_path(path)
-        self.assertFalse(external.is_relative_to(path))
-        with closing(sqlite3.connect(external)) as db:
-            self.assertEqual(db.execute("SELECT path FROM atlas_edges WHERE kind='call'").fetchall(), [("api.py",)])
-            self.assertEqual(db.execute("SELECT count(*) FROM atlas_entries WHERE path='api.py'").fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT count(*) FROM atlas_dirty").fetchone()[0], 0)
+    def files(self, view):
+        return {row["path"] for row in view["overview"]["files"]}
 
-    def test_initial_snapshot_survives_reopen_and_current_ignore_rules_win(self):
+    def test_plain_workspace_excludes_private_and_ignored_files_after_refresh(self):
         path, _, resource, thread = self.setup_project()
         source = path / "api.py"
         source.write_text("def entry():\n    return 1\n", encoding="utf-8")
-        scope = self.grant_scope(thread["id"], resource["id"])
-        first = atlas.view(*scope)
-        original = self.find(first, "api.py", "entry")
-        atlas._close(atlas._WORKSPACES.pop(path).engine)
-        source.write_text("def entry():\n    return 2\n", encoding="utf-8")
-        reopened = atlas.view(*scope)
-        self.assertEqual(reopened["frames"][0]["document"]["scope"]["baseRevision"],
-                         first["frames"][0]["document"]["scope"]["baseRevision"])
-        current = self.find(reopened, "api.py", "entry")
-        self.assertIn("return 2", self.snippet(scope, reopened, current)["text"])
-        (path / ".gitignore").write_text("api.py\n", encoding="utf-8")
-        hidden = atlas.view(*scope)
-        self.assertNotIn("api.py", {row["path"] for row in hidden["frames"][0]["document"]["codeGraph"]["files"]})
-        for result, node in ((first, original), (reopened, current)):
-            with self.assertRaises(W.Problem) as caught:
-                self.snippet(scope, result, node)
-            self.assertEqual(caught.exception.code, "resource_denied")
+        (path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+        for name in (".env", "ignored.py", "credentials.json", ".scratch/draft.py"):
+            item = path / name
+            item.parent.mkdir(exist_ok=True)
+            item.write_text("PRIVATE_MARKER", encoding="utf-8")
 
-    def test_other_languages_have_an_explicit_coverage_notice(self):
+        owner = self.grant_scope(thread["id"], resource["id"])
+        with patch.object(atlas, "_read_source", wraps=atlas._read_source) as reads:
+            first = self.document(owner)
+            self.assertEqual({call.args[1] for call in reads.call_args_list}, {"api.py"})
+        self.assertFalse(first["hasGit"])
+        self.assertEqual(self.files(first), {"api.py"})
+        self.assertIn("return 1", self.snippet(owner, first, "api.py#entry")["text"])
+
+        source.write_text("def entry():\n    return 2\n", encoding="utf-8")
+        with self.assertRaises(W.Problem) as caught:
+            self.snippet(owner, first, "api.py#entry")
+        self.assertEqual(caught.exception.code, "atlas_changed")
+        refreshed = self.document(owner)
+        self.assertIn("return 2", self.snippet(owner, refreshed, "api.py#entry")["text"])
+
+        (path / ".gitignore").write_text("ignored.py\napi.py\n", encoding="utf-8")
+        with self.assertRaises(W.Problem) as caught:
+            self.snippet(owner, refreshed, "api.py#entry")
+        self.assertEqual(caught.exception.code, "resource_denied")
+        self.assertNotIn("api.py", self.files(self.document(owner)))
+
+    def test_unsupported_language_does_not_show_fabricated_symbols(self):
         path, _, resource, thread = self.setup_project()
         (path / "api.py").unlink()
         (path / "main.rs").write_text("fn main() {}", encoding="utf-8")
-        view = atlas.view(*self.grant_scope(thread["id"], resource["id"]))
-        self.assertEqual(view["coverage"], "workspace-initial")
-        self.assertIn("首次打开", view["notice"])
-        self.assertIn("没有可分析的 Python、TypeScript 或 JavaScript 源码", view["notice"])
-        self.assertEqual(view["frames"][0]["document"]["codeGraph"]["nodes"], [])
+        owner = self.grant_scope(thread["id"], resource["id"])
+        view = self.document(owner)
+        self.assertFalse(view["hasGit"])
+        self.assertNotIn("main.rs", self.files(view))
+        self.assertEqual(self.document(owner, "symbols", revision=view["revision"])["nodes"], [])
 
-    def test_revocation_during_projection_and_path_substitution_reject_cached_source(self):
-        path, owner, resource, thread = self.setup_project()
+    def test_revocation_during_graph_build_and_moved_path_reject_source(self):
+        path, project, resource, thread = self.setup_project()
         (path / "api.py").write_text("def entry():\n    return True\n", encoding="utf-8")
-        scope = self.grant_scope(thread["id"], resource["id"])
-        first = atlas.view(*scope)
-        symbol = self.find(first, "api.py", "entry")
-        self.assertIn("return True", self.snippet(scope, first, symbol)["text"])
-        original_projection = atlas._projection
+        owner = self.grant_scope(thread["id"], resource["id"])
+        first = self.document(owner)
+        self.assertIn("return True", self.snippet(owner, first, "api.py#entry")["text"])
+
+        build = preview.build_graph
+        permission = ["projects", project["id"], "resources", resource["id"], "permission"]
 
         def revoke(*args, **kwargs):
-            data = original_projection(*args, **kwargs)
-            projects.route("POST", ["projects", owner["id"], "resources", resource["id"], "permission"],
-                           {"permission": "none"})
-            return data
+            graph = build(*args, **kwargs)
+            projects.route("POST", permission, {"permission": "none"})
+            return graph
 
-        with patch.object(atlas, "_projection", side_effect=revoke):
-            with self.assertRaises(W.Problem):
-                atlas.view(*scope)
-        with self.assertRaises(W.Problem):
-            self.snippet(scope, first, symbol)
-        projects.route("POST", ["projects", owner["id"], "resources", resource["id"], "permission"],
-                       {"permission": "read", "confirm": True})
-        scope = self.grant_scope(thread["id"], resource["id"])
+        with patch.object(preview, "build_graph", side_effect=revoke):
+            with self.assertRaises(W.Problem) as caught:
+                self.document(owner)
+        self.assertEqual(caught.exception.code, "resource_denied")
+        with self.assertRaises(W.Problem) as caught:
+            self.snippet(owner, first, "api.py#entry")
+        self.assertEqual(caught.exception.code, "resource_denied")
+
+        projects.route("POST", permission, {"permission": "read", "confirm": True})
+        owner = self.grant_scope(thread["id"], resource["id"])
         path.rename(path.with_name("moved"))
         with self.assertRaises(W.Problem) as caught:
-            atlas.view(*scope)
+            self.document(owner)
         self.assertEqual(caught.exception.code, "resource_moved")
 
     def test_git_base_resolves_removed_symbol_in_modified_file(self):
         path = self.setup_code()
-        scope = self.grant_scope(self.t["id"], self.r["id"])
+        owner = self.grant_scope(self.t["id"], self.r["id"])
         (path / "calc.py").write_text("def replacement():\n    return 2\n", encoding="utf-8")
-        view = atlas.view(*scope)
-        self.assertEqual(view["coverage"], "workspace-git")
-        original = self.find(view, "calc.py", "add")
-        self.assertEqual(original["change"], "removed")
-        self.assertIn("return a-b", self.snippet(scope, view, original)["text"])
+        view = self.document(owner)
+        self.assertTrue(view["hasGit"])
+        current = self.document(owner, "fileSymbols", revision=view["revision"], path="calc.py")
+        self.assertIn("calc.py#replacement", {item["id"] for item in current["nodes"]})
+        original = self.snippet(owner, view, "calc.py#add")
+        self.assertTrue(original["historical"])
+        self.assertIn("return a-b", original["text"])
 
     def test_run_and_task_use_retained_bytes_after_live_edits(self):
         self.path = self.setup_code()
         W.safe_git(self.ws, ["switch", "-c", "agent/atlas-retained"])
-        first = "a-note.txt"
-        note = self.path / first
-        note.write_text("original note", encoding="utf-8")
-        note_revision = W.file_read(self.ws, first)["revision"]
-        ident = uuid.uuid4().hex
-        operation = dict(id=ident, operation="write", source=dict(actionId=ident, runId="run-a"),
-                         target=dict(relative_path=first))
-        change_history.prepare(self.t["id"], self.r, self.ws, operation)
-        note.write_text("new note", encoding="utf-8")
-        change_history.finish(self.t["id"], ident, self.ws, verified=[
-            dict(path=first, before=note_revision, after=W.digest(b"new note"))])
         row = self.write("def add(a,b):\n    return a+b\n")
         self.assertEqual(row["state"], "observed")
         (self.path / "calc.py").write_text("def other():\n    return 99\n", encoding="utf-8")
-        scope = self.grant_scope(self.t["id"], self.r["id"])
-        for kind, run in (("run", "run-a"), ("task", None)):
-            with self.subTest(kind=kind):
-                retained = atlas.view(*scope, scope=kind, run_id=run)
-                self.assertEqual(retained["coverage"], "retained")
-                self.assertEqual(retained["range"]["paths"], ["", "calc.py"])
-                self.assertIn("return a+b", self.snippet(
-                    scope, retained, self.find(retained, "calc.py", "add"))["text"])
+        owner = self.grant_scope(self.t["id"], self.r["id"])
+        for scope in ("run:run-a", "task"):
+            with self.subTest(scope=scope):
+                view = self.document(owner, scope=scope)
+                source = self.snippet(owner, view, "calc.py#add")
+                self.assertTrue(source["historical"])
+                self.assertIn("return a+b", source["text"])
+                self.assertNotIn("return 99", source["text"])
         self.grant(permission="none")
-        with self.assertRaises(W.Problem):
-            atlas.view(*scope, scope="run", run_id="run-a")
+        with self.assertRaises(W.Problem) as caught:
+            self.document(owner, scope="run:run-a")
+        self.assertEqual(caught.exception.code, "resource_denied")
 
     @unittest.skipUnless(os.name == "nt", "Windows transaction View")
-    def test_staged_snapshot_has_its_own_bytes_and_does_not_replace_live_index(self):
+    def test_staged_source_has_exact_bytes_and_does_not_replace_the_live_graph(self):
         path, _, resource, thread = self.setup_project()
         (path / "api.py").write_text("def old():\n    return True\n", encoding="utf-8")
-        scope = self.grant_scope(thread["id"], resource["id"])
-        authority = atlas.authority(*scope)
-        live = atlas.current_snapshot(authority)
+        owner = self.grant_scope(thread["id"], resource["id"])
         stage = project_transaction.View.create(self.root / "stages", path, ["atlas-test"])
         self.addCleanup(stage.discard)
         stage.remove("api.py")
         staged_bytes = b"def candidate():\n    return False\n"
         stage.replace("new.py", staged_bytes)
-        staged = atlas.current_snapshot(authority, project_view=stage)
-        self.assertNotIn("api.py", staged.files)
-        self.assertEqual(staged.files["new.py"], sha256(staged_bytes).hexdigest())
+
         self.assertEqual(atlas.read_project_bytes(path, "new.py", project_view=stage), staged_bytes)
-        self.assertEqual(atlas.current_snapshot(authority).revision, live.revision)
+        view = self.document(owner)
+        self.assertEqual(self.files(view), {"api.py"})
+        self.assertIn("return True", self.snippet(owner, view, "api.py#old")["text"])
         self.assertFalse((path / "new.py").exists())
 
-    def test_junction_is_not_walked_and_a_boundary_naming_it_fails_closed(self):
+    def test_junction_is_not_walked_and_linked_boundary_fails(self):
         path, _, resource, thread = self.setup_project()
         outside = self.root / "external"
         outside.mkdir()
@@ -225,12 +184,11 @@ class NativeAtlasIndexTests(ConversationFixture, unittest.TestCase):
         else:
             link.symlink_to(outside, target_is_directory=True)
             self.addCleanup(link.unlink)
-        scope = self.grant_scope(thread["id"], resource["id"])
-        graph = atlas.view(*scope)["frames"][0]["document"]["codeGraph"]
-        self.assertNotIn("linked/outside.py", {row["path"] for row in graph["files"]})
+        owner = self.grant_scope(thread["id"], resource["id"])
+        self.assertNotIn("linked/outside.py", self.files(self.document(owner)))
         (path / "atlas.boundaries.json").write_text('{"modules":{"bad":["linked"]}}', encoding="utf-8")
         with self.assertRaises(W.Problem) as caught:
-            atlas.view(*scope)
+            self.document(owner)
         self.assertEqual(caught.exception.code, "atlas_source_invalid")
 
     def test_typescript_facts_use_the_trusted_host_compiler_or_report_absence(self):
@@ -238,15 +196,21 @@ class NativeAtlasIndexTests(ConversationFixture, unittest.TestCase):
         (path / "entry.ts").write_text(
             "export function call(): number { return helper(); }\nfunction helper(): number { return 1; }\n",
             encoding="utf-8")
-        scope = self.grant_scope(thread["id"], resource["id"])
+        owner = self.grant_scope(thread["id"], resource["id"])
         original = atlas._host_runtime()
         with patch.object(atlas, "_host_runtime", return_value=()):
-            reduced = atlas.view(*scope)
+            reduced = self.document(owner)
         self.assertIn("编译器不可用", reduced["notice"])
-        self.assertNotIn("entry.ts", {row["path"] for row in reduced["frames"][0]["document"]["codeGraph"]["files"]})
+        self.assertNotIn("entry.ts", self.files(reduced))
         if not original:
             self.skipTest("Host TypeScript compiler not configured for the real compiler case")
-        real = atlas.view(*scope)
-        graph = real["frames"][0]["document"]["codeGraph"]
-        self.assertTrue(any(edge["path"] == "entry.ts" and edge["kind"] == "call" for edge in graph["edges"]))
+        real = self.document(owner)
+        self.assertIn("entry.ts", self.files(real))
+        symbols = self.document(owner, "symbols", revision=real["revision"])
+        self.assertTrue(any(edge["source"] == "entry.ts#call" and edge["target"] == "entry.ts#helper"
+                            for edge in symbols["internalEdges"]))
         self.assertNotIn("编译器不可用", real["notice"])
+
+
+if __name__ == "__main__":
+    unittest.main()

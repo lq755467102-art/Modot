@@ -8,12 +8,25 @@ from .model_catalog import model_source
 
 _EFFORTS = frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
 _LIMIT_FIELDS = ("totalContextTokens", "maxInputTokens", "maxOutputTokens")
+_DISCOVERY_FAMILIES = frozenset((
+    "deepseek",
+    "grok",
+    "gemini",
+    "mistral",
+    "openrouter",
+    "groq",
+    "together",
+    "fireworks",
+    "siliconflow",
+    "ollama",
+    "lmstudio",
+))
 
 
 def family(base_url):
     source = model_source(base_url) or {}
     kind = source.get("id")
-    if kind in ("deepseek", "grok"):
+    if kind in _DISCOVERY_FAMILIES:
         return kind
     # The documented regional xAI endpoint has its own model availability.
     try:
@@ -36,6 +49,16 @@ def binding(route):
 def _limits(values):
     return {name: value for name, value in values.items()
             if type(value) is int and 0 < value <= 2**53 - 1}
+
+
+def _pick_int(mapping, *keys):
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        value = mapping.get(key)
+        if type(value) is int and 0 < value <= 2**53 - 1:
+            return value
+    return None
 
 
 def _reasoning(values, default):
@@ -62,7 +85,7 @@ def public(value):
 
 def from_model(kind, item):
     """Each total, input and output limit retains its endpoint-defined semantics."""
-    if kind not in ("deepseek", "grok") or not isinstance(item, dict):
+    if kind not in _DISCOVERY_FAMILIES or not isinstance(item, dict):
         return {}
     if kind == "deepseek":
         effort = item.get("effort")
@@ -72,13 +95,36 @@ def from_model(kind, item):
             # DeepSeek Chat Completions supports a separate switch for disabling thinking.
             reasoning["reasoningEfforts"].insert(0, "none")
         context = item.get("context_window")
-    else:
+        max_input = item.get("max_input_tokens")
+        max_output = item.get("max_output_tokens")
+    elif kind == "grok":
         effort = item.get("capabilities")
         effort = effort if isinstance(effort, dict) else {}
         reasoning = _reasoning(effort.get("reasoning_effort"), effort.get("default_reasoning_effort"))
-        context = item.get("context_length")
-    limits = _limits(dict(totalContextTokens=context, maxInputTokens=item.get("max_input_tokens"),
-                          maxOutputTokens=item.get("max_output_tokens")))
+        context = _pick_int(item, "context_length", "context_window")
+        max_input = _pick_int(item, "max_input_tokens", "max_prompt_length")
+        max_output = _pick_int(item, "max_output_tokens", "max_completion_tokens")
+    else:
+        reasoning = {}
+        top = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+        nested = item.get("limits") if isinstance(item.get("limits"), dict) else {}
+        context = (
+            _pick_int(item, "context_window", "context_length", "max_context_length",
+                      "max_context_tokens", "max_model_len")
+            or _pick_int(top, "context_length", "context_window")
+            or _pick_int(nested, "context_window", "context_length", "context")
+        )
+        max_input = (
+            _pick_int(item, "max_input_tokens", "inputTokenLimit", "input_token_limit", "max_prompt_tokens")
+            or _pick_int(nested, "max_input_tokens", "input")
+        )
+        max_output = (
+            _pick_int(item, "max_output_tokens", "max_completion_tokens", "outputTokenLimit", "output_token_limit")
+            or _pick_int(top, "max_completion_tokens", "max_output_tokens")
+            or _pick_int(nested, "max_output_tokens", "output")
+        )
+    limits = _limits(dict(totalContextTokens=context, maxInputTokens=max_input,
+                          maxOutputTokens=max_output))
     return {"source": "endpoint", **limits, **reasoning} if limits or reasoning else {}
 
 
@@ -88,7 +134,17 @@ def find_model(items, model):
         if row.get("id") == model:
             return row
     matches = [row for row in rows if isinstance(row.get("aliases"), list) and model in row["aliases"]]
-    return matches[0] if len(matches) == 1 else {}
+    if len(matches) == 1:
+        return matches[0]
+    for row in rows:
+        if row.get("name") == model:
+            return row
+    if isinstance(model, str) and model:
+        alternate = model[7:] if model.startswith("models/") else "models/" + model
+        prefixed = [row for row in rows if row.get("id") == alternate or row.get("name") == alternate]
+        if len(prefixed) == 1:
+            return prefixed[0]
+    return {}
 
 
 def selection(record):

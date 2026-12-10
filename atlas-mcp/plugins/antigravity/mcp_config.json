@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "atlas": {
+      "command": "python3",
+      "args": [
+        "-E",
+        "-B",
+        "-s",
+        "${PLUGIN_ROOT}/source/atlas-mcp/run_atlas.py",
+        "--project",
+        "${PLUGIN_ROOT}/source/atlas-mcp/example",
+        "--max-files",
+        "100",
+        "--max-file-bytes",
+        "1048576",
+        "--mcp-app",
+        "antigravity"
+      ],
+      "enabledTools": [
+        "atlas_show_graph",
+        "atlas_annotate",
+        "atlas_pin_baseline",
+        "atlas_record_turn",
+        "atlas_read_graph",
+        "atlas_read_graph_page",
+        "atlas_select_scope",
+        "atlas_refresh_graph",
+        "atlas_poll_job",
+        "atlas_list_shared_projects",
+        "atlas_open_shared_project",
+        "atlas_read_shared_project_page",
+        "atlas_search_shared_project"
+      ]
+    }
+  }
+}

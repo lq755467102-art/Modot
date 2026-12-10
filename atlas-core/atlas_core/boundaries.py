@@ -1,6 +1,7 @@
 """File scope and project rule loading shared by all Atlas hosts."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import ntpath
 import os
@@ -85,21 +86,26 @@ def project_root(value):
 
 def checked_path(root, relative, *, missing_ok=False):
     """Check each path component before reaching a file or directory."""
+    return _checked_path(root, relative, missing_ok)[0]
+
+
+def _checked_path(root, relative, missing_ok=False):
     parts = project_path_parts(relative)
     current = root
+    info = None
     for index, part in enumerate(parts):
         current = current / part
         try:
             info = current.lstat()
         except FileNotFoundError:
             if missing_ok:
-                return current.joinpath(*parts[index + 1:])
+                return current.joinpath(*parts[index + 1:]), None
             raise
         if is_link(info):
             raise BoundaryError(f"Linked paths are outside the Atlas scan policy: {relative}")
     if not current.resolve(strict=True).is_relative_to(root):
         raise BoundaryError(f"Path escapes the project root: {relative}")
-    return current
+    return current, info
 
 
 def _stamp(info):
@@ -108,24 +114,42 @@ def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp
 
 
+@dataclass(frozen=True)
+class _CheckedSource:
+    root: Path
+    relative: str
+    path: Path
+    info: os.stat_result
+
+    @contextmanager
+    def open(self):
+        expected = _stamp(self.info)
+        with self.path.open("rb") as handle:
+            try:
+                if _stamp(os.fstat(handle.fileno())) != expected:
+                    raise BoundaryError(f"File identity changed: {self.relative}")
+                yield handle
+            finally:
+                if (_stamp(os.fstat(handle.fileno())) != expected
+                        or _stamp(_checked_path(self.root, self.relative)[1]) != expected):
+                    raise BoundaryError(f"File identity changed: {self.relative}")
+
+
+def checked_source(root, relative):
+    """Inspect a regular source and retain the identity required when reading it."""
+    if is_excluded(relative):
+        raise BoundaryError(f"Excluded from Atlas scan: {relative}")
+    path, info = _checked_path(root, relative)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        raise BoundaryError(f"Expected a regular file: {relative}")
+    return _CheckedSource(root, relative, path, info)
+
+
 @contextmanager
 def open_source(root, relative):
     """Open one regular allowed file and bind the contents to its file identity."""
-    if is_excluded(relative):
-        raise BoundaryError(f"Excluded from Atlas scan: {relative}")
-    path = checked_path(root, relative)
-    expected = path.lstat()
-    if is_link(expected) or not stat.S_ISREG(expected.st_mode):
-        raise BoundaryError(f"Expected a regular file: {relative}")
-    with path.open("rb") as handle:
-        try:
-            if _stamp(os.fstat(handle.fileno())) != _stamp(expected):
-                raise BoundaryError(f"File identity changed: {relative}")
-            yield handle
-        finally:
-            if (_stamp(os.fstat(handle.fileno())) != _stamp(expected)
-                    or _stamp(checked_path(root, relative).lstat()) != _stamp(expected)):
-                raise BoundaryError(f"File identity changed: {relative}")
+    with checked_source(root, relative).open() as handle:
+        yield handle
 
 
 def _unique_object(pairs):

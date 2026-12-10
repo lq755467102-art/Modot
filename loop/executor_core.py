@@ -183,10 +183,9 @@ class ExecutorCore:
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
         if has_checkout:
-            from . import project_work
-            from .atlas_observations import install as install_atlas
+            from . import atlas_annotations, project_work
 
-            install_atlas(self.session, self.root, registry)
+            atlas_annotations.install(self.session, self.root, registry)
 
             registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录和临时产物。'
                 '终端用 MODOT_TASK_OUTPUT 访问当前项目的临时产物；用户也可在「草稿与产物」中打开和管理。',
@@ -336,8 +335,10 @@ class ExecutorCore:
         }
         if getattr(self.session, 'continuous_delegation', False):
             groups.pop('subtasks')
-        if 'record_atlas_observation' in advertised:
-            groups['workspace'].add('record_atlas_observation')
+        groups['workspace'].update(advertised & {
+            'atlas_annotate', 'atlas_annotation_plan', 'atlas_pin_baseline',
+            'atlas_record_turn',
+        })
         applications = advertised & {'start_application', 'inspect_application', 'stop_application'}
         application_hint = ''
         if applications:
@@ -407,7 +408,7 @@ class ExecutorCore:
         worker_hint = '/可委派任务核心与子 Agent' if 'inspect_worker_plugins' in advertised else ''
         skill_hint = 'skills=查询本轮可用技能；' if local_skills else ''
         imagine_hint = '/Grok Imagine 图片和后台视频生成' if 'generate_image' in advertised else ''
-        atlas_hint = '/保存 Atlas 语义绑定和业务步骤' if 'record_atlas_observation' in advertised else ''
+        atlas_hint = '/查看和保存 Atlas 白话、封存基线与记录改动轮次' if 'atlas_annotate' in advertised else ''
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'

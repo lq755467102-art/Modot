@@ -194,7 +194,7 @@ def _plain_files(root: Path):
             yield Path(dirpath, fn).relative_to(root)
 
 
-def _project_files(root: Path):
+def _project_files(root: Path, *, overlap_git=False):
     in_repo = any((p / ".git").exists() for p in (root, *root.parents))
     if not in_repo:
         paths = list(_plain_files(root))
@@ -214,8 +214,18 @@ def _project_files(root: Path):
                               creationflags=0x08000000 if os.name == "nt" else 0).stdout
     listing = ["ls-files", "-z", "--exclude-standard"]
     if in_repo:
-        files = git(listing + ["--cached", "--others", "--", "."]).split(b"\0")
-        ignored_tracked = set(git(listing + ["--cached", "--ignored", "--", "."]).split(b"\0"))
+        visible = listing + ["--cached", "--others", "--", "."]
+        ignored = listing + ["--cached", "--ignored", "--", "."]
+        if overlap_git:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                ignored_files = workers.submit(git, ignored)
+                files = git(visible).split(b"\0")
+                ignored_tracked = set(ignored_files.result().split(b"\0"))
+        else:
+            files = git(visible).split(b"\0")
+            ignored_tracked = set(git(ignored).split(b"\0"))
         return (Path(os.fsdecode(p)) for p in files if p and p not in ignored_tracked)
     # Use Git's own nested ignore/negation semantics without changing a plain project.
     with tempfile.TemporaryDirectory(prefix="modot-index-rules-") as metadata:

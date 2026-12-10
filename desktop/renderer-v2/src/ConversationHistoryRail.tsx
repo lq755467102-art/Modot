@@ -5,6 +5,7 @@ import {useEffect, useRef, useState, type ReactNode, type RefObject} from "react
 import {useQuery} from "@tanstack/react-query";
 import {api, queryString} from "./client";
 import {RetainedDialog} from "./RetainedDialog";
+import {UiIcon} from "./UiIcon";
 
 // 后端 `progress.py` 提供轮次摘要。
 // `started` 是 Unix 秒，`offset` 和 `before` 是跳转原对话消息所需的历史位置。
@@ -101,13 +102,13 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
   }
   return <div className="history-rail" ref={track} onPointerLeave={()=>setHover(undefined)} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setHover(undefined);}}>
     <nav aria-label="对话历史轮次" className="history-rail-marks" onFocus={()=>{focusedRail.current=true;}} onBlur={e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))focusedRail.current=false;}}>
-      {!!next&&<button className="history-rail-control" aria-label="加载更早轮次" title="加载更早轮次" disabled={loading} onClick={loadOlder}>···</button>}
+      {!!next&&<button className="history-rail-control" aria-label="加载更早轮次" title="加载更早轮次" disabled={loading} onClick={loadOlder}><UiIcon name="more" size="sm"/></button>}
       <div className="history-rail-scroll" ref={list} onScroll={()=>setHover(undefined)}>{rounds.map(round=><button key={round.id} type="button" className="history-rail-mark" data-active={round.active||undefined}
         aria-current={current===round.id?"true":undefined} aria-label={`${time(round.started)} ${round.goal}`}
         onPointerEnter={e=>preview(round,e.currentTarget)} onFocus={e=>preview(round,e.currentTarget)} onClick={()=>{setHover(undefined);onJump(round);}}><i aria-hidden="true"/></button>)}</div>
-      {rounds.length>0&&<button className="history-rail-control" aria-label="回到最新轮次" title="回到最新轮次" onClick={onLatest}>↓</button>}
-      {rounds.length>0&&<button className="history-rail-control" aria-label="本轮角色进度" title="本轮角色进度" onClick={()=>openProgress(false)}>≡</button>}
-      {latest.error&&<button className="history-rail-control" aria-label="重试加载轮次" title="重试加载轮次" onClick={()=>latest.refetch()}>↻</button>}
+      {rounds.length>0&&<button className="history-rail-control" aria-label="回到最新轮次" title="回到最新轮次" onClick={onLatest}><UiIcon name="arrow-down" size="sm"/></button>}
+      {rounds.length>0&&<button className="history-rail-control" aria-label="本轮角色进度" title="本轮角色进度" onClick={()=>openProgress(false)}><UiIcon name="list" size="sm"/></button>}
+      {latest.error&&<button className="history-rail-control" aria-label="重试加载轮次" title="重试加载轮次" onClick={()=>latest.refetch()}><UiIcon name="reload" size="sm"/></button>}
     </nav>
     {error&&<span className="history-rail-note" role="alert">{error}</span>}
     {hover&&<div className="history-rail-preview" role="tooltip" style={{top:`clamp(0px, ${hover.y}px, max(0px, 100% - 130px))`}}>

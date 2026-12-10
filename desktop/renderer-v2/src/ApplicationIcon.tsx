@@ -60,8 +60,7 @@ export function PackageDisplayIcon({packageId, installation, theme='default', ca
 // 用户显式选图时沿用内置样式。自动模式依次尝试应用图、包缺省图和内置图标。
 export function ApplicationIcon({kind='extension',choice='auto',imageDataUrl,defaultImageDataUrl,fallbackLabel}:IconProps & {choice?:IconChoice}){
   const actual=choice==='auto'?kind:choice;
-  const paths={video:'M3 5h18v14H3zM8 5v14M16 5v14M3 10h5m8 0h5M3 14h5m8 0h5',audio:'M9 18V5l11-2v13M9 8l11-2M9 18c0 3-6 4-6 1s6-4 6-1Zm11-2c0 3-6 4-6 1s6-4 6-1Z',document:'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6',tool:'m4 20 7-7M14 3a6 6 0 0 0-5 8l-7 7 4 4 7-7a6 6 0 0 0 8-7l-4 4-5-5 4-4Z'};
-  const fallback=actual==='extension'||actual==='code'||actual==='image'?<UiIcon name={actual==='extension'?'extensions':actual}/>:<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[actual]}/></svg>;
+  const fallback=<UiIcon name={actual==='extension'?'extensions':actual} size="xl"/>;
   const defaultIcon = <><span className="application-icon" data-icon-kind={actual} aria-hidden="true">{fallback}</span>{fallbackLabel && <small>{fallbackLabel}</small>}</>;
   if (choice !== 'auto') return defaultIcon;
   const commonImage = supportedImage(defaultImageDataUrl)

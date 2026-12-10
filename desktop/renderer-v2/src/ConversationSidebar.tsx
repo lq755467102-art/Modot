@@ -3,6 +3,7 @@
 import { useUiLanguage } from "./UiLanguage";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { UiIcon } from "./UiIcon";
+import { useToast } from "./ui";
 import type { Conversation, Project } from "./generated";
 import { api, loadJSON, queryString, saveJSON } from "./client";
 import { groupSidebarConversations, sidebarConversationsInScope } from "./conversationSidebarGroups";
@@ -68,11 +69,13 @@ export function ConversationSidebar({
   conversationActive?: boolean;
 }) {
   const { t, locale } = useUiLanguage();
+  const { toast } = useToast();
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchProject, setSearchProject] = useState<string | null>(null);
   const [scope, setScope] = useState<SidebarScope>("all");
   const [archived, setArchived] = useState(false);
+  const [onlyActive, setOnlyActive] = useState(false);
   const [removedOpen, setRemovedOpen] = useState(false);
   const [restoringProject, setRestoringProject] = useState("");
   const [restoreError, setRestoreError] = useState("");
@@ -103,19 +106,34 @@ export function ConversationSidebar({
   const activeScope = searchProject === null ? scope : "project";
   const groups = useMemo(() => groupSidebarConversations(threads, [...projects, ...removedProjects]), [threads, projects, removedProjects]);
   const scoped = useMemo(() => {
-    const ordinary = activeScope === "project" ? [] : sidebarConversationsInScope(groups.ordinary, archived, query);
+    const isLiveThread = (thread: Conversation) => {
+      const state = threadStatus(thread)?.state;
+      return state === "running" || state === "waiting";
+    };
+    const filterActive = (rows: Conversation[]) => (onlyActive && !archived ? rows.filter(isLiveThread) : rows);
+    const ordinary = activeScope === "project" ? [] : filterActive(sidebarConversationsInScope(groups.ordinary, archived, query));
     const projectSections = activeScope === "ordinary" ? [] : groups.projects
       .filter(project => searchProject === null || project.id === searchProject)
-      .map(project => ({ ...project, matches: sidebarConversationsInScope(project.rows, archived, query, project.name) }))
-      .filter(project => project.matches.length || (!archived && !query && project.known) || project.id === searchProject);
+      .map(project => ({ ...project, matches: filterActive(sidebarConversationsInScope(project.rows, archived, query, project.name)) }))
+      .filter(project => {
+        if (project.id === searchProject) return true;
+        if (project.matches.length > 0) return true;
+        // 仅在日常非归档视图下保留“刚建好、尚无会话”的活跃项目；如果名下会话已全部归档，不再出现在活跃项目栏。
+        if (!archived && !onlyActive && !query && project.known && !project.removed && project.rows.length === 0) return true;
+        // 已移除项目仅在归档视图或显式搜索时出现，避免日常项目栏出现已移除/归档项目。
+        if (project.removed && (archived || !!query) && project.known) return true;
+        return false;
+      });
     return { ordinary, projectSections };
-  }, [activeScope, archived, groups, query, searchProject]);
-  const limitOrdinary = scope === "all" && !archived && !query && !ordinaryExpanded;
+  }, [activeScope, archived, onlyActive, groups, query, searchProject]);
+  const limitOrdinary = scope === "all" && !archived && !onlyActive && !query && !ordinaryExpanded;
   const visibleOrdinary = limitOrdinary ? scoped.ordinary.filter((thread, index) => index < 6 || thread.id === selected) : scoped.ordinary;
   const listedProjects = scoped.projectSections.filter(project => !project.removed);
-  const removedSections = scoped.projectSections.filter(project => project.removed);
+  const removedSections = (archived || !!query || searchProject !== null)
+    ? scoped.projectSections.filter(project => project.removed)
+    : [];
   const matchingRemoved = !!query || removedSections.some(project => project.id === searchProject);
-  const showRemoved = removedOpen || matchingRemoved;
+  const showRemoved = removedOpen || matchingRemoved || archived;
   const matchCount = scoped.ordinary.length + scoped.projectSections.reduce(
     (count, project) => count + (!project.removed || showRemoved ? project.matches.length : 0), 0);
   const searchedProject = groups.projects.find(project => project.id === searchProject);
@@ -292,12 +310,43 @@ export function ConversationSidebar({
     const adjacent = [row?.nextElementSibling, row?.previousElementSibling]
       .map(element => element?.getAttribute("data-conversation-id"))
       .filter((id): id is string => !!id);
+    const wasSelected = thread.id === currentSelection.current;
     setBusy(old => ({ ...old, [thread.id]: true }));
     try {
       await api("/api/v2/conversations/threads/" + queryString(thread.id) + (archive ? "/archive" : "/organization"),
         archive ? patch : { ...patch, expectedRevision: thread.organizationRevision || 1 });
       await onChanged();
       setErrors(old => ({ ...old, [thread.id]: "" }));
+      if (archive && patch.archived === true) {
+        const threadTitle = thread.title || t("未命名会话");
+        toast({
+          id: `archive:${thread.id}`,
+          title: t("已归档「{title}」", { title: threadTitle }),
+          tone: "info",
+          durationMs: 5000,
+          action: {
+            label: t("撤销"),
+            onClick: async () => {
+              await api("/api/v2/conversations/threads/" + queryString(thread.id) + "/archive", { archived: false });
+              await onChanged();
+              if (wasSelected) onSelect(thread.id);
+              toast({ title: t("已恢复「{title}」", { title: threadTitle }), tone: "success", durationMs: 2600 });
+            },
+          },
+        });
+      } else if (archive && patch.archived === false) {
+        toast({
+          id: `restore:${thread.id}`,
+          title: t("已恢复「{title}」", { title: thread.title || t("未命名会话") }),
+          tone: "success",
+          durationMs: 2600,
+        });
+      }
+      // 归档当前正在查看的会话后，自动切回 Home / 新聊天引导页，避免停留在已禁用的归档页。
+      if (archive && patch.archived === true && wasSelected) {
+        onStartNewChat(null);
+        return;
+      }
       focusAfterRender(() => {
         if (document.activeElement !== trigger && document.activeElement !== document.body) return;
         return visibleElement(rowSelector(thread.id) + " summary")
@@ -366,19 +415,21 @@ export function ConversationSidebar({
       {statusId && <span id={statusId} hidden>{status}</span>}
       {!thread.subtaskOf && <details className="conversation-menu" name="conversation-sidebar-menus">
         <summary className="sidebar-quiet-action" aria-label={t("管理会话 {name}",{name:thread.title})} title={t("管理会话")}><UiIcon name="more"/></summary>
-        <button type="button" disabled={busy[thread.id]} onClick={event => void change(thread, { pinned: !thread.pinned }, event.currentTarget)}>
-          {thread.pinned ? t("取消置顶") : t("置顶")}
-        </button>
-        <button type="button" disabled={busy[thread.id]} onClick={event => { closeMenu(event.currentTarget.closest("details"), false); beginRename(thread); }}>
-          {t("重命名")}
-        </button>
-        {!archivedThread&&!thread.readonlyEvidence&&<button type="button" disabled={busy[thread.id]||scopeBusy}
-          onClick={e=>void fork(thread,e.currentTarget)}>{t("从此会话分支")}</button>}
-        <button type="button" disabled={busy[thread.id] || !!thread.runtime?.active}
-          onClick={event => void change(thread, { archived: !archivedThread }, event.currentTarget, true)}
-          title="归档保留历史和草稿；运行中不可归档，已有子任务和调试按原生命周期结束">
-          {archivedThread ? t("恢复对话") : t("归档")}
-        </button>
+        <div className="sidebar-list-actions">
+          <button type="button" disabled={busy[thread.id]} onClick={event => void change(thread, { pinned: !thread.pinned }, event.currentTarget)}>
+            {thread.pinned ? t("取消置顶") : t("置顶")}
+          </button>
+          <button type="button" disabled={busy[thread.id]} onClick={event => { closeMenu(event.currentTarget.closest("details"), false); beginRename(thread); }}>
+            {t("重命名")}
+          </button>
+          {!archivedThread&&!thread.readonlyEvidence&&<button type="button" disabled={busy[thread.id]||scopeBusy}
+            onClick={e=>void fork(thread,e.currentTarget)}>{t("从此会话分支")}</button>}
+          <button type="button" disabled={busy[thread.id] || !!thread.runtime?.active}
+            onClick={event => void change(thread, { archived: !archivedThread }, event.currentTarget, true)}
+            title="归档保留历史和草稿；运行中不可归档，已有子任务和调试按原生命周期结束">
+            {archivedThread ? t("恢复对话") : t("归档")}
+          </button>
+        </div>
       </details>}
       {editing?.id === thread.id && <form className="conversation-rename" aria-label={t("重命名会话")}
         onSubmit={event => { event.preventDefault(); const draft = renameDraft.current; if (draft && !renameComposing.current) void saveRename(draft); }}
@@ -422,6 +473,19 @@ export function ConversationSidebar({
             {hasWaiting && <StatusDot state="waiting" text={t("项目内有会话待回应")}/>}
           </button>
         </h3>
+        {!archived && project.known && !project.removed && (
+          <button
+            type="button"
+            className="sidebar-icon sidebar-quiet-action sidebar-project-quick-new"
+            aria-label={t("在项目 {name} 新建聊天", {name: project.label})}
+            title={newChatBlockedReason || t("打开预选此项目的新聊天设置")}
+            disabled={!!newChatBlockedReason}
+            aria-describedby={newChatDescription}
+            onClick={() => onStartNewChat(project.id)}
+          >
+            <UiIcon name="plus" size="sm" />
+          </button>
+        )}
         <details className="sidebar-project-menu" name="conversation-sidebar-menus">
           <summary className="sidebar-quiet-action" aria-label={t("项目操作 {name}", {name: project.label})} title={t("项目操作")}><UiIcon name="more"/></summary>
           <div className="sidebar-list-actions">
@@ -460,7 +524,7 @@ export function ConversationSidebar({
     <header className="sidebar-controls">
       <div className="sidebar-header">
         <strong className="sidebar-brand">Modot</strong>
-        <button ref={searchButton} type="button" className="sidebar-icon sidebar-quiet-action" title={t("搜索会话")} aria-label={t("搜索会话")}
+        <button ref={searchButton} type="button" className="sidebar-icon" title={t("搜索会话")} aria-label={t("搜索会话")}
           aria-expanded={searchOpen && !searchProject} aria-controls={searchOpen ? "sidebar-search-panel" : undefined}
           onClick={event => searchOpen && !searchProject ? closeSearch() : openSearch(event.currentTarget)}><UiIcon name="search"/></button>
         <details className="sidebar-list-menu" ref={listMenu} name="conversation-sidebar-menus">
@@ -469,6 +533,7 @@ export function ConversationSidebar({
             <button type="button" onClick={locateCurrent} disabled={!current}>{t("定位当前会话")}</button>
             <button type="button" className="archive-filter" aria-pressed={archived} onClick={() => {
               setArchived(!archived);
+              setOnlyActive(false);
               setSearchCollapsed(new Set());
               closeMenu(listMenu.current);
             }}>{archived ? t("返回对话") : t("显示归档")}</button>
@@ -511,6 +576,11 @@ export function ConversationSidebar({
       aria-current={conversationActive && !selected ? "page" : undefined} disabled={!!newChatBlockedReason} aria-describedby={newChatDescription} onClick={()=>onStartNewChat(null)}>
       <UiIcon name="compose"/><span>{t("新聊天")}</span>
     </button>
+    <div className="sidebar-filter-strip" role="group" aria-label={t("筛选会话状态")}>
+      <button type="button" aria-pressed={!archived && !onlyActive} onClick={() => { setArchived(false); setOnlyActive(false); setSearchCollapsed(new Set()); }}>{t("全部")}</button>
+      <button type="button" aria-pressed={!archived && onlyActive} onClick={() => { setArchived(false); setOnlyActive(true); setSearchCollapsed(new Set()); }}>{t("进行中")}</button>
+      <button type="button" aria-pressed={archived} onClick={() => { setArchived(true); setOnlyActive(false); setSearchCollapsed(new Set()); }}>{t("已归档")}</button>
+    </div>
     <p id={newChatStatusId} className="sidebar-new-chat-status" role="status">{newChatBlockedReason}</p>
     {entries}
     {onSkills && <button id="openskills" className="sitem" type="button" onClick={onSkills}>{t("装了什么")}</button>}
@@ -519,7 +589,7 @@ export function ConversationSidebar({
     {activeScope !== "ordinary" && <section className="conversation-group" data-conversation-section="projects" aria-labelledby="sidebar-projects-heading">
       <div className="sidebar-section-heading">
         <h2 id="sidebar-projects-heading" tabIndex={-1}>{t("项目")}</h2>
-        {onManageProjects && !archived && <button id="addproj" className="sidebar-icon sidebar-quiet-action" type="button" aria-label={t("新建项目")} title={t("新建项目")} disabled={scopeBusy || !!newChatBlockedReason}
+        {onManageProjects && !archived && <button id="addproj" className="sidebar-icon" type="button" aria-label={t("新建项目")} title={t("新建项目")} disabled={scopeBusy || !!newChatBlockedReason}
           onClick={onManageProjects}><UiIcon name="plus"/></button>}
       </div>
       {listedProjects.map(renderProject)}
@@ -528,13 +598,13 @@ export function ConversationSidebar({
           disabled={matchingRemoved} onClick={() => setRemovedOpen(!removedOpen)}>{t("已移除的项目")}</button>
         <div id="sidebar-removed-projects" hidden={!showRemoved}>{showRemoved && removedSections.map(renderProject)}</div>
       </div>}
-      {!listedProjects.length && !removedSections.length && <p className="sidebar-section-empty">{query ? t("没有匹配的项目会话") : t("暂无项目会话")}</p>}
+      {!listedProjects.length && !removedSections.length && <p className="sidebar-section-empty">{query ? t("没有匹配的项目会话") : onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无项目会话")}</p>}
     </section>}
     {activeScope !== "project" && <section className="conversation-group" data-conversation-section="ordinary" aria-labelledby="sidebar-ordinary-heading">
       <h2 id="sidebar-ordinary-heading" tabIndex={-1}>{t("普通会话")}</h2>
       {visibleOrdinary.length ? <ul className="sidebar-conversation-rows" id="sidebar-ordinary-rows">
         {visibleOrdinary.map(renderRow)}
-      </ul> : <p className="sidebar-section-empty">{t("暂无普通会话")}</p>}
+      </ul> : <p className="sidebar-section-empty">{onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无普通会话")}</p>}
       {scope === "all" && !archived && !query && scoped.ordinary.length > 6 &&
         <button type="button" className="sidebar-show-ordinary" aria-expanded={ordinaryExpanded} aria-controls="sidebar-ordinary-rows"
           onClick={() => setOrdinaryExpanded(!ordinaryExpanded)}>{ordinaryExpanded ? t("收起普通会话") : t("查看全部普通会话")}</button>}

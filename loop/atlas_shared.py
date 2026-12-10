@@ -1,0 +1,105 @@
+"""The Modot view of the local Atlas shared project library."""
+
+from collections import OrderedDict
+from threading import Lock
+import json
+import os
+
+from atlas_preview_core.shared_projects import SharedProjects
+
+from . import native_atlas_preview, project_workroom, projects, workbench as W
+
+
+_pages = OrderedDict()
+_pages_lock = Lock()
+
+
+def _open(project, sv):
+    if not project["available"]:
+        raise W.Problem("resource_moved", "原检出目录已移动，当前只能预览保存的图谱。", 409)
+    root = os.path.normcase(project["path"])
+    owner = projects.open_folder(project["path"], True)
+    threads = W.registry()["threads"].values()
+    candidates = sorted(
+        (row for row in threads if row.get("projectless") and row.get("projectId") == owner["id"]
+         and not any(row.get(key) for key in ("archived", "readonlyEvidence", "subtaskOf", "scheduledRun", "deletionPending"))),
+        key=lambda row: row.get("created", 0), reverse=True,
+    )
+    for row in candidates:
+        context = project_workroom.context(row["id"])
+        match = next((item for item in context["roots"] if os.path.normcase(item["path"]) == root), None)
+        if match:
+            return {"conversationId": row["id"], "resourceId": match["resourceId"],
+                    "scopeRevision": context["scopeRevision"], "path": match["path"]}
+
+    status, thread = W.conversation_route("POST", ["conversations", "threads"], {},
+                                         {"projectId": owner["id"], "title": project["name"]}, sv)
+    if status != 200:
+        raise W.Problem("atlas_open_project", "无法为共享项目打开工作间。", status)
+    context = project_workroom.context(thread["id"])
+    match = next((item for item in context["roots"] if os.path.normcase(item["path"]) == root), None)
+    if not match:
+        resource = next(item for item in owner["resources"].values() if os.path.normcase(item["path"]) == root)
+        projects.set_scope(thread["id"], {"projectId": owner["id"], "resourceIds": [resource["id"]]}, sv)
+        context = project_workroom.context(thread["id"])
+        match = next((item for item in context["roots"] if os.path.normcase(item["path"]) == root), None)
+    if not match:
+        raise W.Problem("resource_denied", "共享检出目录无法在 Modot 中打开。", 403)
+    return {"conversationId": thread["id"], "resourceId": match["resourceId"],
+            "scopeRevision": context["scopeRevision"], "path": match["path"]}
+
+
+def _preview(store, project, section):
+    key = (store.cache_root, project["id"], project["revision"])
+    with _pages_lock:
+        if key in _pages:
+            _pages.move_to_end(key)
+            return _pages[key][section]
+    package = store.read(project["id"])
+    if not package or package["project"]["revision"] != project["revision"]:
+        raise W.Problem("atlas_changed", "共享图谱已更新，请重新读取。", 409)
+    graph = native_atlas_preview._redact_graph(package["graph"])
+    symbols = graph.pop("symbols")
+    impact = graph["overview"].get("impact", {})
+    changed = impact.get("changedFileCount", 0)
+    has_git = bool(graph.get("hasGit"))
+    graph.update(
+        revision=project["revision"], projectName=project["name"], activeScope="working",
+        hasGit=has_git, canCompareMaster=False,
+        timeline=dict(activeScope="working", hasGit=has_git, canCompareMaster=False,
+                      workingChangedCount=changed, hasUnrecorded=bool(changed),
+                      latestTurnId=None, batches=[]),
+    )
+    pages = {name: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+             for name, value in (("overview", graph), ("symbols", symbols))}
+    with _pages_lock:
+        _pages[key] = pages
+        while len(_pages) > 4:
+            _pages.popitem(last=False)
+    return pages[section]
+
+
+def route(method, parts, query, body, sv, *, page_chars):
+    store = SharedProjects()
+    if not parts and method == "GET":
+        return 200, {"projects": store.list_projects(), "cachePath": str(store.cache_root)}
+    if not parts or len(parts) > 2:
+        raise W.Problem("not_found", "没有这个共享图谱接口。", 404)
+    project = store.metadata(parts[0])
+    if not project:
+        raise W.Problem("not_found", "共享项目图谱不存在。", 404)
+    if parts[1:] == ["open"] and method == "POST":
+        if body.get("confirm") is not True:
+            raise W.Problem("confirmation", "请选择要打开的共享检出目录。")
+        return 200, _open(project, sv)
+    if len(parts) == 1 and method == "GET":
+        args, offset = native_atlas_preview._page_arguments(query, {"section", "revision"})
+        section = args["section"]
+        if section not in {"overview", "symbols"}:
+            raise W.Problem("atlas_arguments", "请选择图谱总览或符号。")
+        if project["revision"] != args["revision"]:
+            raise W.Problem("atlas_changed", "共享图谱已更新，请重新读取。", 409)
+        return 200, native_atlas_preview._page(
+            _preview(store, project, section), project["revision"], section, args, offset, page_chars,
+        )
+    raise W.Problem("not_found", "没有这个共享图谱接口。", 404)

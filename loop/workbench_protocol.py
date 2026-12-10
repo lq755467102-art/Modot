@@ -1,8 +1,5 @@
 """Engineering entity contract, used to generate JSON Schema and renderer types."""
 
-import json
-from pathlib import Path
-
 SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "WorkbenchV2",
@@ -100,7 +97,7 @@ obj(
     files=array(ref("GitFile")),
 )
 obj("GitChangesPage", "git changeCount nextOffset snapshot", git=ref("GitState"),
-    changeCount=N, nextOffset={"type": ["number", "null"]}, snapshot=S)
+    changeCount=N, nextOffset={"type": ["number", "null"]}, snapshot=S, writeSnapshot=S)
 obj(
     "Capabilities",
     "files checks pty debug git",
@@ -910,39 +907,37 @@ obj('ConversationRecordPage', 'text revision nextOffset hasMore sizeBytes',
     text=S, revision=S, nextOffset=N, hasMore=B, sizeBytes=N)
 
 
-def _atlas_ref_name(name):
-    return "NativeAtlas" + name[0].upper() + name[1:]
-
-
-def _atlas_schema_value(value):
-    if isinstance(value, list):
-        return [_atlas_schema_value(item) for item in value]
-    if isinstance(value, dict):
-        return {key: "#/$defs/" + _atlas_ref_name(item.rsplit("/", 1)[-1])
-                if key == "$ref" else _atlas_schema_value(item) for key, item in value.items()}
-    return value
-
-
-# Workbench adds the session-bound transport envelope. The graph document uses
-# the same schema as standalone Atlas; rename its references to avoid clashes.
-_atlas_schema_path = (Path(__file__).resolve().parents[1] / "atlas-core" / "atlas_core" /
-                      "schemas" / "atlas.schema.json")
-_atlas_schema = json.loads(_atlas_schema_path.read_text(encoding="utf-8"))
-for _name, _schema in _atlas_schema["$defs"].items():
-    SCHEMA["$defs"][_atlas_ref_name(_name)] = _atlas_schema_value(_schema)
-SCHEMA["$defs"]["NativeAtlasDocument"] = _atlas_schema_value({
-    key: _atlas_schema[key] for key in ("type", "properties", "required", "additionalProperties")
-})
-
-obj("NativeAtlasFrame", "id label document", id=S, label=S, document=ref("NativeAtlasDocument"))
-obj("NativeAtlasRange", "id revision paths", id=S, revision=S, paths=array(S))
-obj("NativeAtlasView", "revision frames activeId coverage notice", revision=S,
-    frames=array(ref("NativeAtlasFrame")), activeId=S, coverage=S, notice=S, range=ref("NativeAtlasRange"))
+SCHEMA["$defs"]["NativeAtlasSha256"] = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 obj("NativeAtlasPage", "pageRevision offset nextOffset chunk",
     pageRevision=ref("NativeAtlasSha256"), offset={"type": "integer", "minimum": 0},
     nextOffset={"type": ["integer", "null"], "minimum": 1}, chunk=S)
-obj("NativeAtlasSource", "path startLine endLine text",
-    path=ref("NativeAtlasProjectPath"), startLine={"type": "integer", "minimum": 1},
-    endLine={"type": "integer", "minimum": 1}, text=S)
-for _name in ("NativeAtlasFrame", "NativeAtlasRange", "NativeAtlasView", "NativeAtlasPage", "NativeAtlasSource"):
+obj("NativeAtlasSource", "path startLine endLine text sha256 historical",
+    path=S, startLine={"type": "integer", "minimum": 1}, endLine={"type": "integer", "minimum": 1},
+    text=S, sha256=ref("NativeAtlasSha256"), historical=B)
+obj("NativeAtlasCheckReceipt", "stepId title status operationId evidenceRef outcome",
+    stepId=S, title=S, status={"enum": ["verified", "failed", "stale"]}, operationId=S, evidenceRef=S,
+    outcome={"enum": ["passed", "failed"]})
+obj("NativeAtlasCheckReceipts", "runId receipts", runId=S, receipts=array(ref("NativeAtlasCheckReceipt")))
+obj("NativeAtlasSearchItem", "id kind name tag sub",
+    id=S, kind={"enum": ["module", "submodule", "file", "symbol"]}, name=S, tag=S, sub=S,
+    path=S, moduleId=S, submoduleId=S)
+obj("NativeAtlasSearchResult", "results totalMatched",
+    results=array(ref("NativeAtlasSearchItem")), totalMatched={"type": "integer", "minimum": 0})
+obj("NativeAtlasBaseline", "ok revision baselineId title fileCount",
+    ok={"const": True}, revision=ref("NativeAtlasSha256"), baselineId=S, title=S,
+    fileCount={"type": "integer", "minimum": 0})
+obj("NativeAtlasSidecarStatus", "state mode revision updatedAt generation message",
+    state={"enum": ["idle", "queued", "running", "ready", "error", "unavailable"]},
+    mode={"enum": ["cold", "incremental", "targeted", None]},
+    revision={"anyOf": [ref("NativeAtlasSha256"), {"type": "null"}]},
+    updatedAt={"type": ["integer", "null"], "minimum": 0}, generation={"type": "integer", "minimum": 0},
+    message=S, partial=B)
+obj("AtlasSharedProject", "id path name branch host updatedAt revision available",
+    id=ref("NativeAtlasSha256"), path=S, name=S, branch=S, host=S, updatedAt=S,
+    revision=ref("NativeAtlasSha256"), available=B)
+obj("AtlasSharedProjects", "projects cachePath", projects=array(ref("AtlasSharedProject")), cachePath=S)
+obj("AtlasSharedOpened", "conversationId resourceId scopeRevision path",
+    conversationId=S, resourceId=S, scopeRevision=S, path=S)
+for _name in ("NativeAtlasPage", "NativeAtlasSource", "NativeAtlasCheckReceipt", "NativeAtlasCheckReceipts",
+              "NativeAtlasSearchItem", "NativeAtlasSearchResult", "NativeAtlasBaseline", "NativeAtlasSidecarStatus"):
     SCHEMA["$defs"][_name]["additionalProperties"] = False

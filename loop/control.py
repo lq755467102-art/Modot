@@ -64,17 +64,20 @@ def path(sess_dir) -> Path:
     return Path(sess_dir) / NAME
 
 
-def request_stop(sess_dir, why: str = "", after_turn: bool = False) -> Path:
+def request_stop(sess_dir, why: str = "", after_turn: bool = False, interrupt_model: bool = False) -> Path:
     """写一个停止请求。**只写不删** —— 停过这件事本身要留痕。
 
     `after_turn=True` 是「步边界暂停/插话」：当前执行步（模型调用 + 它要的工具）
-    必须完整做完，到下一执行步开始前才停；立即停只保留给底层特殊调用方。
+    必须完整做完，到下一执行步开始前才停；`interrupt_model=True` 允许在模型思考/
+    流式输出阶段立即中断以切换用户新要求，但执行工具阶段仍守步边界。
     """
     p = path(sess_dir)
     obj = {"stop": True, "at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
            "by": "outside", "why": why}
     if after_turn:
         obj["after_turn"] = True
+    if interrupt_model:
+        obj["interrupt_model"] = True
     atomic_json(p, obj)
     return p
 
@@ -147,11 +150,18 @@ class StopWatch:
         return bool(record.get("stop") and record.get("after_turn"))
 
     def immediate(self) -> bool:
-        """供模型调用和工具执行使用：步边界插话不许在这里截断工作。"""
+        """供工具执行使用：步边界插话不许在这里截断正在写入/运行的工具。"""
         if self.expired():
             return True
         record = self._snapshot()
         return bool(record.get("stop") and not record.get("after_turn"))
+
+    def interrupt_model(self) -> bool:
+        """供模型流式调用使用：除立即暂停外，也响应用户显式选择的「立即打断重审」。"""
+        if self.expired():
+            return True
+        record = self._snapshot()
+        return bool(record.get("stop") and (not record.get("after_turn") or record.get("interrupt_model")))
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline

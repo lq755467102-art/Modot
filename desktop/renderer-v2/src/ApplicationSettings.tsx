@@ -17,6 +17,7 @@ type SharedSettings = {
   reducedMotion: boolean;
   setDisplay: (value:{output:string;think:string})=>void;
   preferences: Preferences;
+  updatePreferences: (patch: Partial<Preferences>) => void;
   zoom: InterfaceZoom;
   theme: Theme;
   openSettings: () => void;
@@ -87,8 +88,9 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
   const zoom = useInterfaceZoom();
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.density = preferences.compact ? "compact" : "comfortable";
     document.documentElement.style.setProperty("--app-code-size",(preferences.codeSize??12)+"px");
-  }, [theme,preferences.codeSize]);
+  }, [theme,preferences.compact,preferences.codeSize]);
   useEffect(() => saveJSON("preferences", preferences), [preferences]);
   useLayoutEffect(()=>{
     if(!open&&restoreFocus.current){restoreFocus.current=false;if(opener.current?.isConnected)opener.current.focus({preventScroll:true});}
@@ -117,7 +119,7 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
         onPolicy={setDefaultPolicy} />
       {error && <div className="shared-settings-error" role="alert">{error}<button onClick={() => setError("")}>关闭提示</button></div>}
     </div>;
-  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,settingsPage,catalogRequest, defaultPolicy, setDefaultPolicy }}>
+  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,updatePreferences: patch => setPreferences(old => ({ ...old, ...patch })),zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,settingsPage,catalogRequest, defaultPolicy, setDefaultPolicy }}>
     {children}
   </Context.Provider>;
 }

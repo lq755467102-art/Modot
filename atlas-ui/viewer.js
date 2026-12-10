@@ -1,0 +1,5206 @@
+/* Modot Atlas v0.3.1 — Left-to-Right Spatial Schematic Canvas, Fractal Outward Containers & 1D Traceback (Zero innerHTML) */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const KIND_LABELS = {
+  behavior: "业务变化",
+  fix: "问题修复",
+  architecture: "架构演进",
+};
+
+const SCALE_LABELS = {
+  local: "版内变更",
+  cross_module: "多板块变更",
+  architectural: "架构变更",
+};
+
+const LINK_LABELS = {
+  direct: "实测调用",
+  indirect: "文件依赖",
+  semantic: "逻辑衔接",
+};
+
+const LAYER_TITLES = {
+  "4d": "功能层",
+  "3d": "结构层",
+  "2d": "代码层",
+  "1d": "函数层",
+};
+
+const ENGLISH_LAYER_TITLES = {
+  "4d": "functional layer",
+  "3d": "structural layer",
+  "2d": "code layer",
+  "1d": "function layer",
+};
+
+const SYM_KIND_ZH = {
+  function: "函数",
+  method: "方法",
+  class: "类",
+  variable: "变量",
+  constant: "常量",
+  component: "组件",
+  interface: "接口",
+  type: "类型",
+  enum: "枚举",
+};
+
+const EP_KIND_ZH = {
+  http: "接口入口",
+  cli: "命令入口",
+  mcp: "MCP 工具",
+  ui: "界面入口",
+  script: "脚本入口",
+  ipc: "进程通信",
+  rpc: "远程调用",
+  event: "事件入口",
+};
+
+const EFFECT_ZH = {
+  file_read: "读文件",
+  file_write: "写文件",
+  network: "网络通信",
+  subprocess: "调用子进程",
+  env: "读环境变量",
+  db: "数据库操作",
+  fs: "文件操作",
+  shell: "执行命令",
+};
+
+function shortPill(text, maxLen = 12) {
+  const clean = String(text || "").trim();
+  if (!clean) return "";
+  return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + "…";
+}
+
+function symKindLabel(kind) {
+  return SYM_KIND_ZH[kind] || kind || "符号";
+}
+
+function describe1DSymbol(sym, extInCount, extOutCount, intOutCount) {
+  if (sym.summary) return sym.summary;
+  if (sym.doc) return sym.doc;
+  const parts = [];
+  if (sym.entrypoint) {
+    const epTag = EP_KIND_ZH[String(sym.entrypoint.kind || "").toLowerCase()] || String(sym.entrypoint.kind || "").toUpperCase();
+    parts.push(`${epTag} ${sym.entrypoint.name || ""}`.trim());
+  }
+  if (sym.effects?.length) {
+    parts.push(`涉及${sym.effects.slice(0, 2).map(e => EFFECT_ZH[e] || e).join("、")}`);
+  }
+  if (extInCount > 0) parts.push(`被 ${extInCount} 处外部调用`);
+  if (extOutCount > 0) parts.push(`调外部 ${extOutCount} 处`);
+  if (intOutCount > 0 && parts.length < 2) parts.push(`调本文件 ${intOutCount} 处`);
+  if (!parts.length) {
+    const kindText = sym.kind === "variable" ? "常量/变量" : symKindLabel(sym.kind);
+    return sym.exported ? `对外公开${kindText}` : `文件内部${kindText}`;
+  }
+  return parts.join(" · ");
+}
+
+function renderSourceBadge(doc, source, stale = false) {
+  if (source === "ai") {
+    return h(doc, "span", { class: stale ? "av-badge-stale" : "av-badge-ai", text: stale ? "AI 注释待更新" : "AI 语义标注" });
+  }
+  if (source === "doc" || source === "config") {
+    return h(doc, "span", { class: "av-badge-doc", title: "提取自源码文档注释或 README，可点击上方补全按钮生成中文语义摘要", text: "源自文档" });
+  }
+  return h(doc, "span", { class: "av-badge-facts", title: "由静态代码结构自动推导，可点「补全本层」或「全仓四层补全」生成深度解读", text: "静态摘要" });
+}
+
+function h(doc, tag, attrs, ...children) {
+  const node = doc.createElement(tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null || val === false) continue;
+      if (key === "class") node.className = val;
+      else if (key === "text") node.textContent = String(val);
+      else if (key === "dataset") {
+        for (const [dk, dv] of Object.entries(val)) {
+          if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+        }
+      } else if (key.startsWith("on") && typeof val === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), val);
+      } else if (key === "disabled" || key === "selected" || key === "open") {
+        node[key] = Boolean(val);
+      } else {
+        node.setAttribute(key, val === true ? "" : String(val));
+      }
+    }
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(typeof child === "string" || typeof child === "number" ? doc.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+function svgEl(doc, tag, attrs) {
+  const node = doc.createElementNS(SVG_NS, tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+  }
+  return node;
+}
+
+function clearNode(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function basename(path) {
+  if (!path) return "";
+  const idx = path.lastIndexOf("/");
+  return idx >= 0 ? path.slice(idx + 1) : path;
+}
+
+function changeLabel(change) {
+  if (change === "added") return "新增";
+  if (change === "modified") return "改动";
+  if (change === "removed") return "已退役";
+  return "";
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function renderDiffLines(doc, text) {
+  const pre = h(doc, "pre", { class: "av-code-box" });
+  const lines = String(text || "").split(/\r?\n/);
+  for (const line of lines) {
+    let cls = "av-diff-line";
+    if (line.startsWith("+++") || line.startsWith("---")) cls += " av-diff-meta";
+    else if (line.startsWith("@@")) cls += " av-diff-hunk";
+    else if (line.startsWith("+")) cls += " av-diff-add";
+    else if (line.startsWith("-")) cls += " av-diff-del";
+    pre.append(h(doc, "span", { class: cls, text: line }));
+  }
+  return pre;
+}
+
+function renderSourceLines(doc, payload) {
+  const pre = h(doc, "pre", { class: "av-code-box" });
+  if (typeof payload?.historical === "boolean") {
+    pre.dataset.atlasPreviewSourceView = "";
+    pre.dataset.atlasPreviewSourceKind = payload.historical ? "historical" : "live";
+  }
+  const start = Number.isFinite(payload?.startLine) ? payload.startLine : 1;
+  const lines = String(payload?.text || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = String(start + i).padStart(4, " ");
+    pre.append(h(doc, "span", { class: "av-diff-line", text: `${ln}  ${lines[i]}` }));
+  }
+  return pre;
+}
+
+function retainedScopeTitle(scope, locale) {
+  if (locale === "en" && scope.id === "task") return "Task so far";
+  if (locale === "en" && scope.runId) return `Run ${scope.runId}`;
+  return scope.label;
+}
+
+function scopeDisplayTitle(payload, locale) {
+  const scope = payload?.activeScope || payload?.timeline?.activeScope || "working";
+  const tl = payload?.timeline;
+  const english = locale === "en";
+  if (scope === "master") return english ? "Compare with local master" : "对比本地 master";
+  if (scope === "baseline") {
+    const cnt = payload?.overview?.impact?.changedFileCount ?? 0;
+    const bTitle = tl?.baseline?.title || "已封存基线";
+    if (english) return cnt > 0 ? `📌 ${bTitle} (+${cnt} changes)` : `📌 ${bTitle} (clean baseline)`;
+    return cnt > 0 ? `📌 ${bTitle} (+${cnt} 改动)` : `📌 ${bTitle} (干净起点)`;
+  }
+  if (scope === "unrecorded") return english ? "Unrecorded changes" : "未归档工作区改动";
+  if (scope === "working") {
+    const cnt = payload?.overview?.impact?.changedFileCount ?? 0;
+    if (english) return cnt > 0 ? `Working tree changes (HEAD → current · ${cnt})` : "Working tree (no uncommitted changes)";
+    return cnt > 0 ? `工作区改动 (HEAD → 当前 · ${cnt})` : "工作区总览 (无未提交改动)";
+  }
+  if (scope.startsWith("turn:") && tl?.batches) {
+    const id = scope.slice(5);
+    for (const batch of tl.batches) {
+      const hit = batch.turns.find(t => t.id === id);
+      if (hit) return `#${hit.seq} ${hit.title}`;
+    }
+  }
+  if (scope.startsWith("topic:") && tl?.batches) {
+    const id = scope.slice(6);
+    const batch = tl.batches.find(b => b.id === id);
+    if (batch) return `批次 · ${batch.title} (${batch.turnCount} 轮)`;
+  }
+  const retained = tl?.retainedScopes?.find(item => item.id === scope);
+  if (retained) return retainedScopeTitle(retained, locale);
+  return payload?.overview?.turn?.title || scope;
+}
+
+/* =====================================================================
+   Deterministic Left-to-Right DAG Column Layouter & Wire Router
+   ===================================================================== */
+function computeLeftToRightColumns(items, edges, { maxCols = 4, maxPerCol = 6, respectHint = false } = {}) {
+  if (!items.length) return [];
+  const itemMap = new Map(items.map(it => [it.id, it]));
+  const ids = items.map(it => it.id);
+
+  // 1. Greedy feedback-arc removal (heaviest edges first) -> guaranteed cycle-free L->R DAG.
+  const dagOut = new Map(ids.map(id => [id, []]));
+  const dagIn = new Map(ids.map(id => [id, []]));
+  const canReach = (start, goal) => {
+    if (start === goal) return true;
+    const seen = new Set([start]);
+    const stack = [start];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const nxt of dagOut.get(cur) || []) {
+        if (nxt === goal) return true;
+        if (!seen.has(nxt)) { seen.add(nxt); stack.push(nxt); }
+      }
+    }
+    return false;
+  };
+
+  const validEdges = edges
+    .filter(e => e.from !== e.to && itemMap.has(e.from) && itemMap.has(e.to))
+    .slice()
+    .sort((a, b) => (b.weight || 1) - (a.weight || 1) || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+
+  const seenPair = new Set();
+  for (const e of validEdges) {
+    const pk = `${e.from}->${e.to}`;
+    if (seenPair.has(pk)) continue;
+    seenPair.add(pk);
+    if (!canReach(e.to, e.from)) {
+      dagOut.get(e.from).push(e.to);
+      dagIn.get(e.to).push(e.from);
+    }
+  }
+
+  // 2. Longest-path rank assignment (respecting semantic layer hints when enabled).
+  const rank = new Map();
+  for (const it of items) {
+    rank.set(it.id, respectHint && Number.isFinite(it.hintCol) ? it.hintCol : 0);
+  }
+  for (let pass = 0; pass < items.length; pass++) {
+    let changed = false;
+    for (const u of ids) {
+      const ru = rank.get(u);
+      for (const v of dagOut.get(u)) {
+        if (rank.get(v) < ru + 1) {
+          rank.set(v, ru + 1);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  // 3. Compress rank gaps cleanly to 0..R-1.
+  const distinctRanks = [...new Set(rank.values())].sort((a, b) => a - b);
+  const rankIdx = new Map(distinctRanks.map((r, i) => [r, i]));
+  const colCount = Math.min(maxCols, Math.max(1, distinctRanks.length));
+  const rawCols = Array.from({ length: colCount }, () => []);
+
+  for (const it of items) {
+    const ri = rankIdx.get(rank.get(it.id)) || 0;
+    const c = distinctRanks.length <= maxCols
+      ? ri
+      : Math.min(colCount - 1, Math.floor((ri * colCount) / distinctRanks.length));
+    rawCols[c].push(it);
+  }
+
+  // 4. Split overly tall columns cleanly into balanced adjacent sub-columns for landscape clarity.
+  const columns = [];
+  for (const col of rawCols) {
+    if (!col.length) continue;
+    if (col.length <= maxPerCol) {
+      columns.push(col);
+    } else {
+      const splits = Math.ceil(col.length / maxPerCol);
+      const chunk = Math.ceil(col.length / splits);
+      for (let i = 0; i < col.length; i += chunk) {
+        columns.push(col.slice(i, i + chunk));
+      }
+    }
+  }
+
+  // 5. Barycenter vertical ordering (2 sweeps L->R and R->L) to minimize wire crossings!
+  const posMap = new Map();
+  const refreshPos = () => {
+    posMap.clear();
+    columns.forEach((col, ci) => col.forEach((it, ri) => posMap.set(it.id, { ci, ri })));
+  };
+  for (const col of columns) {
+    col.sort((a, b) => (b.sortWeight || 0) - (a.sortWeight || 0) || a.id.localeCompare(b.id));
+  }
+  refreshPos();
+
+  const neighbors = new Map(ids.map(id => [id, new Set()]));
+  for (const e of validEdges) {
+    neighbors.get(e.from).add(e.to);
+    neighbors.get(e.to).add(e.from);
+  }
+
+  for (let sweep = 0; sweep < 2; sweep++) {
+    for (let ci = 1; ci < columns.length; ci++) {
+      columns[ci].sort((a, b) => {
+        const score = id => {
+          const prevs = [...neighbors.get(id)].map(n => posMap.get(n)).filter(p => p && p.ci < ci);
+          return prevs.length ? prevs.reduce((s, p) => s + p.ri, 0) / prevs.length : posMap.get(id).ri;
+        };
+        return score(a.id) - score(b.id) || (b.sortWeight || 0) - (a.sortWeight || 0) || a.id.localeCompare(b.id);
+      });
+      refreshPos();
+    }
+    for (let ci = columns.length - 2; ci >= 0; ci--) {
+      columns[ci].sort((a, b) => {
+        const score = id => {
+          const nexts = [...neighbors.get(id)].map(n => posMap.get(n)).filter(p => p && p.ci > ci);
+          return nexts.length ? nexts.reduce((s, p) => s + p.ri, 0) / nexts.length : posMap.get(id).ri;
+        };
+        return score(a.id) - score(b.id) || (b.sortWeight || 0) - (a.sortWeight || 0) || a.id.localeCompare(b.id);
+      });
+      refreshPos();
+    }
+  }
+
+  return columns;
+}
+
+function bezierHorizontal(sx, sy, tx, ty) {
+  const dist = Math.abs(tx - sx);
+  const dx = clamp(dist * 0.45, 32, 96);
+  const dir = tx >= sx ? 1 : -1;
+  const c1x = sx + dir * dx;
+  const c2x = tx - dir * dx;
+  return {
+    d: `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ty}, ${tx} ${ty}`,
+    labelX: (sx + tx) / 2,
+    labelY: (sy + ty) / 2,
+  };
+}
+
+function routeSchematicEdge(srcBox, dstBox, counters, { corridorTop, corridorBottom }) {
+  const sx = srcBox.x + srcBox.w;
+  const sy = srcBox.y + srcBox.h / 2;
+  const tx = dstBox.x;
+  const ty = dstBox.y + dstBox.h / 2;
+
+  // Adjacent forward Left -> Right (the primary calm schematic highway!)
+  if (dstBox.col === srcBox.col + 1) {
+    return bezierHorizontal(sx, sy, tx, ty);
+  }
+
+  // Same-column vertical link -> loop cleanly inside the open right gutter so it NEVER crosses text.
+  if (dstBox.col === srcBox.col) {
+    const idx = counters.same++;
+    const gx = srcBox.x + srcBox.w + 26 + (idx % 3) * 14;
+    const rx = dstBox.x + dstBox.w;
+    return {
+      d: `M ${sx} ${sy} C ${gx} ${sy}, ${gx} ${ty}, ${rx} ${ty}`,
+      labelX: gx + 4,
+      labelY: (sy + ty) / 2,
+    };
+  }
+
+  // Multi-column forward skip -> arch cleanly through top or bottom clearance corridor.
+  if (dstBox.col > srcBox.col + 1) {
+    const idx = counters.skip++;
+    const useTop = idx % 2 === 0;
+    const lane = Math.floor(idx / 2) % 3;
+    const archY = useTop ? Math.max(18, corridorTop - 22 - lane * 18) : corridorBottom + 22 + lane * 18;
+    const x1 = sx + 40;
+    const x2 = tx - 40;
+    return {
+      d: `M ${sx} ${sy} C ${sx + 26} ${sy}, ${sx + 16} ${archY}, ${x1} ${archY} L ${x2} ${archY} C ${tx - 16} ${archY}, ${tx - 26} ${ty}, ${tx} ${ty}`,
+      labelX: (x1 + x2) / 2,
+      labelY: archY,
+    };
+  }
+
+  // Backward feedback / cycle edge -> route gently beneath the bottom corridor!
+  const idx = counters.back++;
+  const archY = corridorBottom + 30 + (idx % 4) * 18;
+  const x1 = sx + 26;
+  const x2 = tx - 26;
+  return {
+    d: `M ${sx} ${sy} C ${x1 + 14} ${sy}, ${x1 + 14} ${archY}, ${x1 - 12} ${archY} L ${x2 + 12} ${archY} C ${x2 - 14} ${archY}, ${x2 - 14} ${ty}, ${tx} ${ty}`,
+    labelX: (sx + tx) / 2,
+    labelY: archY,
+    isFeedback: true,
+  };
+}
+
+function computeEdgeStroke(calls = 0, imports = 0, { base = 1.15, max = 4.0, isTrunk = false } = {}) {
+  const vol = Math.max(0, Number(calls) || 0) + Math.max(0, Number(imports) || 0) * 0.35;
+  const score = Math.log10(Math.max(1, vol));
+  const width = Number(clamp((isTrunk ? base + 0.3 : base) + score * 0.88, base, max).toFixed(2));
+  const tier = vol >= 80 ? "is-weight-heavy" : vol >= 12 ? "is-weight-med" : "is-weight-light";
+  return { width, tier };
+}
+
+function placeEdgeLabel(x, y, text, obstacles, placedLabels) {
+  if (!text) return { x, y };
+  const estW = clamp(text.length * 10 + 22, 52, 148);
+  const estH = 22;
+  const rectAt = (cx, cy) => ({ x: cx - estW / 2, y: cy - estH / 2, w: estW, h: estH });
+  const overlaps = (a, b, pad = 4) =>
+    a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+  const collides = (cx, cy) => {
+    const r = rectAt(cx, cy);
+    for (const ob of obstacles) if (overlaps(r, ob, 4)) return true;
+    for (const pl of placedLabels) if (overlaps(r, pl, 4)) return true;
+    return false;
+  };
+  const candidates = [
+    [0, 0], [0, -24], [0, 24], [0, -44], [0, 44],
+    [-42, 0], [42, 0], [-42, -24], [42, -24], [-42, 24], [42, 24],
+    [0, -64], [0, 64],
+  ];
+  let bestX = x;
+  let bestY = Math.max(14, y);
+  for (const [dx, dy] of candidates) {
+    const cx = x + dx;
+    const cy = Math.max(14, y + dy);
+    if (!collides(cx, cy)) {
+      bestX = cx;
+      bestY = cy;
+      break;
+    }
+  }
+  placedLabels.push(rectAt(bestX, bestY));
+  return { x: bestX, y: bestY };
+}
+
+export function mountAtlasViewer(options) {
+  const {
+    root,
+    css,
+    hostTheme,
+    hostLocale,
+    loadSymbols,
+    loadFileSymbols,
+    searchGraph,
+    loadSource,
+    onOpenSource,
+    sourceLabels,
+    loadDiff,
+    loadSymbolDiff,
+    onSelectScope,
+    onPinBaseline,
+    onRefresh,
+    onAnnotate,
+    onToggleDisplayMode,
+    onDispatchAgent,
+  } = options || {};
+  const english = hostLocale === "en";
+  if (!root) throw new Error("mountAtlasViewer requires a root element or ShadowRoot.");
+
+  const doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (!doc) throw new Error("Document unavailable.");
+
+  clearNode(root);
+  if (css) {
+    const style = doc.createElement("style");
+    style.textContent = css;
+    root.append(style);
+  }
+
+  // ---------------- State ----------------
+  let payload = null;
+  let progressState = null;
+  let symbolsData = null;
+  let symbolsPromise = null;
+  let symbolsByPath = new Map();
+  let symbolsById = new Map();
+  let destroyed = false;
+  let activeAbort = null;
+  let rafId = 0;
+
+  const sourceCache = new Map();
+  const diffCache = new Map();
+  const symDiffCache = new Map();
+  const fileSymbolsCache = new Map();
+  const fileSymbolsPending = new Map();
+  const serverSearchCache = new Map();
+  let searchTimer = 0;
+
+  // Persistent Pan/Zoom camera per viewKey (so clicking cards NEVER jerks camera!)
+  const boardCam = { x: 0, y: 0, scale: 1, key: "" };
+  const hostCaps = { canDispatchAgent: false, canDispatchBackground: false };
+
+  const state = {
+    mode: "arch", // "flow" | "arch"
+    level: "4d",  // "4d" | "3d" | "2d" | "1d"
+    moduleId: null,
+    submoduleId: null,
+    filePath: null,
+    history: [],
+    historyIdx: -1,
+    onlyChanged: false,
+    expandedTrays: new Set(),
+    expandedClasses: new Set(),
+    expanded1DLimits: new Map(),
+    // Selection / focus:
+    selected: null, // { kind: "module"|"submodule"|"file"|"symbol"|"edge"|"portal"|"step", id, data }
+    // 1D Cross-Dimension Traceback state:
+    tbDir: "in", // "in" | "out"
+    tbExpanded: new Set(), // keys like "4d:<mod>", "3d:<mod>:<subId>", "2d:<path>"
+    tbPreviewSym: null,
+    // Flow view state:
+    flowModuleFilter: "",
+    selectedFlowIdx: 0,
+    selectedStepIdx: 0,
+    codeTab: "symbolDiff", // "symbolDiff" | "diff" | "source"
+    // Popovers:
+    scopeOpen: false,
+    searchOpen: false,
+    aiMenuOpen: false,
+    searchQuery: "",
+    searchFilter: "all",
+  };
+
+  // ---------------- Shell DOM ----------------
+  let currentTheme = hostTheme || "dark";
+  let userPinnedTheme = false;
+  const shell = h(doc, "div", { class: "av-shell", dataset: { theme: currentTheme } });
+  if (!hostTheme && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = currentTheme;
+
+  const titleEl = h(doc, "span", { class: "av-title", text: "Atlas 图谱" });
+  const flowCountEl = h(doc, "span", { class: "av-mode-count" });
+  flowCountEl.style.display = "none";
+
+  const modeFlowBtn = h(doc, "button", {
+    type: "button",
+    class: "av-mode-btn",
+    dataset: { atlasMode: "flow" },
+    onClick: () => switchMode("flow"),
+  }, english ? "Change flow" : "改动流程", flowCountEl);
+
+  const modeArchBtn = h(doc, "button", {
+    type: "button",
+    class: "av-mode-btn is-active",
+    dataset: { atlasMode: "arch" },
+    onClick: () => switchMode("arch"),
+  }, english ? "Architecture" : "架构总览");
+
+  const scopeDot = h(doc, "span", { class: "av-dot av-dot-local" });
+  const scopeText = h(doc, "span", { class: "av-scope-label", text: english ? "Working tree" : "工作区" });
+  const scopeBtn = h(doc, "button", {
+    type: "button",
+    class: "av-scope-btn",
+    dataset: { atlasScopeBtn: "1" },
+    onClick: ev => {
+      ev.stopPropagation();
+      state.scopeOpen = !state.scopeOpen;
+      state.searchOpen = false;
+      renderPopovers();
+    },
+  }, scopeDot, scopeText, h(doc, "span", { text: "▾" }));
+  const scopePopover = h(doc, "div", { class: "av-scope-popover", dataset: { atlasScopePopover: "1" } });
+  const scopeWrap = h(doc, "div", { class: "av-scope-wrap" }, scopeBtn, scopePopover);
+
+  const searchInput = h(doc, "input", {
+    type: "search",
+    class: "av-search-input",
+    placeholder: english ? "Search modules / files / symbols  /" : "搜索板块 / 文件 / 符号  /",
+    dataset: { atlasSearch: "1" },
+  });
+  const searchChips = h(doc, "div", { class: "av-search-chips" });
+  const searchList = h(doc, "div", { class: "av-search-list" });
+  const searchPopover = h(doc, "div", { class: "av-search-popover" }, searchChips, searchList);
+  const searchWrap = h(doc, "div", { class: "av-search-wrap" }, searchInput, searchPopover);
+
+  const refreshBtn = h(doc, "button", {
+    type: "button",
+    class: "av-icon-btn",
+    text: english ? "Refresh" : "刷新",
+    dataset: { atlasRefresh: "1" },
+    onClick: () => { if (onRefresh) void onRefresh(); },
+  });
+  const themeBtn = h(doc, "button", {
+    type: "button",
+    class: "av-icon-btn",
+    text: "☀",
+    title: "切换浅色/深色主题",
+    "aria-label": "切换浅色或深色主题",
+    dataset: { atlasThemeToggle: "1" },
+    onClick: () => {
+      userPinnedTheme = true;
+      setTheme(currentTheme === "dark" ? "light" : "dark");
+    },
+  });
+  if (hostTheme) themeBtn.style.display = "none";
+  const displayModeBtn = h(doc, "button", {
+    type: "button",
+    class: "av-icon-btn",
+    dataset: { atlasDisplayMode: "1" },
+    onClick: () => { if (onToggleDisplayMode) void onToggleDisplayMode(); },
+  });
+  displayModeBtn.style.display = "none";
+
+  const header = h(
+    doc, "header", { class: "av-header" },
+    h(doc, "div", { class: "av-brand" }, h(doc, "span", { class: "av-mark", text: "A" }), titleEl),
+    h(doc, "div", { class: "av-mode-tabs" }, modeFlowBtn, modeArchBtn),
+    scopeWrap,
+    h(doc, "div", { class: "av-spacer" }),
+    searchWrap,
+    refreshBtn,
+    themeBtn,
+    displayModeBtn,
+  );
+
+  const subBarSlot = h(doc, "div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:0;" });
+  const statusEl = h(doc, "span", { class: "av-status-msg" });
+  const subBar = h(doc, "div", { class: "av-subbar", dataset: { atlasSubbar: "1" } }, subBarSlot, statusEl);
+  const updateBanner = h(doc, "div", { class: "av-update-banner", dataset: { atlasUpdateNotice: "1" } });
+
+  function syncSubBarVisibility() {
+    const visible = subBarSlot.childNodes.length > 0 || Boolean(statusEl.textContent);
+    subBar.classList.toggle("is-visible", visible);
+  }
+
+  const topProgressFill = h(doc, "div", { class: "av-top-progress-fill" });
+  const topProgressBar = h(doc, "div", { class: "av-top-progress", dataset: { atlasTopProgress: "1" } }, topProgressFill);
+
+  const stage = h(doc, "main", { class: "av-stage" });
+  const inspector = h(doc, "aside", { class: "av-inspector", dataset: { atlasInspector: "1" } });
+  const body = h(doc, "div", { class: "av-body" }, stage, inspector);
+
+  // Unified AI Annotate Dispatch / Copy Modal (supports 4D/3D/2D/1D dimension & single-node enrichment)
+  const modalBackdrop = h(doc, "div", {
+    class: "av-modal-backdrop",
+    dataset: { atlasAnnotateModal: "1" },
+    onClick: () => closeAnnotateModal(),
+  });
+  function closeAnnotateModal() {
+    modalBackdrop.classList.remove("is-open");
+    clearNode(modalBackdrop);
+  }
+
+  async function dispatchToAgent(prompt, target, title) {
+    if (!onDispatchAgent) return false;
+    setStatus(`正在派发${target === "new" ? "后台" : "当前对话"} Agent 补全「${title}」…`);
+    try {
+      const res = await onDispatchAgent(prompt, { target });
+      if (res?.ok) {
+        setStatus(
+          target === "new"
+            ? `已派发后台 Agent 补全「${title}」，稍后点右上角「刷新」即可查看新标注。`
+            : `已将「${title}」补全任务发送到当前对话。`,
+        );
+        return true;
+      }
+      setStatus(res?.error || "当前宿主不支持直接派发消息，请复制指令到对话中执行。", "warn");
+      return false;
+    } catch (err) {
+      setStatus(`派发失败：${err?.message || "请改用下方复制指令"}`, "warn");
+      return false;
+    }
+  }
+
+  function openAnnotateModal({ title, subtitle, prompt }) {
+    clearNode(modalBackdrop);
+    const promptArea = h(doc, "textarea", {
+      class: "av-prompt-box",
+      readonly: true,
+      rows: 6,
+      onClick: ev => { ev.stopPropagation(); if (typeof promptArea.select === "function") promptArea.select(); },
+    });
+    promptArea.value = prompt;
+
+    const copyBtn = h(doc, "button", {
+      type: "button",
+      class: hostCaps.canDispatchAgent ? "av-btn-ghost" : "av-btn-primary",
+      dataset: { atlasAiPromptCopy: "1" },
+      text: "复制指令",
+    });
+
+    const doCopy = async () => {
+      let copied = false;
+      try {
+        if (typeof promptArea.focus === "function") promptArea.focus();
+        if (typeof promptArea.select === "function") promptArea.select();
+        if (typeof promptArea.setSelectionRange === "function") promptArea.setSelectionRange(0, prompt.length);
+        if (typeof doc.execCommand === "function") copied = Boolean(doc.execCommand("copy"));
+      } catch {
+        copied = false;
+      }
+      if (!copied && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(prompt);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) {
+        copyBtn.textContent = "已复制 ✓";
+        setStatus("已复制 AI 补全指令，粘贴到任意对话发送给 Agent 即可。");
+        setTimeout(() => { if (!destroyed) copyBtn.textContent = "复制指令"; }, 1800);
+      } else {
+        copyBtn.textContent = "已全选，请按 Ctrl+C";
+        setStatus("当前视图沙箱限制自动剪贴板，已为你全选下方指令，直接按 Ctrl+C 复制。", "warn");
+      }
+    };
+    copyBtn.addEventListener("click", ev => { ev.stopPropagation(); void doCopy(); });
+
+    const actions = h(doc, "div", { class: "av-modal-actions" });
+    if (hostCaps.canDispatchAgent && onDispatchAgent) {
+      if (hostCaps.canDispatchBackground) {
+        actions.append(
+          h(doc, "button", {
+            type: "button",
+            class: "av-btn-violet",
+            dataset: { atlasDispatchBg: "1" },
+            text: "⚡ 后台 Agent 自动补全",
+            onClick: async ev => {
+              ev.stopPropagation();
+              const ok = await dispatchToAgent(prompt, "new", title);
+              if (ok) closeAnnotateModal();
+            },
+          }),
+        );
+      }
+      actions.append(
+        h(doc, "button", {
+          type: "button",
+          class: hostCaps.canDispatchBackground ? "av-btn-primary" : "av-btn-violet",
+          dataset: { atlasDispatchCur: "1" },
+          text: "💬 发到当前对话补全",
+          onClick: async ev => {
+            ev.stopPropagation();
+            const ok = await dispatchToAgent(prompt, "current", title);
+            if (ok) closeAnnotateModal();
+          },
+        }),
+      );
+    }
+    actions.append(
+      copyBtn,
+      h(doc, "button", {
+        type: "button",
+        class: "av-btn-ghost",
+        text: "关闭",
+        onClick: ev => { ev.stopPropagation(); closeAnnotateModal(); },
+      }),
+    );
+
+    const modal = h(doc, "div", { class: "av-modal", onClick: ev => ev.stopPropagation() },
+      h(doc, "div", { class: "av-modal-head" },
+        h(doc, "span", { class: "av-modal-title", text: `✨ ${title}` }),
+        h(doc, "button", { type: "button", class: "av-ins-close", text: "×", onClick: () => closeAnnotateModal() }),
+      ),
+      subtitle ? h(doc, "div", { class: "av-modal-sub", text: subtitle }) : null,
+      !hostCaps.canDispatchAgent
+        ? h(doc, "div", {
+          class: "av-modal-tip",
+          text: "提示：在任意对话右侧「+ → Atlas 图谱」侧边窗或对话卡片内打开时，可直接一键派发后台 Agent 自动执行；当前为全局独立页，请复制下方精准指令发给对话里的 Agent。",
+        })
+        : null,
+      promptArea,
+      actions,
+    );
+    modalBackdrop.append(modal);
+    modalBackdrop.classList.add("is-open");
+    if (typeof promptArea.focus === "function") promptArea.focus();
+    if (typeof promptArea.select === "function") promptArea.select();
+  }
+
+  async function annotateNative(target) {
+    const fallback = english ? "Could not start annotation" : "无法启动图谱标注";
+    try {
+      const result = await onAnnotate(target);
+      if (!result.ok) setStatus(result.error || fallback, "error");
+    } catch (error) {
+      setStatus(error?.message || fallback, "error");
+    }
+  }
+
+  async function triggerSingleAnnotate(spec) {
+    if (onAnnotate) {
+      await annotateNative(spec.target);
+      return;
+    }
+    if (hostCaps.canDispatchAgent && onDispatchAgent) {
+      const preferredTarget = hostCaps.canDispatchBackground ? "new" : "current";
+      const ok = await dispatchToAgent(spec.prompt, preferredTarget, spec.title);
+      if (ok) return;
+    }
+    openAnnotateModal(spec);
+  }
+
+  function annotateTargetLabel() {
+    const proj = payload?.projectName || "this repo";
+    const meta = [];
+    if (payload?.worktreePath) meta.push(`path: "${payload.worktreePath}"`);
+    if (payload?.runId) meta.push(`runId: "${payload.runId}"`);
+    return meta.length ? `"${proj}" (${meta.join(", ")})` : `"${proj}"`;
+  }
+
+  function annotateRunHint() {
+    return payload?.runId ? ` (pass runId: "${payload.runId}")` : "";
+  }
+
+  function buildCurrentDimAnnotateSpec(data) {
+    const targetLabel = annotateTargetLabel();
+    const runHint = annotateRunHint();
+    if (state.level === "4d") {
+      const cov = data.annotationCoverage || { modulesAnnotated: 0, modulesTotal: 0, unannotatedModules: [], unannotatedRelations: [] };
+      const mods = cov.unannotatedModules?.length
+        ? cov.unannotatedModules
+        : (data.modules || []).filter(m => m.layerId !== "layer:tests" && m.change !== "removed").map(m => m.id);
+      const rels = cov.unannotatedRelations?.length
+        ? cov.unannotatedRelations
+        : (data.relations || []).filter(r => r.primary).map(r => `${r.from}->${r.to}`).slice(0, 12);
+      const prompt = [
+        `Use Atlas's atlas_annotate${runHint} (following the atlas-annotate skill) to annotate the Functional Layer (4D modules & relations) of ${targetLabel} in my conversation language:`,
+        mods.length ? `- Functional modules (name, beginner-friendly summary, 2-4 capabilities): ${mods.join(", ")}` : "",
+        rels.length ? `- Cross-module relations ("A relies on B to ..."): ${rels.join(", ")}` : "",
+        `- Also provide readable Structural Layer (3D) submodule names/summaries for large modules when helpful.`,
+      ].filter(Boolean).join("\n");
+      return {
+        dim: "4d",
+        dimLabel: LAYER_TITLES["4d"],
+        annotated: cov.modulesAnnotated || 0,
+        total: cov.modulesTotal || mods.length,
+        title: `补全功能层板块与关系`,
+        subtitle: `覆盖 ${mods.length} 个功能板块与 ${rels.length} 条跨板块关系（按你的对话语言写入缓存）。`,
+        prompt,
+      };
+    }
+
+    if (state.level === "3d") {
+      const mod = findModule(state.moduleId);
+      const subs = (data.submodules || []).filter(s => s.moduleId === state.moduleId);
+      const done = subs.filter(s => s.annotationSource === "ai" && !s.stale).length;
+      const missingSubs = subs.filter(s => s.annotationSource !== "ai" || s.stale);
+      const targetSubs = missingSubs.length ? missingSubs : subs;
+      const subRels = (data.submoduleRelations || []).filter(r => r.moduleId === state.moduleId && (!r.label || r.labelStale));
+      const prompt = [
+        `Use Atlas's atlas_annotate${runHint} to annotate the Structural Layer (3D submodules) inside "${state.moduleId}" (${mod?.name || state.moduleId}) of ${targetLabel} in my conversation language:`,
+        `- Call atlas_annotate with targetType: "submodule", target: "${state.moduleId}" to give clear beginner-friendly names & summaries to: ${targetSubs.map(s => `${s.name} (${s.fileCount} files)`).join(", ")}`,
+        subRels.length ? `- Also annotate intra-module structural relations ("A relies on B to ..."): ${subRels.slice(0, 10).map(r => `${r.from}->${r.to}`).join(", ")}` : "",
+      ].filter(Boolean).join("\n");
+      return {
+        dim: "3d",
+        dimLabel: LAYER_TITLES["3d"],
+        annotated: done,
+        total: subs.length,
+        title: `补全「${mod?.name || state.moduleId}」结构层子模块`,
+        subtitle: `当前板块下共 ${subs.length} 个子模块，已补 ${done}/${subs.length}（含内部协作关系）。`,
+        prompt,
+      };
+    }
+
+    if (state.level === "2d") {
+      const mod = state.moduleId ? findModule(state.moduleId) : null;
+      const sub = state.submoduleId ? findSubmodule(state.submoduleId) : null;
+      const files = (data.files || []).filter(f => (state.submoduleId ? f.submoduleId === state.submoduleId : (!state.moduleId || f.moduleId === state.moduleId)));
+      const fileSet = new Set(files.map(f => f.path));
+      const done = files.filter(f => f.annotationSource === "ai" && !f.stale).length;
+      const missing = files.filter(f => f.annotationSource !== "ai" || f.stale);
+      const batch = (missing.length ? missing : files).slice(0, 25);
+      const coreFileEdges = (data.fileEdges || [])
+        .filter(e => fileSet.has(e.from) && fileSet.has(e.to) && (!e.label || e.labelStale))
+        .slice()
+        .sort((a, b) => (b.calls * 3 + b.imports) - (a.calls * 3 + a.imports))
+        .slice(0, 10);
+      const scopeName = sub?.name || mod?.name || payload?.projectName || "this repo";
+      const prompt = [
+        `Use Atlas's atlas_annotate${runHint} to annotate the Code Layer (2D files & key file relations) in "${scopeName}" of ${targetLabel} in my conversation language:`,
+        `- Inspect these ${batch.length} files and call atlas_annotate with targetType: "file" (concise beginner-friendly summary for each):`,
+        ...batch.map(f => `  - ${f.path}`),
+        coreFileEdges.length ? `- Also describe these key intra-container file relations (targetType: "relation", "A relies on B to ..."):` : "",
+        ...coreFileEdges.map(e => `  - ${e.from}->${e.to}${e.samples?.length ? ` (${e.samples.slice(0, 2).join(", ")})` : ""}`),
+        files.length > 25 ? `- (Batch 1 of ${Math.ceil(files.length / 25)}; focus on the listed core files first.)` : "",
+      ].filter(Boolean).join("\n");
+      return {
+        dim: "2d",
+        dimLabel: LAYER_TITLES["2d"],
+        annotated: done,
+        total: files.length,
+        title: `补全「${scopeName}」代码层文件与关系`,
+        subtitle: `当前容器共 ${files.length} 个文件（已补 ${done}/${files.length}）${coreFileEdges.length ? `，附带 ${coreFileEdges.length} 条核心文件协作关系` : ""}。`,
+        prompt,
+      };
+    }
+
+    // 1D: Function Layer (current file's functions/classes)
+    const path = state.filePath || "";
+    const fileSyms = symbolsByPath.get(path) || [];
+    const done = fileSyms.filter(s => s.annotationSource === "ai" && !s.stale).length;
+    const missing = fileSyms.filter(s => s.annotationSource !== "ai" || s.stale);
+    const batch = (missing.length ? missing : fileSyms).slice(0, 30);
+    const prompt = [
+      `Use Atlas's atlas_annotate${runHint} to annotate the Function Layer (file & 1D symbols) of "${path}" in ${targetLabel} in my conversation language:`,
+      `- Read "${path}" and batch-call atlas_annotate:`,
+      `  1) targetType: "file", target: "${path}" (concise summary of this file's responsibility)`,
+      batch.length ? `  2) targetType: "symbol" for these functions/classes (${batch.length} items):` : "",
+      ...batch.map(s => `     - ${s.id}`),
+    ].filter(Boolean).join("\n");
+    return {
+      dim: "1d",
+      dimLabel: LAYER_TITLES["1d"],
+      annotated: done,
+      total: fileSyms.length,
+      title: `补全「${basename(path)}」函数层注释`,
+      subtitle: `当前文件共 ${fileSyms.length} 个函数/类，已补 ${done}/${fileSyms.length}（单条调用语义可点连线或溯源按需补全）。`,
+      prompt,
+    };
+  }
+
+  function buildFullRepoAnnotateSpec(data) {
+    const targetLabel = annotateTargetLabel();
+    const runHint = annotateRunHint();
+    const allMods = (data.modules || []).filter(m => m.change !== "removed");
+    const totalFiles = (data.files || []).length;
+    const prompt = [
+      `Follow the atlas-annotate-all skill to run a complete, resumable 4-layer Atlas annotation pass (功能层 → 结构层 → 代码层 → 核心函数层) for ${targetLabel} in my conversation language:`,
+      `- Step 0: Call atlas_annotation_plan${runHint} with { "layer": "all", "includeTests": true, "symbolScope": "core", "onlyMissing": true, "limit": 80 } to get exact verified target IDs and per-module counts.`,
+      `- Stage 1 (功能层): Annotate all missing/stale modules (including test & helper modules) via targetType: "module" (name, beginner-friendly summary, 2-4 capabilities) and cross-module relations ("A relies on B to ...") via targetType: "relation".`,
+      `- Stage 2 (结构层): Annotate all missing/stale submodules (targetType: "submodule") and intra-module structural relations (targetType: "relation").`,
+      `- Stage 3 & 4 (代码层 + 核心函数层): Annotate all files (targetType: "file"), key intra-container file relations (targetType: "relation"), and core exported/externally-referenced functions & core call relations (targetType: "symbol" & "relation") in incremental batches of 20-40 entries via atlas_annotate${runHint}. If remaining files > 40 and subagents are supported, partition by moduleId and run parallel workers.`,
+      `- Final check: Call atlas_annotation_plan${runHint} with { "layer": "all", "includeTests": true, "symbolScope": "core", "onlyMissing": true, "limit": 1 } and report 4-layer completion progress.`,
+    ].join("\n");
+    return {
+      dim: "all",
+      dimLabel: "全仓四层",
+      title: "全仓四层一键补全（功能层 → 函数层）",
+      subtitle: `覆盖全部 ${allMods.length} 个板块（含测试与辅助脚本）、${totalFiles} 个文件及核心函数与跨层关系；自动跳过已标注项，支持断点续跑。`,
+      prompt,
+    };
+  }
+
+  shell.append(header, topProgressBar, subBar, updateBanner, body, modalBackdrop);
+  root.append(shell);
+
+  // ---------------- Data Helpers ----------------
+  function abortLoads() {
+    if (activeAbort) activeAbort.abort();
+    activeAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    return activeAbort ? activeAbort.signal : undefined;
+  }
+
+  function ensureSymbols() {
+    if (symbolsData) return Promise.resolve(symbolsData);
+    if (payload?.symbols) {
+      indexSymbols(payload.symbols);
+      return Promise.resolve(symbolsData);
+    }
+    if (!loadSymbols) return Promise.resolve({ nodes: [], internalEdges: [], externalEdges: [], blastRadius: [] });
+    if (!symbolsPromise) {
+      const sig = activeAbort ? activeAbort.signal : undefined;
+      symbolsPromise = Promise.resolve(loadSymbols(sig))
+        .then(data => {
+          indexSymbols(data || { nodes: [], internalEdges: [], externalEdges: [], blastRadius: [] });
+          return symbolsData;
+        })
+        .catch(() => ({ nodes: [], internalEdges: [], externalEdges: [], blastRadius: [] }));
+    }
+    return symbolsPromise;
+  }
+
+  function getFileSymbolsSlice(path) {
+    if (!path) return null;
+    if (symbolsData) {
+      return {
+        nodes: symbolsByPath.get(path) || [],
+        internalEdges: (symbolsData.internalEdges || []).filter(e => e.path === path),
+        externalEdges: (symbolsData.externalEdges || []).filter(e => e.sourcePath === path || e.targetPath === path),
+      };
+    }
+    return fileSymbolsCache.get(path) || null;
+  }
+
+  function ensureFileSymbols(path) {
+    if (!path) return Promise.resolve({ nodes: [], internalEdges: [], externalEdges: [] });
+    const existing = getFileSymbolsSlice(path);
+    if (existing) return Promise.resolve(existing);
+    if (payload?.symbols) {
+      indexSymbols(payload.symbols);
+      return Promise.resolve(getFileSymbolsSlice(path));
+    }
+    if (!loadFileSymbols) {
+      return ensureSymbols().then(() => getFileSymbolsSlice(path) || { nodes: [], internalEdges: [], externalEdges: [] });
+    }
+    if (!fileSymbolsPending.has(path)) {
+      const sig = activeAbort ? activeAbort.signal : undefined;
+      const req = Promise.resolve(loadFileSymbols(path, sig))
+        .then(slice => {
+          if (sig?.aborted || fileSymbolsPending.get(path) !== req) return;
+          const clean = {
+            nodes: slice?.nodes || [],
+            internalEdges: slice?.internalEdges || [],
+            externalEdges: slice?.externalEdges || [],
+          };
+          fileSymbolsCache.set(path, clean);
+          symbolsByPath.set(path, clean.nodes);
+          for (const sym of clean.nodes) symbolsById.set(sym.id, sym);
+          for (const peer of slice?.peerNodes || []) {
+            if (!symbolsById.has(peer.id)) symbolsById.set(peer.id, peer);
+          }
+          fileSymbolsPending.delete(path);
+          return clean;
+        })
+        .catch(() => {
+          if (fileSymbolsPending.get(path) === req) fileSymbolsPending.delete(path);
+        });
+      fileSymbolsPending.set(path, req);
+    }
+    return fileSymbolsPending.get(path);
+  }
+
+  function indexSymbols(data) {
+    symbolsData = data;
+    symbolsByPath = new Map();
+    symbolsById = new Map();
+    for (const sym of data?.nodes || []) {
+      symbolsById.set(sym.id, sym);
+      if (!symbolsByPath.has(sym.path)) symbolsByPath.set(sym.path, []);
+      symbolsByPath.get(sym.path).push(sym);
+    }
+  }
+
+  function ov() { return payload?.overview || null; }
+  function findModule(id) { return ov()?.modules?.find(m => m.id === id) || null; }
+  function findSubmodule(id) { return ov()?.submodules?.find(s => s.id === id) || null; }
+  function findFile(path) { return ov()?.files?.find(f => f.path === path) || null; }
+  function find4DRelation(from, to) { return ov()?.relations?.find(r => r.from === from && r.to === to) || null; }
+  function find3DRelation(from, to) { return ov()?.submoduleRelations?.find(r => r.from === from && r.to === to) || null; }
+  function findFileEdge(from, to) { return ov()?.fileEdges?.find(e => e.from === from && e.to === to) || null; }
+
+  function isTestModule(modId) {
+    const mod = findModule(modId);
+    if (!mod) return false;
+    const layer = (ov()?.layers || []).find(l => l.id === mod.layerId);
+    return layer?.emphasis === "peripheral";
+  }
+
+  function pushArchNav(next) {
+    const snap = {
+      level: next.level,
+      moduleId: next.moduleId ?? null,
+      submoduleId: next.submoduleId ?? null,
+      filePath: next.filePath ?? null,
+    };
+    state.history = state.history.slice(0, state.historyIdx + 1);
+    state.history.push(snap);
+    state.historyIdx = state.history.length - 1;
+    applyArchCoord(snap);
+  }
+
+  function applyArchCoord(coord) {
+    state.level = coord.level;
+    state.moduleId = coord.moduleId;
+    state.submoduleId = coord.submoduleId;
+    state.filePath = coord.filePath;
+    state.selected = null;
+    state.tbExpanded.clear();
+    state.tbPreviewSym = null;
+    renderAll();
+  }
+
+  function goBack() {
+    if (state.historyIdx <= 0) return;
+    state.historyIdx -= 1;
+    applyArchCoord(state.history[state.historyIdx]);
+  }
+
+  function goForward() {
+    if (state.historyIdx >= state.history.length - 1) return;
+    state.historyIdx += 1;
+    applyArchCoord(state.history[state.historyIdx]);
+  }
+
+  function drillIntoModule(moduleId) {
+    const mod = findModule(moduleId);
+    if (!mod || mod.change === "removed") return;
+    const subs = (ov()?.submodules || []).filter(s => s.moduleId === moduleId);
+    if (subs.length > 0) {
+      pushArchNav({ level: "3d", moduleId });
+    } else {
+      pushArchNav({ level: "2d", moduleId, submoduleId: null });
+    }
+  }
+
+  function drillIntoSubmodule(moduleId, submoduleId) {
+    pushArchNav({ level: "2d", moduleId, submoduleId });
+  }
+
+  function drillIntoFile(path, selectSymbolId = null) {
+    const f = findFile(path);
+    const mid = f?.moduleId || null;
+    const sid = f?.submoduleId || null;
+    state.mode = "arch";
+    pushArchNav({ level: "1d", moduleId: mid, submoduleId: sid, filePath: path });
+    void ensureFileSymbols(path).then(slice => {
+      if (!slice || destroyed || state.filePath !== path) return;
+      if (selectSymbolId && symbolsById.has(selectSymbolId)) {
+        select1DSymbol(symbolsById.get(selectSymbolId));
+      } else {
+        renderAll();
+      }
+    });
+  }
+
+  function select1DSymbol(sym, preferredDir = null) {
+    state.selected = { kind: "symbol", id: sym.id, data: sym };
+    state.codeTab = sym.change !== "unchanged" ? "symbolDiff" : "source";
+    state.tbExpanded.clear();
+    state.tbPreviewSym = null;
+    if (preferredDir) {
+      state.tbDir = preferredDir;
+    } else {
+      const slice = getFileSymbolsSlice(sym.path);
+      const extEdges = slice?.externalEdges || [];
+      const extIn = extEdges.some(e => e.target === sym.id);
+      const extOut = extEdges.some(e => e.source === sym.id);
+      state.tbDir = extIn ? "in" : (extOut ? "out" : "in");
+    }
+    renderAll();
+  }
+
+  function switchMode(nextMode) {
+    if (state.mode === nextMode) return;
+    state.mode = nextMode;
+    state.selected = null;
+    renderAll();
+  }
+
+  function openFlowForModule(moduleId) {
+    state.flowModuleFilter = moduleId || "";
+    state.selectedFlowIdx = 0;
+    state.selectedStepIdx = 0;
+    state.mode = "flow";
+    state.selected = null;
+    renderAll();
+  }
+
+  // ---------------- Popovers (Timeline Scope & Search) ----------------
+  function renderPopovers() {
+    scopePopover.classList.toggle("is-open", state.scopeOpen);
+    searchPopover.classList.toggle("is-open", state.searchOpen);
+    if (state.scopeOpen) renderScopeMenu();
+    if (state.searchOpen) renderSearchPopover();
+  }
+
+  function renderScopeMenu() {
+    clearNode(scopePopover);
+    if (!payload) return;
+    const active = payload.activeScope || payload.timeline?.activeScope || "working";
+    const tl = payload.timeline;
+
+    const addOption = (scopeId, title, { kind, scale, sub, indent = false } = {}) => {
+      const top = h(doc, "div", { class: "av-scope-item-top" });
+      if (kind && KIND_LABELS[kind]) {
+        top.append(h(doc, "span", { class: `av-pill av-kind-${kind}`, text: KIND_LABELS[kind] }));
+      }
+      top.append(h(doc, "span", { class: "av-scope-item-title", text: title }));
+      if (scale && SCALE_LABELS[scale]) {
+        top.append(h(doc, "span", { class: `av-pill av-scale-${scale}`, text: SCALE_LABELS[scale] }));
+      }
+      const btn = h(doc, "button", {
+        type: "button",
+        class: `av-scope-item${active === scopeId ? " is-active" : ""}${indent ? " av-scope-turn-child" : ""}`,
+        dataset: { atlasScopeOption: scopeId },
+        onClick: () => {
+          state.scopeOpen = false;
+          renderPopovers();
+          if (onSelectScope && scopeId !== active) void onSelectScope(scopeId);
+        },
+      }, top);
+      if (sub) btn.append(h(doc, "div", { class: "av-scope-item-sub", text: sub }));
+      scopePopover.append(btn);
+    };
+
+    if (onPinBaseline) {
+      scopePopover.append(h(doc, "button", {
+        type: "button",
+        class: "av-scope-pin-btn",
+        dataset: { atlasPinBaseline: "1" },
+        onClick: () => {
+          state.scopeOpen = false;
+          renderPopovers();
+          void onPinBaseline();
+        },
+      },
+        h(doc, "span", { text: "📌 封存当前为干净基线" }),
+        h(doc, "span", { class: "av-scope-pin-sub", text: "不动 Git" }),
+      ));
+    }
+
+    if (tl?.baseline) {
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Vibe 封存基线" }));
+      addOption("baseline", `📌 ${tl.baseline.title}`, {
+        sub: tl.hasSinceBaseline ? "查看自封存基线以来的全部变动" : "当前与封存基线完全一致（0 改动）",
+      });
+    }
+
+    if (tl?.hasUnrecorded && tl?.batches?.length) {
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "实时工作区" }));
+      addOption("unrecorded", "未归档工作区改动", { sub: "自上一轮记录以来的最新修改" });
+    }
+
+    if (tl?.batches?.length) {
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Agent 改动批次与轮次" }));
+      for (const batch of tl.batches) {
+        if (batch.turnCount > 1) {
+          addOption(`topic:${batch.id}`, `批次 · ${batch.title}`, {
+            kind: batch.latestKind,
+            scale: batch.scale,
+            sub: `合并 ${batch.turnCount} 轮 · 共 ${batch.changedCount} 文件变动`,
+          });
+        }
+        for (const turn of batch.turns) {
+          addOption(`turn:${turn.id}`, `#${turn.seq} ${turn.title}`, {
+            kind: turn.kind,
+            scale: turn.scale,
+            sub: `${turn.changedCount} 文件变动`,
+            indent: batch.turnCount > 1,
+          });
+        }
+      }
+    }
+
+    if (tl?.retainedScopes?.length) {
+      scopePopover.append(h(doc, "div", {
+        class: "av-scope-sec",
+        text: english ? "Retained runs" : "保留运行",
+      }));
+      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, hostLocale));
+    }
+
+    scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Git 对照基准" }));
+    addOption("working", "全部未提交改动 (HEAD → 当前)", {
+      sub: tl ? `工作区 ${tl.workingChangedCount} 个代码文件改动` : "当前工作区相对基线",
+    });
+    if (tl?.canCompareMaster || payload.canCompareMaster) {
+      addOption("master", "与本地 master 对比", { sub: "当前工作区相对本地 master 提交" });
+    }
+  }
+
+  function renderSearchPopover() {
+    clearNode(searchChips);
+    for (const [key, label] of [["all", "全部"], ["changed", "仅改动"], ["orphan", "孤立符号"]]) {
+      searchChips.append(h(doc, "button", {
+        type: "button",
+        class: `av-chip-btn${state.searchFilter === key ? " is-active" : ""}`,
+        text: label,
+        onClick: () => { state.searchFilter = key; renderSearchPopover(); },
+      }));
+    }
+
+    clearNode(searchList);
+    if (!ov()) return;
+    const q = state.searchQuery.trim().toLowerCase();
+    const results = [];
+
+    if (state.searchFilter !== "orphan") {
+      for (const m of ov().modules || []) {
+        if (state.searchFilter === "changed" && m.change === "unchanged") continue;
+        const hay = `${m.id} ${m.name} ${m.summary} ${(m.capabilities || []).join(" ")}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          results.push({ tag: "功能", name: m.name, sub: m.summary || m.scope, go: () => { state.mode = "arch"; drillIntoModule(m.id); } });
+        }
+      }
+      for (const s of ov().submodules || []) {
+        if (state.searchFilter === "changed" && s.change === "unchanged") continue;
+        const hay = `${s.name} ${s.moduleId} ${s.summary}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          results.push({ tag: "结构", name: `${s.moduleId} / ${s.name}`, sub: s.summary || `${s.fileCount} 文件`, go: () => { state.mode = "arch"; drillIntoSubmodule(s.moduleId, s.id); } });
+        }
+      }
+      for (const f of ov().files || []) {
+        if (state.searchFilter === "changed" && f.change === "unchanged") continue;
+        const hay = `${f.path} ${f.summary} ${(f.facts || []).join(" ")}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          results.push({ tag: "代码", name: basename(f.path), sub: f.summary ? `${f.path} · ${f.summary}` : f.path, go: () => drillIntoFile(f.path) });
+        }
+      }
+    }
+
+    const cacheKey = `${state.searchFilter}\0${q}`;
+    if (!symbolsData && searchGraph) {
+      const cached = serverSearchCache.get(cacheKey);
+      if (cached) {
+        const mapped = cached.map(row => ({
+          tag: row.tag,
+          name: row.name,
+          sub: row.sub || "",
+          go: () => {
+            if (row.kind === "module") { state.mode = "arch"; drillIntoModule(row.moduleId || row.id); }
+            else if (row.kind === "submodule") { state.mode = "arch"; drillIntoSubmodule(row.moduleId, row.submoduleId || row.id); }
+            else if (row.kind === "file") drillIntoFile(row.path || row.id);
+            else drillIntoFile(row.path, row.id);
+          },
+        }));
+        if (!mapped.length) {
+          searchList.append(h(doc, "div", { class: "av-empty", text: "没有匹配的板块、文件或符号" }));
+          return;
+        }
+        for (const item of mapped.slice(0, 40)) {
+          searchList.append(h(doc, "button", {
+            type: "button",
+            class: "av-search-row",
+            dataset: { atlasSearchResult: "1" },
+            onClick: () => { state.searchOpen = false; renderPopovers(); item.go(); },
+          },
+            h(doc, "span", { class: "av-search-tag", text: item.tag }),
+            h(doc, "div", { class: "av-search-main" },
+              h(doc, "div", { class: "av-search-name", text: item.name }),
+              h(doc, "div", { class: "av-search-sub", text: item.sub }),
+            ),
+          ));
+        }
+        return;
+      }
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = 0;
+        if (destroyed || !state.searchOpen) return;
+        const sig = activeAbort ? activeAbort.signal : undefined;
+        void Promise.resolve(searchGraph(state.searchQuery.trim(), state.searchFilter, sig))
+          .then(res => {
+            if (destroyed) return;
+            serverSearchCache.set(cacheKey, res?.results || []);
+            if (state.searchOpen && `${state.searchFilter}\0${state.searchQuery.trim().toLowerCase()}` === cacheKey) {
+              renderSearchPopover();
+            }
+          })
+          .catch(() => {});
+      }, 60);
+    } else if (symbolsData?.nodes) {
+      for (const sym of symbolsData.nodes) {
+        if (state.searchFilter === "changed" && sym.change === "unchanged") continue;
+        if (state.searchFilter === "orphan" && !sym.orphan) continue;
+        const hay = `${sym.name} ${sym.qualifiedName} ${sym.path} ${sym.doc || ""}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          results.push({
+            tag: "函数",
+            name: sym.qualifiedName || sym.name,
+            sub: `${sym.path}:${sym.startLine}${sym.doc ? " · " + sym.doc : ""}`,
+            go: () => drillIntoFile(sym.path, sym.id),
+          });
+        }
+      }
+    } else if (loadSymbols) {
+      void ensureSymbols().then(() => { if (state.searchOpen) renderSearchPopover(); });
+    }
+
+    if (!results.length) {
+      searchList.append(h(doc, "div", { class: "av-empty", text: "没有匹配的板块、文件或符号" }));
+      return;
+    }
+    for (const item of results.slice(0, 40)) {
+      searchList.append(h(doc, "button", {
+        type: "button",
+        class: "av-search-row",
+        dataset: { atlasSearchResult: "1" },
+        onClick: () => {
+          state.searchOpen = false;
+          renderPopovers();
+          item.go();
+        },
+      },
+        h(doc, "span", { class: "av-search-tag", text: item.tag }),
+        h(doc, "div", { class: "av-search-main" },
+          h(doc, "div", { class: "av-search-name", text: item.name }),
+          h(doc, "div", { class: "av-search-sub", text: item.sub }),
+        ),
+      ));
+    }
+  }
+
+  // ---------------- Spatial Board Viewport Factory (Pan + Zoom + Instant Hover Glow) ----------------
+  function createSpatialBoard(boardW, boardH, viewKey, { onBackgroundClick, hintText = "" } = {}) {
+    const viewport = h(doc, "div", {
+      class: "av-board-viewport",
+      dataset: { atlasBoard: "1" },
+      onClick: () => {
+        if (viewport._suppressNextClick) return;
+        if (onBackgroundClick) onBackgroundClick();
+      },
+    });
+    const world = h(doc, "div", { class: "av-board-world" });
+    world.style.width = `${boardW}px`;
+    world.style.height = `${boardH}px`;
+
+    const svg = svgEl(doc, "svg", { class: "av-board-svg", width: boardW, height: boardH, viewBox: `0 0 ${boardW} ${boardH}` });
+    const defs = svgEl(doc, "defs");
+    const markers = [
+      ["arr-def", "var(--wire-arrow)"],
+      ["arr-lit", "var(--accent)"],
+      ["arr-proto", "var(--violet)"],
+      ["arr-add", "var(--green)"],
+      ["arr-mod", "var(--amber)"],
+      ["arr-hub", "var(--wire-hub)"],
+    ];
+    for (const [id, color] of markers) {
+      const m = svgEl(doc, "marker", {
+        id,
+        viewBox: "0 0 10 10",
+        refX: "7.8",
+        refY: "5",
+        markerUnits: "userSpaceOnUse",
+        markerWidth: "9",
+        markerHeight: "9",
+        orient: "auto-start-reverse",
+      });
+      m.append(svgEl(doc, "path", { d: "M 0 1.6 L 8.6 5 L 0 8.4 z", fill: color }));
+      defs.append(m);
+    }
+    svg.append(defs);
+
+    const labelsLayer = h(doc, "div", { class: "av-board-labels" });
+    labelsLayer.style.width = `${boardW}px`;
+    labelsLayer.style.height = `${boardH}px`;
+
+    world.append(svg, labelsLayer);
+    viewport.append(world);
+    if (hintText) {
+      viewport.append(h(doc, "div", { class: "av-board-hint", text: hintText }));
+    }
+
+    const zoomReadout = h(doc, "span", { class: "av-hud-btn", text: "100%" });
+    const budgetHintEl = h(doc, "span", { class: "av-hud-budget", style: "display:none;" });
+    let animTimer = 0;
+    const stopAnim = () => {
+      if (animTimer) { clearTimeout(animTimer); animTimer = 0; }
+      world.classList.remove("is-animating");
+    };
+    const applyCam = (animate = false) => {
+      if (animate) {
+        stopAnim();
+        world.classList.add("is-animating");
+        animTimer = setTimeout(() => {
+          animTimer = 0;
+          world.classList.remove("is-animating");
+        }, 240);
+      }
+      world.style.transform = `translate(${Math.round(boardCam.x)}px, ${Math.round(boardCam.y)}px) scale(${boardCam.scale.toFixed(3)})`;
+      zoomReadout.textContent = `${Math.round(boardCam.scale * 100)}%`;
+      viewport.classList.toggle("is-zoom-far", boardCam.scale < 0.72);
+      viewport.classList.toggle("is-zoom-mid", boardCam.scale >= 0.72 && boardCam.scale < 0.86);
+    };
+
+    const fit = (allowWideFit = false) => {
+      stopAnim();
+      const vw = viewport.clientWidth || 960;
+      const vh = viewport.clientHeight || 580;
+      const pad = 48;
+      const minScale = allowWideFit ? 0.36 : 0.48;
+      const scale = clamp(Math.min((vw - pad) / Math.max(1, boardW), (vh - pad) / Math.max(1, boardH)), minScale, 1.02);
+      boardCam.scale = scale;
+      boardCam.x = Math.max(20, (vw - boardW * scale) / 2);
+      boardCam.y = Math.max(20, (vh - boardH * scale) / 2);
+      boardCam.key = viewKey;
+      applyCam();
+    };
+
+    const zoomAt = (factor, cx, cy) => {
+      stopAnim();
+      const prev = boardCam.scale;
+      const next = clamp(prev * factor, 0.3, 2.2);
+      boardCam.x = cx - ((cx - boardCam.x) / prev) * next;
+      boardCam.y = cy - ((cy - boardCam.y) / prev) * next;
+      boardCam.scale = next;
+      applyCam();
+    };
+
+    const zoomBy = factor => {
+      const vw = viewport.clientWidth || 960;
+      const vh = viewport.clientHeight || 580;
+      zoomAt(factor, vw / 2, vh / 2);
+    };
+
+    if (boardCam.key !== viewKey) {
+      fit();
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (!destroyed && boardCam.key === viewKey && viewport.clientWidth > 0) {
+            fit();
+            if (inspector.classList.contains("is-open") && state.selected && activeBoardSyncInspector) {
+              activeBoardSyncInspector(false, true, state.selected);
+            }
+          }
+        });
+      }
+    } else {
+      applyCam();
+    }
+
+    // Drag-to-pan on open canvas background
+    let dragging = false;
+    let startX = 0, startY = 0, origX = 0, origY = 0, moved = false;
+    viewport.addEventListener("mousedown", ev => {
+      if (ev.button !== 0) return;
+      const t = ev.target;
+      if (t && typeof t.closest === "function" && t.closest("button,article,.av-node,.av-portal-card,.av-sym-node,.av-hub-bus,.av-wall-port,.av-edge-pill,.av-canvas-hud,.av-floor-dock")) {
+        return;
+      }
+      stopAnim();
+      dragging = true;
+      moved = false;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origX = boardCam.x;
+      origY = boardCam.y;
+      viewport.classList.add("is-panning");
+    });
+    const onMove = ev => {
+      if (!dragging) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+      boardCam.x = origX + dx;
+      boardCam.y = origY + dy;
+      applyCam();
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      viewport.classList.remove("is-panning");
+      if (moved) {
+        viewport._suppressNextClick = true;
+        setTimeout(() => { viewport._suppressNextClick = false; }, 0);
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+      // Cleanup when stage is cleared on next render
+      viewport._cleanupPan = () => {
+        stopAnim();
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+    } else {
+      viewport._cleanupPan = () => { stopAnim(); };
+    }
+
+    viewport.addEventListener("wheel", ev => {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const dy = ev.deltaY || 0;
+      if (!dy) return;
+      const rect = typeof viewport.getBoundingClientRect === "function"
+        ? viewport.getBoundingClientRect()
+        : { left: 0, top: 0, width: 960, height: 580 };
+      const mx = Number.isFinite(ev.clientX) ? ev.clientX - rect.left : rect.width / 2;
+      const my = Number.isFinite(ev.clientY) ? ev.clientY - rect.top : rect.height / 2;
+      const factor = Math.exp(-clamp(dy, -140, 140) * 0.0018);
+      zoomAt(factor, mx, my);
+    }, { passive: false });
+
+    const hud = h(doc, "div", { class: "av-canvas-hud", onClick: ev => ev.stopPropagation() },
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: "−", title: "缩小", onClick: () => zoomBy(0.86) }),
+      zoomReadout,
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: "+", title: "放大", onClick: () => zoomBy(1.16) }),
+      h(doc, "span", { class: "av-hud-sep" }),
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: "自适应", title: "自适应画布居中", onClick: () => fit(true) }),
+      budgetHintEl,
+    );
+    viewport.append(hud);
+
+    const setBudgetHint = (visibleCount, totalCount) => {
+      if (totalCount > visibleCount) {
+        budgetHintEl.textContent = `· 主干连线 ${visibleCount}/${totalCount}（悬停显全量）`;
+        budgetHintEl.style.display = "inline";
+      } else {
+        budgetHintEl.style.display = "none";
+      }
+    };
+
+    // Lightweight instant hover-highlight controller (zero DOM rebuild!) + Node/Edge box registry for Inspector auto-pan & keyboard nav
+    const nodeRegistry = new Map(); // id -> el
+    const boxRegistry = new Map();  // id -> { x, y, w, h }
+    const edgeBoxRegistry = new Map(); // edgeKey -> { x, y, w, h }
+    const kbdRegistry = new Map();  // id -> { onSelect, onDrill }
+    const wireRegistry = [];        // { from, to, pathEl, pillEl, baseMarker, litMarker, strokeWidth, matchIds: Set }
+
+    const setBox = (id, box) => {
+      if (id && box) boxRegistry.set(id, box);
+    };
+
+    const moveFocusDir = (fromId, key) => {
+      const src = boxRegistry.get(fromId);
+      if (!src) return;
+      const sx = src.x + src.w / 2;
+      const sy = src.y + src.h / 2;
+      let bestId = null;
+      let bestScore = Infinity;
+      for (const [candId, b] of boxRegistry.entries()) {
+        if (candId === fromId || !kbdRegistry.has(candId)) continue;
+        const cx = b.x + b.w / 2;
+        const cy = b.y + b.h / 2;
+        const dx = cx - sx;
+        const dy = cy - sy;
+        const ok = (key === "ArrowRight" && dx > 24)
+          || (key === "ArrowLeft" && dx < -24)
+          || (key === "ArrowDown" && dy > 20)
+          || (key === "ArrowUp" && dy < -20);
+        if (!ok) continue;
+        const primary = (key === "ArrowRight" || key === "ArrowLeft") ? Math.abs(dx) : Math.abs(dy);
+        const cross = (key === "ArrowRight" || key === "ArrowLeft") ? Math.abs(dy) : Math.abs(dx);
+        const score = primary + cross * 2.2;
+        if (score < bestScore) {
+          bestScore = score;
+          bestId = candId;
+        }
+      }
+      if (bestId) {
+        const targetEl = nodeRegistry.get(bestId);
+        const targetAct = kbdRegistry.get(bestId);
+        if (targetEl && typeof targetEl.focus === "function") targetEl.focus();
+        if (targetAct?.onSelect) targetAct.onSelect();
+      }
+    };
+
+    const bindKeyboardNode = (el, { id, label, onSelect, onDrill } = {}) => {
+      if (!el || !id) return;
+      el.setAttribute("tabindex", "0");
+      el.setAttribute("role", "button");
+      if (label) el.setAttribute("aria-label", label);
+      el.setAttribute("aria-selected", state.selected?.id === id ? "true" : "false");
+      kbdRegistry.set(id, { onSelect, onDrill });
+      el.addEventListener("focus", () => applyHighlight(id));
+      el.addEventListener("blur", () => applyHighlight(null));
+      el.addEventListener("keydown", ev => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          if (ev.key === "Enter" && onDrill && state.selected?.id === id) {
+            onDrill();
+          } else if (onSelect) {
+            onSelect();
+          }
+          return;
+        }
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft" || ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          moveFocusDir(id, ev.key);
+        }
+      });
+    };
+
+    const panToBox = (box, { inspectorJustOpened = false } = {}) => {
+      if (!box) return;
+      const vw = viewport.clientWidth || (inspector.classList.contains("is-open") ? 530 : 960);
+      const vh = viewport.clientHeight || 580;
+      if (vw < 220) return;
+      const s = boardCam.scale || 1;
+      const scaledW = boardW * s;
+      const scaledH = boardH * s;
+
+      const left = boardCam.x + box.x * s;
+      const right = boardCam.x + (box.x + box.w) * s;
+      const top = boardCam.y + box.y * s;
+      const bottom = boardCam.y + (box.y + box.h) * s;
+
+      const padL = 28;
+      const padR = Math.min(156, Math.max(44, Math.round(vw * 0.17)));
+      let nextX = boardCam.x;
+      let nextY = boardCam.y;
+
+      if (inspectorJustOpened || right > vw - padR || left < padL) {
+        if (scaledW <= vw - 32) {
+          nextX = (vw - scaledW) / 2;
+        } else {
+          const idealX = vw * 0.44 - (box.x + box.w / 2) * s;
+          nextX = clamp(idealX, vw - scaledW - 28, 28);
+        }
+      }
+      if (top < 28 || bottom > vh - 58) {
+        if (scaledH <= vh - 40) {
+          nextY = (vh - scaledH) / 2;
+        } else {
+          const idealY = vh * 0.48 - (box.y + box.h / 2) * s;
+          nextY = clamp(idealY, vh - scaledH - 58, 28);
+        }
+      }
+      if (Math.abs(nextX - boardCam.x) > 1.5 || Math.abs(nextY - boardCam.y) > 1.5) {
+        boardCam.x = nextX;
+        boardCam.y = nextY;
+        applyCam(true);
+      }
+    };
+
+    const reframeAfterInspectorClose = () => {
+      const vw = viewport.clientWidth || 960;
+      const s = boardCam.scale || 1;
+      const scaledW = boardW * s;
+      let nextX = boardCam.x;
+      if (scaledW <= vw - 32) {
+        nextX = (vw - scaledW) / 2;
+      } else {
+        nextX = clamp(boardCam.x, vw - scaledW - 28, 28);
+      }
+      if (Math.abs(nextX - boardCam.x) > 1.5) {
+        boardCam.x = nextX;
+        applyCam(true);
+      }
+    };
+
+    const applyHighlight = focusId => {
+      const activeEdgeId = state.selected?.kind === "edge" ? state.selected.id : null;
+      const effectiveFocus = focusId || (
+        state.selected && ["module", "submodule", "file", "symbol", "portal"].includes(state.selected.kind)
+          ? state.selected.id
+          : null
+      );
+      if (!effectiveFocus && !activeEdgeId) {
+        for (const el of nodeRegistry.values()) {
+          el.classList.remove("is-dim", "is-lit-peer", "is-lit");
+        }
+        for (const w of wireRegistry) {
+          w.pathEl.classList.remove("is-lit", "is-dim");
+          w.pathEl.setAttribute("marker-end", w.baseMarker);
+          if (w.strokeWidth) w.pathEl.style.strokeWidth = `${w.strokeWidth}px`;
+          if (w.pillEl) w.pillEl.classList.remove("is-lit", "is-dim");
+        }
+        return;
+      }
+
+      const connected = new Set();
+      if (effectiveFocus) connected.add(effectiveFocus);
+      for (const w of wireRegistry) {
+        const hit = Boolean(
+          (effectiveFocus && (w.from === effectiveFocus || w.to === effectiveFocus || w.matchIds.has(effectiveFocus)))
+          || (activeEdgeId && w.edgeKey === activeEdgeId),
+        );
+        if (hit) {
+          connected.add(w.from);
+          connected.add(w.to);
+        }
+        w.pathEl.classList.toggle("is-lit", hit);
+        w.pathEl.classList.toggle("is-dim", !hit);
+        w.pathEl.setAttribute("marker-end", hit ? w.litMarker : w.baseMarker);
+        if (w.strokeWidth) {
+          const litW = Number(Math.min(4.8, w.strokeWidth + 0.85).toFixed(2));
+          w.pathEl.style.strokeWidth = `${hit ? litW : w.strokeWidth}px`;
+        }
+        if (w.pillEl) {
+          w.pillEl.classList.toggle("is-lit", hit);
+          w.pillEl.classList.toggle("is-dim", !hit);
+        }
+      }
+      for (const [id, el] of nodeRegistry.entries()) {
+        const isMe = id === effectiveFocus;
+        const isPeer = !isMe && connected.has(id);
+        el.classList.toggle("is-dim", !isMe && !isPeer);
+        el.classList.toggle("is-lit-peer", isPeer);
+        el.classList.toggle("is-lit", isMe);
+      }
+    };
+
+    const addWire = ({
+      d, from, to, edgeKey, cls = "", marker = "url(#arr-def)", litMarker = "url(#arr-lit)",
+      label = "", labelTitle = "", labelX = 0, labelY = 0, isProto = false, ambientHidden = false,
+      strokeWidth = null, tags = [], onClick,
+    }) => {
+      const hiddenCls = ambientHidden ? " is-ambient-hidden" : "";
+      const attrs = { d, class: `av-edge-path ${cls}${hiddenCls}`.trim(), "marker-end": marker };
+      if (strokeWidth) attrs["stroke-width"] = String(strokeWidth);
+      const pathEl = svgEl(doc, "path", attrs);
+      if (strokeWidth) pathEl.style.strokeWidth = `${strokeWidth}px`;
+      const hitEl = svgEl(doc, "path", { d, class: `av-edge-hit${hiddenCls}` });
+      if (onClick) {
+        const handler = ev => { ev.stopPropagation(); onClick(); };
+        pathEl.addEventListener("click", handler);
+        hitEl.addEventListener("click", handler);
+      }
+      svg.append(pathEl, hitEl);
+
+      let pillEl = null;
+      if (label) {
+        pillEl = h(doc, "button", {
+          type: "button",
+          class: `av-edge-pill${isProto ? " is-proto" : ""}${hiddenCls}`,
+          text: label,
+          title: labelTitle || label,
+          onClick: ev => { ev.stopPropagation(); if (onClick) onClick(); },
+        });
+        pillEl.style.left = `${Math.round(labelX)}px`;
+        pillEl.style.top = `${Math.round(labelY)}px`;
+        labelsLayer.append(pillEl);
+      }
+      const key = edgeKey || `${from}->${to}`;
+      if ((labelX || labelY) && !edgeBoxRegistry.has(key)) {
+        edgeBoxRegistry.set(key, { x: labelX - 52, y: labelY - 14, w: 104, h: 28 });
+      }
+      wireRegistry.push({ from, to, edgeKey: key, pathEl, pillEl, baseMarker: marker, litMarker, strokeWidth, matchIds: new Set(tags) });
+    };
+
+    activeBoardResetHighlight = () => {
+      for (const el of nodeRegistry.values()) {
+        el.classList.remove("is-selected");
+        if (el.getAttribute?.("role") === "button") el.setAttribute("aria-selected", "false");
+      }
+      applyHighlight(null);
+    };
+
+    activeBoardSyncInspector = (wasOpen, isOpen, sel) => {
+      if (!isOpen && wasOpen) {
+        reframeAfterInspectorClose();
+        return;
+      }
+      if (!isOpen || !sel) return;
+      const box = boxRegistry.get(sel.id) || (sel.kind === "edge" ? edgeBoxRegistry.get(sel.id) : null);
+      if (box) panToBox(box, { inspectorJustOpened: !wasOpen });
+    };
+
+    return { viewport, world, svg, labelsLayer, nodeRegistry, setBox, bindKeyboardNode, addWire, applyHighlight, fit, setBudgetHint };
+  }
+
+  let activeBoardCleanup = null;
+  let activeBoardResetHighlight = null;
+  let activeBoardSyncInspector = null;
+  let activeAiMenuEl = null;
+  let lastInspectorPannedKey = "";
+  function clearStage() {
+    if (activeBoardCleanup) { activeBoardCleanup(); activeBoardCleanup = null; }
+    activeBoardResetHighlight = null;
+    activeBoardSyncInspector = null;
+    activeAiMenuEl = null;
+    state.aiMenuOpen = false;
+    clearNode(stage);
+  }
+
+  // ---------------- VIEW 1: Adaptive Change Flow Review (Left-to-Right Flow Ribbon) ----------------
+  function renderFlowView() {
+    clearStage();
+    const data = ov();
+    if (!data) {
+      stage.append(h(doc, "div", { class: "av-empty", text: "正在等待图谱数据…" }));
+      return;
+    }
+    const scroll = h(doc, "div", { class: "av-stage-scroll" });
+    stage.append(scroll);
+
+    const impact = data.impact || { scale: "local", label: "版内变更", changedFileCount: 0, changedModuleCount: 0 };
+    const turn = data.turn;
+
+    const allFlows = data.changeFlows || [];
+    const filteredFlows = state.flowModuleFilter
+      ? allFlows.filter(fl => fl.steps.some(st => st.moduleId === state.flowModuleFilter))
+      : allFlows;
+
+    const banner = h(doc, "section", { class: "av-flow-banner", dataset: { atlasFlowBanner: "1" } });
+    const topRow = h(doc, "div", { class: "av-flow-banner-top" });
+    if (turn?.kind && KIND_LABELS[turn.kind]) {
+      topRow.append(h(doc, "span", { class: `av-pill av-kind-${turn.kind}`, text: KIND_LABELS[turn.kind] }));
+    }
+    topRow.append(h(doc, "span", {
+      class: `av-pill av-scale-${impact.scale}`,
+      dataset: { atlasImpactScale: impact.scale },
+      text: impact.label || SCALE_LABELS[impact.scale] || "版内变更",
+    }));
+    topRow.append(h(doc, "div", {
+      class: "av-flow-banner-title",
+      text: turn?.title || scopeDisplayTitle(payload, hostLocale),
+    }));
+
+    const changedMods = (data.modules || []).filter(m => m.change !== "unchanged");
+    if (changedMods.length > 1) {
+      const sel = h(doc, "select", {
+        class: "av-mod-select",
+        dataset: { atlasFlowModFilter: "1" },
+        onChange: ev => {
+          state.flowModuleFilter = ev.target.value;
+          state.selectedFlowIdx = 0;
+          state.selectedStepIdx = 0;
+          renderAll();
+        },
+      });
+      sel.append(h(doc, "option", { value: "", text: `全部改动板块 (${changedMods.length})`, selected: !state.flowModuleFilter }));
+      for (const m of changedMods) {
+        sel.append(h(doc, "option", {
+          value: m.id,
+          text: `${m.name} (${m.changedCount} 文件)`,
+          selected: state.flowModuleFilter === m.id,
+        }));
+      }
+      topRow.append(sel);
+    }
+    banner.append(topRow);
+
+    if (turn?.beforeAfter) {
+      banner.append(h(doc, "div", { class: "av-ba-grid" },
+        h(doc, "div", { class: "av-ba-box" },
+          h(doc, "div", { class: "av-ba-kicker", text: "改前（Before）" }),
+          h(doc, "div", { text: turn.beforeAfter.before }),
+        ),
+        h(doc, "div", { class: "av-ba-arrow", text: "→" }),
+        h(doc, "div", { class: "av-ba-box" },
+          h(doc, "div", { class: "av-ba-kicker", text: "改后（After）" }),
+          h(doc, "div", { text: turn.beforeAfter.after }),
+        ),
+      ));
+    } else if (turn?.summary) {
+      banner.append(h(doc, "div", { style: "font-size:12.5px;color:var(--text-muted);", text: turn.summary }));
+    }
+
+    if (impact.scale === "cross_module" || impact.scale === "architectural") {
+      const skel = h(doc, "div", { class: "av-skeleton-bar", dataset: { atlasReviewSkeleton: "1" } });
+      skel.append(h(doc, "span", {
+        class: "av-skel-chip",
+        text: `波及 ${impact.changedModuleCount} 个板块 · ${impact.changedFileCount} 文件`,
+      }));
+      if (impact.addedModules?.length) {
+        skel.append(h(doc, "span", { class: "av-skel-chip", text: `+新增板块: ${impact.addedModules.join(", ")}` }));
+      }
+      if (impact.retiredModules?.length) {
+        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: `-退役板块: ${impact.retiredModules.join(", ")}` }));
+      }
+      if (impact.bypassCallerCount > 0) {
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `⚠ 旁路波及 ${impact.bypassCallerCount} 处未改动调用方` }));
+      }
+      if (impact.boundaryViolationCount > 0) {
+        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: `⚠ 越界/敏感依赖 ${impact.boundaryViolationCount}` }));
+      }
+      if (impact.orphanCount > 0) {
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `孤儿导出 ${impact.orphanCount}` }));
+      }
+      if (impact.newEffectCount > 0) {
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `新增副作用 ${impact.newEffectCount}` }));
+      }
+      banner.append(skel);
+    }
+    scroll.append(banner);
+
+    if (!filteredFlows.length) {
+      scroll.append(h(doc, "div", { class: "av-empty" },
+        h(doc, "div", { text: "当前时间片暂无代码改动，可直接浏览整仓功能层→函数层架构总览。" }),
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-primary",
+          text: "进入功能层总览 →",
+          onClick: () => switchMode("arch"),
+        }),
+      ));
+      state.selected = null;
+      renderInspector();
+      return;
+    }
+
+    if (state.selectedFlowIdx >= filteredFlows.length) state.selectedFlowIdx = 0;
+    const activeFlow = filteredFlows[state.selectedFlowIdx];
+    if (state.selectedStepIdx >= activeFlow.steps.length) state.selectedStepIdx = 0;
+    const activeStep = activeFlow.steps[state.selectedStepIdx];
+    const isNarrowViewport = typeof window !== "undefined" && Number(window.innerWidth) > 0 && window.innerWidth <= 680;
+    if (!isNarrowViewport && (!state.selected || state.selected.kind !== "step")) {
+      state.selected = { kind: "step", id: `${activeFlow.id}:${state.selectedStepIdx}`, data: { flow: activeFlow, step: activeStep, stepIdx: state.selectedStepIdx } };
+    }
+
+    const flowsList = h(doc, "div", { class: "av-flows-list" });
+    filteredFlows.forEach((flow, fIdx) => {
+      const group = h(doc, "section", { class: "av-flow-group", dataset: { atlasFlow: flow.id } });
+      group.append(h(doc, "div", { class: "av-flow-group-head" },
+        h(doc, "div", null,
+          h(doc, "div", { class: "av-flow-group-title", text: flow.title }),
+          flow.trigger ? h(doc, "div", { class: "av-flow-group-trigger", text: flow.trigger }) : null,
+        ),
+        h(doc, "span", {
+          class: flow.source === "ai" ? "av-badge-ai" : "av-search-tag",
+          text: flow.source === "ai" ? "AI 语义流程" : "静态调用推导",
+        }),
+      ));
+
+      const ribbon = h(doc, "div", { class: "av-step-ribbon" });
+      flow.steps.forEach((step, sIdx) => {
+        if (sIdx > 0) {
+          ribbon.append(h(doc, "div", { class: "av-step-arrow-col" },
+            h(doc, "span", { class: "av-step-arrow-glyph", text: "→" }),
+            h(doc, "span", { text: LINK_LABELS[step.verifiedLink] || "流转" }),
+          ));
+        }
+        const isSel = state.selected?.kind === "step" && state.selected.id === `${flow.id}:${sIdx}`;
+        const mod = findModule(step.moduleId);
+        const sub = step.submoduleId ? findSubmodule(step.submoduleId) : null;
+        const fileRef = step.symbolName ? `${basename(step.path)}#${step.symbolName}` : basename(step.path);
+        const scopeRef = [sub?.name, mod?.name || step.moduleId].filter(Boolean).join(" · ");
+        const coordText = scopeRef ? `${fileRef} · ${scopeRef}` : fileRef;
+
+        let cardCls = "av-step-card";
+        if (isSel) cardCls += " is-selected";
+        if (step.change === "added") cardCls += " is-added";
+        else if (step.change === "modified") cardCls += " is-changed";
+
+        const selectStep = () => {
+          state.selectedFlowIdx = fIdx;
+          state.selectedStepIdx = sIdx;
+          state.codeTab = step.symbolId ? "symbolDiff" : "diff";
+          state.selected = { kind: "step", id: `${flow.id}:${sIdx}`, data: { flow, step, stepIdx: sIdx } };
+          renderAll();
+        };
+        ribbon.append(h(doc, "div", {
+          class: cardCls,
+          tabindex: "0",
+          role: "button",
+          "aria-label": `步骤 ${sIdx + 1}：${step.label}`,
+          "aria-selected": isSel ? "true" : "false",
+          dataset: { atlasFlowStep: `${fIdx}:${sIdx}` },
+          onClick: selectStep,
+          onKeydown: ev => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              if (typeof ev.preventDefault === "function") ev.preventDefault();
+              selectStep();
+            }
+          },
+        },
+          h(doc, "div", { class: "av-step-top" },
+            h(doc, "span", { class: "av-step-num", text: String(sIdx + 1) }),
+            h(doc, "span", { class: "av-step-label", text: step.label, title: step.label }),
+            step.change && step.change !== "unchanged"
+              ? h(doc, "span", { class: `av-pill av-chg-${step.change}`, text: changeLabel(step.change) })
+              : null,
+          ),
+          h(doc, "div", { class: "av-step-loc", text: coordText, title: `${step.path}${step.symbolName ? "#" + step.symbolName : ""} (${[mod?.name || step.moduleId, sub?.name].filter(Boolean).join(" › ")})` }),
+          step.summary ? h(doc, "div", { class: "av-step-sub", text: step.summary, title: step.summary }) : null,
+          step.changeNote ? h(doc, "div", { class: "av-step-note", text: step.changeNote }) : null,
+          step.riskCount > 0
+            ? h(doc, "div", { class: "av-step-risks" },
+              h(doc, "span", { class: `av-skel-chip ${step.highRisk ? "is-danger" : "is-warn"}`, text: `⚠ ${step.riskCount} 风险提示` }),
+            )
+            : null,
+        ));
+      });
+      group.append(ribbon);
+      flowsList.append(group);
+    });
+    scroll.append(flowsList);
+
+    const allRisks = data.risks || [];
+    if (allRisks.length > 0 && (impact.scale !== "local" || allRisks.some(r => r.severity === "high"))) {
+      const riskSec = h(doc, "section", { class: "av-flow-group", style: "margin-top:14px;" },
+        h(doc, "div", { class: "av-flow-group-head" },
+          h(doc, "div", { class: "av-flow-group-title", text: `本次边界与潜在 Bug 检查点 (${allRisks.length})` }),
+        ),
+      );
+      for (const risk of allRisks.slice(0, 12)) riskSec.append(renderRiskCard(risk));
+      scroll.append(riskSec);
+    }
+
+    renderInspector();
+  }
+
+  // ---------------- VIEW 2: Left-to-Right Spatial Architecture Schematic (4D -> 3D -> 2D -> 1D) ----------------
+  function renderArchView() {
+    clearStage();
+    const data = ov();
+    if (!data) {
+      stage.append(h(doc, "div", { class: "av-empty", text: "正在等待图谱数据…" }));
+      return;
+    }
+
+    if (data.mode === "2d" && state.level === "4d") {
+      state.level = "2d";
+      state.moduleId = data.modules[0]?.id || null;
+    }
+
+    // Breadcrumb & Spatial Navigation Bar (single-row crisp bar + compact AI menu on narrow stages!)
+    const crumbs = h(doc, "div", { class: "av-crumb-bar", dataset: { atlasBreadcrumbs: "1" } });
+    const trail = h(doc, "div", { class: "av-crumb-trail" },
+      h(doc, "button", { type: "button", class: "av-nav-btn", text: "←", title: "后退 (Alt+←)", disabled: state.historyIdx <= 0, onClick: goBack }),
+      h(doc, "button", { type: "button", class: "av-nav-btn", text: "→", title: "前进 (Alt+→)", disabled: state.historyIdx >= state.history.length - 1, onClick: goForward }),
+    );
+
+    if (data.mode !== "2d") {
+      trail.append(h(doc, "button", {
+        type: "button",
+        class: `av-crumb${state.level === "4d" ? " is-current" : ""}`,
+        onClick: () => { if (state.level !== "4d") pushArchNav({ level: "4d" }); },
+      }, h(doc, "span", { class: "av-dim-tag", text: "功能层" }), h(doc, "span", { class: "av-crumb-text", text: "整仓总览" })));
+    }
+    if (state.moduleId && (state.level === "3d" || state.level === "2d" || state.level === "1d")) {
+      const mod = findModule(state.moduleId);
+      if (data.mode !== "2d") trail.append(h(doc, "span", { class: "av-crumb-sep", text: "›" }));
+      const has3d = (data.submodules || []).some(s => s.moduleId === state.moduleId);
+      const modLabel = mod?.name || state.moduleId;
+      trail.append(h(doc, "button", {
+        type: "button",
+        class: `av-crumb${state.level === "3d" || (!has3d && state.level === "2d") ? " is-current" : ""}`,
+        title: modLabel,
+        onClick: () => drillIntoModule(state.moduleId),
+      }, h(doc, "span", { class: "av-dim-tag", text: has3d ? "结构层" : "代码层" }), h(doc, "span", { class: "av-crumb-text", text: modLabel })));
+    }
+    if (state.submoduleId && (state.level === "2d" || state.level === "1d")) {
+      const sub = findSubmodule(state.submoduleId);
+      const subLabel = sub?.name || state.submoduleId;
+      trail.append(
+        h(doc, "span", { class: "av-crumb-sep", text: "›" }),
+        h(doc, "button", {
+          type: "button",
+          class: `av-crumb${state.level === "2d" ? " is-current" : ""}`,
+          title: subLabel,
+          onClick: () => drillIntoSubmodule(state.moduleId, state.submoduleId),
+        }, h(doc, "span", { class: "av-dim-tag", text: "代码层" }), h(doc, "span", { class: "av-crumb-text", text: subLabel })),
+      );
+    }
+    if (state.filePath && state.level === "1d") {
+      const fname = basename(state.filePath);
+      trail.append(
+        h(doc, "span", { class: "av-crumb-sep", text: "›" }),
+        h(doc, "span", { class: "av-crumb is-current", title: state.filePath },
+          h(doc, "span", { class: "av-dim-tag", text: "函数层" }), h(doc, "span", { class: "av-crumb-text", text: fname })),
+      );
+    }
+
+    const actions = h(doc, "div", { class: "av-crumb-actions" });
+    const aiButtons = [];
+    const closeAiMenu = () => {
+      state.aiMenuOpen = false;
+      if (activeAiMenuEl) activeAiMenuEl.classList.remove("is-open");
+    };
+
+    const layer = state.level;
+    const dimSpec = onAnnotate ? null : buildCurrentDimAnnotateSpec(data);
+    const icon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+    const layerAction = onAnnotate
+      ? (english ? `Annotate ${ENGLISH_LAYER_TITLES[layer]}` : `补全整个${LAYER_TITLES[layer]}`)
+      : `${icon} ${dimSpec.total > 0 && dimSpec.annotated >= dimSpec.total ? "重补" : "补全"}${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`;
+    aiButtons.push(h(doc, "button", {
+      type: "button",
+      class: "av-ai-nudge-btn",
+      dataset: { atlasAiPromptBtn: layer },
+      title: onAnnotate ? layerAction : hostCaps.canDispatchAgent
+        ? `点击派发 Agent 补全当前${dimSpec.dimLabel}`
+        : `点击获取或复制当前${dimSpec.dimLabel}的精准 AI 补全指令`,
+      text: layerAction,
+      onClick: ev => {
+        ev.stopPropagation();
+        closeAiMenu();
+        if (onAnnotate) void annotateNative({ scope: "layer", layer });
+        else openAnnotateModal(dimSpec);
+      },
+    }));
+
+    if (state.level === "4d" || (data.mode === "2d" && state.level === "2d")) {
+      aiButtons.push(h(doc, "button", {
+        type: "button",
+        class: "av-annotate-all-btn",
+        dataset: { atlasAnnotateAll: "1" },
+        title: onAnnotate
+          ? (english ? "Start annotation across all four layers" : "启动全仓四层标注")
+          : "一次性从功能层到核心函数层全仓补全说明（含测试目录，支持断点续跑）",
+        text: onAnnotate && english ? "Annotate all four layers" : "🚀 全仓四层补全",
+        onClick: ev => {
+          ev.stopPropagation();
+          closeAiMenu();
+          if (onAnnotate) void annotateNative({ scope: "all" });
+          else openAnnotateModal(buildFullRepoAnnotateSpec(data));
+        },
+      }));
+    }
+
+    if (aiButtons.length) {
+      const aiMenu = h(doc, "div", { class: `av-ai-menu${aiButtons.length > 1 ? " has-multi" : ""}` });
+      const menuTrigger = h(doc, "button", {
+        type: "button",
+        class: "av-ai-menu-trigger",
+        dataset: { atlasAiMenuBtn: "1" },
+        text: onAnnotate && english ? "AI annotations ▾" : `${icon} AI 注释 ▾`,
+        onClick: ev => {
+          ev.stopPropagation();
+          state.aiMenuOpen = !state.aiMenuOpen;
+          state.scopeOpen = false;
+          state.searchOpen = false;
+          renderPopovers();
+          aiMenu.classList.toggle("is-open", state.aiMenuOpen);
+        },
+      });
+      const menuItems = h(doc, "div", { class: "av-ai-menu-items" }, aiButtons);
+      aiMenu.append(menuTrigger, menuItems);
+      activeAiMenuEl = aiMenu;
+      actions.append(aiMenu);
+    }
+
+    if ((data.impact?.changedFileCount || 0) > 0) {
+      actions.append(h(doc, "button", {
+        type: "button",
+        class: `av-chip-btn${state.onlyChanged ? " is-active" : ""}`,
+        text: state.onlyChanged ? "仅看变动项 ✓" : "只看变动项",
+        onClick: () => { state.onlyChanged = !state.onlyChanged; renderArchView(); },
+      }));
+    }
+
+    crumbs.append(trail, actions);
+    stage.append(crumbs);
+
+    const dirLabel = state.level === "4d" ? "滚轮缩放 · 拖拽平移 · 左(入口) → 右(依赖)"
+      : state.level === "3d" ? "滚轮缩放 · 外部上游 → 功能板块边界 → 外部依赖"
+      : state.level === "2d" ? "滚轮缩放 · 外部调用 → 代码文件流 → 外部依赖"
+      : "滚轮缩放 · 左(入口) → 右(辅助) · 点连线/端口查看调用语义";
+
+    if (state.level === "4d") renderLevel4D(data, dirLabel);
+    else if (state.level === "3d") renderLevel3D(data, dirLabel);
+    else if (state.level === "2d") renderLevel2D(data, dirLabel);
+    else renderLevel1D(data, dirLabel);
+
+    renderInspector();
+  }
+
+  // ---- 4D Spatial Left-to-Right Schematic ----
+  function renderLevel4D(data, hintText = "") {
+    const primaryLayerIds = new Set((data.layers || []).filter(l => l.emphasis !== "peripheral").map(l => l.id));
+    const layerRank = new Map((data.layers || []).map(l => [l.id, l.rank]));
+
+    let prodMods = (data.modules || []).filter(m => primaryLayerIds.has(m.layerId));
+    let testMods = (data.modules || []).filter(m => !primaryLayerIds.has(m.layerId));
+    if (state.onlyChanged) {
+      prodMods = prodMods.filter(m => m.change !== "unchanged");
+      testMods = testMods.filter(m => m.change !== "unchanged");
+    }
+    if (!prodMods.length && testMods.length) {
+      prodMods = testMods;
+      testMods = [];
+    }
+
+    const prodIds = new Set(prodMods.map(m => m.id));
+    const prodRels = (data.relations || []).filter(r => prodIds.has(r.from) && prodIds.has(r.to));
+
+    const items = prodMods.map(m => ({
+      id: m.id,
+      mod: m,
+      hintCol: layerRank.get(m.layerId) ?? 1,
+      sortWeight: m.fileCount + (m.change !== "unchanged" ? 1000 : 0),
+    }));
+    const columns = computeLeftToRightColumns(items, prodRels, { maxCols: 4, maxPerCol: 5, respectHint: true });
+
+    const NODE_W = 258, NODE_H = 148, COL_GAP = 168, ROW_GAP = 28;
+    const PAD_X = 72, PAD_TOP = 116, PAD_BOTTOM = 104;
+
+    const maxRows = Math.max(1, ...columns.map(c => c.length));
+    const contentH = maxRows * NODE_H + (maxRows - 1) * ROW_GAP;
+    const boardW = Math.max(820, PAD_X * 2 + columns.length * NODE_W + Math.max(0, columns.length - 1) * COL_GAP);
+    const boardH = Math.max(480, PAD_TOP + contentH + PAD_BOTTOM);
+
+    const viewKey = `4d:${state.onlyChanged}:${payload.revision}`;
+    const board = createSpatialBoard(boardW, boardH, viewKey, {
+      hintText,
+      onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
+    });
+    activeBoardCleanup = board.viewport._cleanupPan;
+
+    // Position nodes & column headers
+    const boxes = new Map();
+    const labelObstacles = [];
+    const hasIn = new Set(prodRels.map(r => r.to));
+    const hasOut = new Set(prodRels.map(r => r.from));
+
+    const colTitles = columns.length === 1 ? ["核心架构板块"]
+      : columns.length === 2 ? ["上游入口与调用层", "核心实现与底座"]
+      : columns.length === 3 ? ["入口与交互", "核心业务主干", "支撑与底层引擎"]
+      : columns.map((_, i) => i === 0 ? "入口与交互" : i === columns.length - 1 ? "底层引擎与底座" : `核心流转 L${i}`);
+
+    columns.forEach((col, ci) => {
+      const cx = PAD_X + ci * (NODE_W + COL_GAP);
+      const colH = col.length * NODE_H + (col.length - 1) * ROW_GAP;
+      const startY = PAD_TOP + (contentH - colH) / 2;
+      const hdrTop = PAD_TOP - 34;
+
+      const hdr = h(doc, "div", { class: "av-col-header" },
+        h(doc, "span", { text: colTitles[ci] || `层级 ${ci + 1}` }),
+        h(doc, "span", { class: "av-col-header-line" }),
+      );
+      hdr.style.left = `${cx}px`;
+      hdr.style.top = `${hdrTop}px`;
+      hdr.style.width = `${NODE_W}px`;
+      board.world.append(hdr);
+      labelObstacles.push({ x: cx, y: hdrTop - 4, w: NODE_W, h: 24 });
+
+      col.forEach((item, ri) => {
+        const mod = item.mod;
+        const cy = startY + ri * (NODE_H + ROW_GAP);
+        const box = { x: cx, y: cy, w: NODE_W, h: NODE_H, col: ci, row: ri };
+        boxes.set(mod.id, box);
+        board.setBox(mod.id, box);
+        labelObstacles.push({ x: cx, y: cy, w: NODE_W, h: NODE_H });
+
+        const isSel = state.selected?.kind === "module" && state.selected.id === mod.id;
+        let cls = "av-node";
+        if (mod.change === "added") cls += " is-added";
+        else if (mod.change === "modified") cls += " is-changed";
+        else if (mod.change === "removed") cls += " is-removed";
+        if (isSel) cls += " is-selected";
+
+        const metaBits = [];
+        if (mod.change !== "unchanged") {
+          metaBits.push(h(doc, "span", { class: `av-dot av-dot-${mod.change}` }));
+          metaBits.push(h(doc, "span", { text: mod.changedCount ? `${mod.changedCount}改` : changeLabel(mod.change) }));
+        }
+        metaBits.push(h(doc, "span", { text: `${mod.fileCount}文件` }));
+
+        const summaryText = mod.summary || mod.autoSummary || "";
+        const caps = (mod.capabilities || []).slice(0, 3);
+
+        const selectMod = () => {
+          state.selected = { kind: "module", id: mod.id, data: mod };
+          for (const el of board.nodeRegistry.values()) {
+            el.classList.remove("is-selected");
+            if (el.getAttribute?.("role") === "button") el.setAttribute("aria-selected", "false");
+          }
+          card.classList.add("is-selected");
+          card.setAttribute("aria-selected", "true");
+          board.applyHighlight(mod.id);
+          renderInspector();
+        };
+        const card = h(doc, "article", {
+          class: cls,
+          dataset: { atlasModule: mod.id },
+          onMouseEnter: () => board.applyHighlight(mod.id),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => { ev.stopPropagation(); selectMod(); },
+          onDblClick: ev => { ev.stopPropagation(); drillIntoModule(mod.id); },
+        },
+          h(doc, "span", { class: `av-port-dot is-left${hasIn.has(mod.id) ? " has-link" : ""}` }),
+          h(doc, "span", { class: `av-port-dot is-right${hasOut.has(mod.id) ? " has-link" : ""}` }),
+          h(doc, "div", { class: "av-node-top" },
+            h(doc, "span", { class: "av-node-name", text: mod.name, title: `${mod.name} (${mod.id})` }),
+            h(doc, "span", { class: "av-node-meta" }, metaBits),
+          ),
+          h(doc, "div", { class: "av-node-summary", text: summaryText }),
+          caps.length ? h(doc, "div", { class: "av-caps" }, caps.map(c => h(doc, "span", { class: "av-cap", text: c }))) : h(doc, "div", { class: "av-caps" }),
+          h(doc, "div", { class: "av-node-foot" },
+            h(doc, "span", { class: "av-node-foot-left" },
+              mod.annotationSource === "ai"
+                ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 语义抽象" })
+                : renderSourceBadge(doc, mod.annotationSource),
+              h(doc, "span", { text: mod.scope }),
+              mod.stale ? h(doc, "span", { class: "av-badge-stale", text: "待更新" }) : null,
+            ),
+            mod.change !== "removed"
+              ? h(doc, "button", {
+                type: "button",
+                class: "av-drill-btn",
+                dataset: { atlasDrillMod: mod.id },
+                text: mod.hasSubmodules ? `进入结构层 (${mod.submoduleCount}) →` : "进入代码层 →",
+                onClick: ev => { ev.stopPropagation(); drillIntoModule(mod.id); },
+              })
+              : h(doc, "span", { text: "已退役" }),
+          ),
+        );
+        card.style.left = `${cx}px`;
+        card.style.top = `${cy}px`;
+        card.style.width = `${NODE_W}px`;
+        card.style.height = `${NODE_H}px`;
+        board.world.append(card);
+        board.nodeRegistry.set(mod.id, card);
+        board.bindKeyboardNode(card, {
+          id: mod.id,
+          label: `功能板块 ${mod.name}（${mod.fileCount} 文件）`,
+          onSelect: selectMod,
+          onDrill: mod.change !== "removed" ? () => drillIntoModule(mod.id) : null,
+        });
+      });
+    });
+
+    // Draw L->R schematic edges with log-scaled thickness & obstacle-aware gutter pills
+    const counters = { same: 0, skip: 0, back: 0 };
+    const placedLabels = [];
+    for (const rel of prodRels) {
+      const a = boxes.get(rel.from);
+      const b = boxes.get(rel.to);
+      if (!a || !b) continue;
+      const geom = routeSchematicEdge(a, b, counters, { corridorTop: PAD_TOP - 52, corridorBottom: PAD_TOP + contentH + 14 });
+      const sw = computeEdgeStroke(rel.calls, rel.imports);
+      const cls = [
+        rel.protocol ? "is-proto" : "",
+        !rel.primary && !rel.protocol ? "is-secondary" : sw.tier,
+        rel.change === "added" ? "is-added" : rel.change === "modified" ? "is-modified" : "",
+      ].filter(Boolean).join(" ");
+
+      const showPill = rel.primary || rel.protocol || prodRels.length <= 8;
+      let pillText = "";
+      if (showPill) {
+        if (rel.label) pillText = rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label;
+        else if (rel.protocol) pillText = "协议桥接";
+        else pillText = rel.calls ? `${rel.calls} 调用` : `${rel.imports} 导入`;
+      }
+      const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, pillText, labelObstacles, placedLabels);
+      board.addWire({
+        d: geom.d,
+        from: rel.from,
+        to: rel.to,
+        edgeKey: `${rel.from}->${rel.to}`,
+        cls,
+        strokeWidth: rel.protocol ? Math.max(1.7, sw.width) : sw.width,
+        marker: rel.protocol ? "url(#arr-proto)" : "url(#arr-def)",
+        litMarker: rel.protocol ? "url(#arr-proto)" : rel.change === "added" ? "url(#arr-add)" : rel.change === "modified" ? "url(#arr-mod)" : "url(#arr-lit)",
+        label: pillText,
+        labelTitle: rel.label || pillText,
+        labelX: lblPos.x,
+        labelY: lblPos.y,
+        isProto: Boolean(rel.protocol),
+        onClick: () => {
+          state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "4d" } };
+          board.applyHighlight(null);
+          renderInspector();
+        },
+      });
+    }
+
+    // Peripheral test modules dock quietly in bottom-right floor drawer so they never hijack main spine.
+    if (testMods.length) {
+      const dockKey = "4d:tests";
+      const open = state.expandedTrays.has(dockKey);
+      const dock = h(doc, "div", { class: "av-floor-dock", onClick: ev => ev.stopPropagation() });
+      if (open) {
+        const drawer = h(doc, "div", { class: "av-dock-drawer" });
+        for (const m of testMods) {
+          drawer.append(h(doc, "button", {
+            type: "button",
+            class: "av-dock-row",
+            dataset: { atlasModule: m.id },
+            onClick: () => drillIntoModule(m.id),
+          },
+            h(doc, "span", { text: `${m.name} (${m.fileCount} 文件)` }),
+            h(doc, "span", { style: "color:var(--accent);font-size:11px;", text: m.hasSubmodules ? "进入结构层 →" : "进入代码层 →" }),
+          ));
+        }
+        dock.append(drawer);
+      }
+      const totalTestFiles = testMods.reduce((s, m) => s + m.fileCount, 0);
+      dock.append(h(doc, "button", {
+        type: "button",
+        class: "av-dock-pill",
+        onClick: () => {
+          if (open) state.expandedTrays.delete(dockKey); else state.expandedTrays.add(dockKey);
+          renderArchView();
+        },
+      },
+        h(doc, "span", { text: `测试与验证板块 (${testMods.length} 个 · ${totalTestFiles} 文件)` }),
+        h(doc, "span", { text: open ? "收起 ▾" : "展开 ▴" }),
+      ));
+      board.viewport.append(dock);
+    }
+
+    board.applyHighlight(null);
+    stage.append(board.viewport);
+  }
+
+  // ---- 3D Fractal Nested Container Board (Outward Wall Ports + Visible Foundation Bus!) ----
+  function renderLevel3D(data, hintText = "") {
+    const mid = state.moduleId;
+    const mod = findModule(mid);
+    const allSubs = (data.submodules || []).filter(s => s.moduleId === mid);
+    const subRels = (data.submoduleRelations || []).filter(r => r.moduleId === mid);
+
+    const business = allSubs.filter(s => !s.isHub && !s.isTest && (!state.onlyChanged || s.change !== "unchanged"));
+    const hubs = allSubs.filter(s => s.isHub && (!state.onlyChanged || s.change !== "unchanged"));
+    const tests = allSubs.filter(s => s.isTest && (!state.onlyChanged || s.change !== "unchanged"));
+
+    const bizIds = new Set(business.map(s => s.id));
+    const bizRels = subRels.filter(r => bizIds.has(r.from) && bizIds.has(r.to));
+    const hubIds = new Set(hubs.map(s => s.id));
+    const hubRels = subRels.filter(r => bizIds.has(r.from) && hubIds.has(r.to));
+
+    // External 4D relationships crossing into / out of this 4D container frame!
+    const sortExt = (a, b) => (isTestModule(a.peer) ? 1 : 0) - (isTestModule(b.peer) ? 1 : 0) || (b.rel.weight || 0) - (a.rel.weight || 0);
+    const extIn = (data.relations || []).filter(r => r.to === mid).map(r => ({ peer: r.from, rel: r })).sort(sortExt);
+    const extOut = (data.relations || []).filter(r => r.from === mid).map(r => ({ peer: r.to, rel: r })).sort(sortExt);
+
+    const bizItems = business.map(s => ({
+      id: s.id,
+      sub: s,
+      sortWeight: s.fileCount + (s.change !== "unchanged" ? 500 : 0),
+    }));
+    const columns = computeLeftToRightColumns(bizItems, bizRels, { maxCols: 3, maxPerCol: 4 });
+
+    const NODE_W = 248, NODE_H = 132, COL_GAP = 112, ROW_GAP = 26;
+    const PORTAL_W = 188, PORTAL_H = 74, PORTAL_GAP = 20, EXT_GAP = 128;
+    const FRAME_PAD_X = 64, FRAME_PAD_TOP = 64, FRAME_PAD_BOTTOM = 44;
+    const HUB_BUS_H = 54, HUB_BUS_GAP = 56;
+
+    const maxBizRows = Math.max(1, ...columns.map(c => c.length));
+    const bizAreaW = Math.max(NODE_W, columns.length * NODE_W + Math.max(0, columns.length - 1) * COL_GAP);
+    const bizAreaH = maxBizRows * NODE_H + (maxBizRows - 1) * ROW_GAP;
+    const hubExtraH = hubs.length ? (HUB_BUS_GAP + hubs.length * HUB_BUS_H + (hubs.length - 1) * 12) : 0;
+
+    const frameW = bizAreaW + FRAME_PAD_X * 2;
+    const frameH = Math.max(
+      FRAME_PAD_TOP + bizAreaH + hubExtraH + FRAME_PAD_BOTTOM,
+      Math.max(extIn.length, extOut.length) * (PORTAL_H + PORTAL_GAP) + 84,
+    );
+
+    const hasLeftZone = extIn.length > 0;
+    const hasRightZone = extOut.length > 0;
+    const frameX = 48 + (hasLeftZone ? PORTAL_W + EXT_GAP : 0);
+    const frameY = 58;
+    const boardW = frameX + frameW + (hasRightZone ? EXT_GAP + PORTAL_W : 0) + 48;
+    const boardH = frameY + frameH + 74;
+
+    const viewKey = `3d:${mid}:${state.onlyChanged}:${payload.revision}`;
+    const board = createSpatialBoard(boardW, boardH, viewKey, {
+      hintText,
+      onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
+    });
+    activeBoardCleanup = board.viewport._cleanupPan;
+
+    // 1. Visible Functional Module Boundary Frame!
+    const frameEl = h(doc, "div", { class: "av-container-frame", dataset: { atlasContainerFrame: "3d" } },
+      h(doc, "div", { class: "av-frame-badge" },
+        h(doc, "span", { class: "av-dim-tag", text: "功能板块容器" }),
+        h(doc, "span", { text: mod?.name || mid }),
+        h(doc, "span", { class: "av-frame-meta", text: `${mod?.fileCount || 0} 文件 · ${allSubs.length} 个子模块` }),
+      ),
+    );
+    frameEl.style.left = `${frameX}px`;
+    frameEl.style.top = `${frameY}px`;
+    frameEl.style.width = `${frameW}px`;
+    frameEl.style.height = `${frameH}px`;
+    board.world.append(frameEl);
+
+    // 2. Internal Business 3D Submodules (L->R inside the 4D Container Frame)
+    const boxes = new Map();
+    const labelObstacles = [];
+    const hasBizIn = new Set(bizRels.map(r => r.to));
+    const hasBizOut = new Set(bizRels.map(r => r.from));
+    for (const s of business) {
+      if (s.externalIn?.length) hasBizIn.add(s.id);
+      if (s.externalOut?.length) hasBizOut.add(s.id);
+    }
+
+    const bizTopY = frameY + FRAME_PAD_TOP;
+    columns.forEach((col, ci) => {
+      const cx = frameX + FRAME_PAD_X + ci * (NODE_W + COL_GAP);
+      const colH = col.length * NODE_H + (col.length - 1) * ROW_GAP;
+      const startY = bizTopY + (bizAreaH - colH) / 2;
+
+      col.forEach((item, ri) => {
+        const sub = item.sub;
+        const cy = startY + ri * (NODE_H + ROW_GAP);
+        const box = { x: cx, y: cy, w: NODE_W, h: NODE_H, col: ci, row: ri, isBottomInCol: ri === col.length - 1 };
+        boxes.set(sub.id, box);
+        board.setBox(sub.id, box);
+        labelObstacles.push({ x: cx, y: cy, w: NODE_W, h: NODE_H });
+
+        const isSel = state.selected?.kind === "submodule" && state.selected.id === sub.id;
+        let cls = "av-node";
+        if (sub.change === "added") cls += " is-added";
+        else if (sub.change === "modified") cls += " is-changed";
+        if (isSel) cls += " is-selected";
+
+        const selectSub = () => {
+          state.selected = { kind: "submodule", id: sub.id, data: sub };
+          for (const el of board.nodeRegistry.values()) {
+            el.classList.remove("is-selected");
+            if (el.getAttribute?.("role") === "button") el.setAttribute("aria-selected", "false");
+          }
+          card.classList.add("is-selected");
+          card.setAttribute("aria-selected", "true");
+          board.applyHighlight(sub.id);
+          renderInspector();
+        };
+        const card = h(doc, "article", {
+          class: cls,
+          dataset: { atlasSubmodule: sub.id },
+          onMouseEnter: () => board.applyHighlight(sub.id),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => { ev.stopPropagation(); selectSub(); },
+          onDblClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, sub.id); },
+        },
+          h(doc, "span", { class: `av-port-dot is-left${hasBizIn.has(sub.id) ? " has-link" : ""}` }),
+          h(doc, "span", { class: `av-port-dot is-right${hasBizOut.has(sub.id) ? " has-link" : ""}` }),
+          h(doc, "div", { class: "av-node-top" },
+            h(doc, "span", { class: "av-node-name", text: sub.name, title: sub.name }),
+            h(doc, "span", { class: "av-node-meta" },
+              sub.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${sub.change}` }) : null,
+              h(doc, "span", { text: `${sub.fileCount}文件` }),
+            ),
+          ),
+          h(doc, "div", { class: "av-node-summary", text: sub.summary || sub.autoSummary || `${sub.fileCount} 个核心源码文件` }),
+          sub.facts?.length ? h(doc, "div", { class: "av-caps" }, sub.facts.slice(0, 3).map(f => h(doc, "span", { class: "av-cap", text: f }))) : h(doc, "div", { class: "av-caps" }),
+          h(doc, "div", { class: "av-node-foot" },
+            h(doc, "span", { class: "av-node-foot-left" },
+              sub.annotationSource === "ai" ? h(doc, "span", { class: "av-badge-ai", text: "AI 归组" }) : renderSourceBadge(doc, sub.annotationSource),
+              sub.externalIn?.length || sub.externalOut?.length
+                ? h(doc, "span", { text: `· 外连 ${(sub.externalIn?.length || 0) + (sub.externalOut?.length || 0)}` })
+                : null,
+            ),
+            h(doc, "button", {
+              type: "button",
+              class: "av-drill-btn",
+              dataset: { atlasDrillSub: sub.id },
+              text: "进入代码层 →",
+              onClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, sub.id); },
+            }),
+          ),
+        );
+        card.style.left = `${cx}px`;
+        card.style.top = `${cy}px`;
+        card.style.width = `${NODE_W}px`;
+        card.style.height = `${NODE_H}px`;
+        board.world.append(card);
+        board.nodeRegistry.set(sub.id, card);
+        board.bindKeyboardNode(card, {
+          id: sub.id,
+          label: `结构子模块 ${sub.name}（${sub.fileCount} 文件）`,
+          onSelect: selectSub,
+          onDrill: () => drillIntoSubmodule(mid, sub.id),
+        });
+      });
+    });
+
+    // 3. Visible Horizontal `共享底座总线` (Foundation Bus) along the Container Floor!
+    const hubBoxes = new Map();
+    hubs.forEach((hub, hIdx) => {
+      const hx = frameX + FRAME_PAD_X;
+      const hy = bizTopY + bizAreaH + HUB_BUS_GAP + hIdx * (HUB_BUS_H + 12);
+      const hw = bizAreaW;
+      const hBox = { x: hx, y: hy, w: hw, h: HUB_BUS_H };
+      hubBoxes.set(hub.id, hBox);
+      board.setBox(hub.id, hBox);
+      labelObstacles.push(hBox);
+
+      const isSel = state.selected?.kind === "submodule" && state.selected.id === hub.id;
+      const selectHub = () => {
+        state.selected = { kind: "submodule", id: hub.id, data: hub };
+        for (const el of board.nodeRegistry.values()) {
+          el.classList.remove("is-selected");
+          if (el.getAttribute?.("role") === "button") el.setAttribute("aria-selected", "false");
+        }
+        busEl.classList.add("is-selected");
+        busEl.setAttribute("aria-selected", "true");
+        board.applyHighlight(hub.id);
+        renderInspector();
+      };
+      const busEl = h(doc, "div", {
+        class: `av-hub-bus${isSel ? " is-selected" : ""}${hub.change !== "unchanged" ? " is-changed" : ""}`,
+        dataset: { atlasHubBus: "1", atlasSubmodule: hub.id },
+        onMouseEnter: () => board.applyHighlight(hub.id),
+        onMouseLeave: () => board.applyHighlight(null),
+        onClick: ev => { ev.stopPropagation(); selectHub(); },
+        onDblClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, hub.id); },
+      },
+        h(doc, "span", { class: "av-hub-bus-tag", text: "共享底座总线" }),
+        h(doc, "div", { class: "av-hub-bus-main" },
+          h(doc, "span", { class: "av-hub-bus-name", text: `${hub.name} (${hub.fileCount} 文件)` }),
+          h(doc, "div", { class: "av-hub-bus-facts" }, (hub.facts || []).slice(0, 4).map(f => h(doc, "span", { class: "av-cap", text: f }))),
+        ),
+        h(doc, "button", {
+          type: "button",
+          class: "av-drill-btn",
+          dataset: { atlasDrillSub: hub.id },
+          text: "进入代码层 →",
+          onClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, hub.id); },
+        }),
+      );
+      busEl.style.left = `${hx}px`;
+      busEl.style.top = `${hy}px`;
+      busEl.style.width = `${hw}px`;
+      busEl.style.height = `${HUB_BUS_H}px`;
+      board.world.append(busEl);
+      board.nodeRegistry.set(hub.id, busEl);
+      board.bindKeyboardNode(busEl, {
+        id: hub.id,
+        label: `共享底座 ${hub.name}（${hub.fileCount} 文件）`,
+        onSelect: selectHub,
+        onDrill: () => drillIntoSubmodule(mid, hub.id),
+      });
+    });
+
+    // 4. Intra-Module Business 3D Wires (Budgeted top 10 ambient, rest reveal on hover!) + Hub Bus Drops
+    const counters = { same: 0, skip: 0, back: 0 };
+    const placedLabels3d = [];
+    const orderedBizRels = bizRels.slice().sort((a, b) =>
+      ((b.change !== "unchanged" ? 1 : 0) - (a.change !== "unchanged" ? 1 : 0))
+      || ((b.label ? 1 : 0) - (a.label ? 1 : 0))
+      || ((b.weight || 0) - (a.weight || 0)),
+    );
+    const MAX_AMBIENT_3D = 10;
+    let ambient3dVisible = 0;
+    let total3dWires = 0;
+    for (const rel of orderedBizRels) {
+      const a = boxes.get(rel.from);
+      const b = boxes.get(rel.to);
+      if (!a || !b) continue;
+      total3dWires += 1;
+      const keepVisible = ambient3dVisible < MAX_AMBIENT_3D || rel.change !== "unchanged";
+      if (keepVisible) ambient3dVisible += 1;
+      const geom = routeSchematicEdge(a, b, counters, { corridorTop: bizTopY - 10, corridorBottom: bizTopY + bizAreaH + 8 });
+      const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.15, max: 3.6 });
+      const label = rel.label ? (rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label) : (bizRels.length <= 6 && rel.calls ? `${rel.calls} 调用` : "");
+      const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, label, labelObstacles, placedLabels3d);
+      board.addWire({
+        d: geom.d,
+        from: rel.from,
+        to: rel.to,
+        edgeKey: `${rel.from}->${rel.to}`,
+        cls: [sw.tier, rel.change === "added" ? "is-added" : rel.change === "modified" ? "is-modified" : ""].filter(Boolean).join(" "),
+        strokeWidth: sw.width,
+        label,
+        labelTitle: rel.label || label,
+        labelX: lblPos.x,
+        labelY: lblPos.y,
+        ambientHidden: !keepVisible,
+        onClick: () => {
+          state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "3d" } };
+          board.applyHighlight(null);
+          renderInspector();
+        },
+      });
+    }
+    board.setBudgetHint(ambient3dVisible, total3dWires);
+
+    let hubLane = 0;
+    for (const rel of hubRels) {
+      const a = boxes.get(rel.from);
+      const hb = hubBoxes.get(rel.to);
+      if (!a || !hb) continue;
+      let d, lx, ly;
+      if (a.isBottomInCol) {
+        const dropX = a.x + a.w * 0.5;
+        d = `M ${dropX} ${a.y + a.h} L ${dropX} ${hb.y}`;
+        lx = dropX;
+        ly = (a.y + a.h + hb.y) / 2;
+      } else {
+        const gx = a.x + a.w + 18 + (hubLane++ % 3) * 9;
+        const sy = a.y + a.h - 18;
+        d = `M ${a.x + a.w} ${sy} C ${gx} ${sy}, ${gx} ${sy + 14}, ${gx} ${sy + 28} L ${gx} ${hb.y}`;
+        lx = gx;
+        ly = hb.y - 18;
+      }
+      const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.1, max: 2.6 });
+      const lblPos = placeEdgeLabel(lx, ly, rel.label || "", labelObstacles, placedLabels3d);
+      board.addWire({
+        d,
+        from: rel.from,
+        to: rel.to,
+        edgeKey: `${rel.from}->${rel.to}`,
+        cls: "is-hub",
+        strokeWidth: sw.width,
+        marker: "url(#arr-hub)",
+        litMarker: "url(#arr-lit)",
+        label: rel.label || "",
+        labelX: lblPos.x,
+        labelY: lblPos.y,
+        onClick: () => {
+          state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "3d" } };
+          board.applyHighlight(null);
+          renderInspector();
+        },
+      });
+    }
+
+    // 5. Left & Right Exterior 4D Portals + Boundary Wall Ports + Unbroken Fractal Wires!
+    const placeExteriorSide = (list, side) => {
+      if (!list.length) return;
+      const isLeft = side === "in";
+      const px = isLeft ? 48 : frameX + frameW + EXT_GAP;
+      const wallX = isLeft ? frameX : frameX + frameW;
+      const totalH = list.length * PORTAL_H + (list.length - 1) * PORTAL_GAP;
+      const startY = frameY + (frameH - totalH) / 2;
+
+      const zTitle = h(doc, "div", { class: "av-zone-title", text: isLeft ? `外部调用来源 (功能层 · ${list.length})` : `外部依赖去向 (功能层 · ${list.length})` });
+      zTitle.style.left = `${px}px`;
+      zTitle.style.top = `${Math.max(16, startY - 26)}px`;
+      zTitle.style.width = `${PORTAL_W}px`;
+      board.world.append(zTitle);
+
+      list.forEach(({ peer, rel }, idx) => {
+        const py = startY + idx * (PORTAL_H + PORTAL_GAP);
+        const portY = py + PORTAL_H / 2;
+        const peerMod = findModule(peer);
+        const portalId = `ext-${side}:${peer}`;
+        const testFlag = isTestModule(peer);
+
+        const portalEl = h(doc, "div", {
+          class: `av-portal-card${testFlag ? " is-test" : ""}${rel.protocol ? " is-proto" : ""}`,
+          dataset: { atlasExtPortal: `${side}:${peer}` },
+          onMouseEnter: () => board.applyHighlight(portalId),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => {
+            ev.stopPropagation();
+            state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "4d" } };
+            board.applyHighlight(portalId);
+            renderInspector();
+          },
+          onDblClick: ev => { ev.stopPropagation(); drillIntoModule(peer); },
+        },
+          h(doc, "div", { class: "av-portal-top" },
+            h(doc, "span", { class: "av-portal-name", text: peerMod?.name || peer }),
+            testFlag ? h(doc, "span", { class: "av-search-tag", text: "测试" }) : null,
+            rel.protocol ? h(doc, "span", { class: "av-badge-proto", text: "协议" }) : null,
+          ),
+          h(doc, "div", { class: "av-portal-sub", text: rel.label || (rel.protocol ? "跨语言协议桥接" : `${rel.calls} 调用 · ${rel.imports} 导入`) }),
+          h(doc, "div", { class: "av-portal-foot" },
+            h(doc, "span", { text: "外部功能板块" }),
+            h(doc, "button", {
+              type: "button",
+              class: "av-portal-jump",
+              text: "切入板块 ↗",
+              onClick: ev => { ev.stopPropagation(); drillIntoModule(peer); },
+            }),
+          ),
+        );
+        portalEl.style.left = `${px}px`;
+        portalEl.style.top = `${py}px`;
+        portalEl.style.width = `${PORTAL_W}px`;
+        portalEl.style.height = `${PORTAL_H}px`;
+        board.world.append(portalEl);
+        board.nodeRegistry.set(portalId, portalEl);
+        board.setBox(portalId, { x: px, y: py, w: PORTAL_W, h: PORTAL_H });
+
+        // Glowing Wall Port Terminal right ON the 4D container wall!
+        const wallPort = h(doc, "div", {
+          class: `av-wall-port${rel.protocol ? " is-proto" : ""}`,
+          title: `${isLeft ? `${peerMod?.name || peer} → ${mod?.name || mid}` : `${mod?.name || mid} → ${peerMod?.name || peer}`}${rel.label ? `：${rel.label}` : ""}`,
+          dataset: { atlasWallPort: `${side}:${peer}` },
+          onMouseEnter: () => board.applyHighlight(portalId),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => {
+            ev.stopPropagation();
+            state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "4d" } };
+            board.applyHighlight(portalId);
+            renderInspector();
+          },
+        });
+        wallPort.style.left = `${wallX}px`;
+        wallPort.style.top = `${portY}px`;
+        board.world.append(wallPort);
+
+        // Identify which internal 3D submodules (business or hub) connect through this wall port!
+        const matchedSubs = [];
+        for (const s of [...business, ...hubs]) {
+          const extList = isLeft ? (s.externalIn || []) : (s.externalOut || []);
+          const hit = extList.find(x => x.moduleId === peer);
+          if (hit) matchedSubs.push({ sub: s, ext: hit });
+        }
+        const matchedSubIds = matchedSubs.map(m => m.sub.id);
+
+        // Segment 1 (Exterior Trunk: Portal <-> Wall Port)
+        const trunkGeom = isLeft
+          ? bezierHorizontal(px + PORTAL_W, portY, wallX - 6, portY)
+          : bezierHorizontal(wallX + 6, portY, px, portY);
+        const trunkLabel = rel.protocol ? "协议桥接" : (rel.calls ? `${rel.calls} 调用` : `${rel.imports} 导入`);
+        const trunkSw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.35, max: 4.0, isTrunk: true });
+        board.addWire({
+          d: trunkGeom.d,
+          from: isLeft ? portalId : mid,
+          to: isLeft ? mid : portalId,
+          edgeKey: `${rel.from}->${rel.to}`,
+          cls: `is-trunk${rel.protocol ? " is-proto" : ""}${testFlag ? " is-test" : ""}`,
+          strokeWidth: trunkSw.width,
+          marker: rel.protocol ? "url(#arr-proto)" : "url(#arr-def)",
+          litMarker: rel.protocol ? "url(#arr-proto)" : "url(#arr-lit)",
+          label: trunkLabel,
+          labelX: trunkGeom.labelX,
+          labelY: trunkGeom.labelY - 12,
+          isProto: Boolean(rel.protocol),
+          tags: [portalId, ...matchedSubIds],
+          onClick: () => {
+            state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "4d" } };
+            board.applyHighlight(portalId);
+            renderInspector();
+          },
+        });
+
+        // Segment 2 (Interior Fan-In / Fan-Out: Wall Port <-> exact internal 3D Submodules!)
+        matchedSubs.forEach(({ sub, ext }, mIdx) => {
+          const bBox = boxes.get(sub.id) || hubBoxes.get(sub.id);
+          if (!bBox) return;
+          let fanD;
+          if (isLeft) {
+            const tx = bBox.x;
+            const ty = bBox.y + bBox.h / 2;
+            if (bBox.col === undefined || bBox.col === 0) {
+              fanD = bezierHorizontal(wallX + 6, portY, tx, ty).d;
+            } else {
+              // Target sits in col >= 1: arc cleanly along top inner frame margin!
+              const archY = frameY + 26 + (mIdx % 3) * 10;
+              fanD = `M ${wallX + 6} ${portY} C ${wallX + 26} ${portY}, ${wallX + 22} ${archY}, ${wallX + 46} ${archY} L ${tx - 32} ${archY} C ${tx - 14} ${archY}, ${tx - 16} ${ty}, ${tx} ${ty}`;
+            }
+          } else {
+            const sx = bBox.x + bBox.w;
+            const sy = bBox.y + bBox.h / 2;
+            const lastCol = Math.max(0, columns.length - 1);
+            if (bBox.col === undefined || bBox.col === lastCol) {
+              fanD = bezierHorizontal(sx, sy, wallX - 6, portY).d;
+            } else {
+              const archY = frameY + 26 + (mIdx % 3) * 10;
+              fanD = `M ${sx} ${sy} C ${sx + 16} ${sy}, ${sx + 14} ${archY}, ${sx + 32} ${archY} L ${wallX - 46} ${archY} C ${wallX - 22} ${archY}, ${wallX - 26} ${portY}, ${wallX - 6} ${portY}`;
+            }
+          }
+          board.addWire({
+            d: fanD,
+            from: isLeft ? portalId : sub.id,
+            to: isLeft ? sub.id : portalId,
+            edgeKey: `${rel.from}->${rel.to}`,
+            cls: testFlag ? "is-test" : "",
+            marker: "url(#arr-def)",
+            litMarker: "url(#arr-lit)",
+            tags: [portalId, sub.id],
+            onClick: () => {
+              state.selected = { kind: "edge", id: `${rel.from}->${rel.to}`, data: { edge: rel, dim: "4d", focusSub: sub.id, extDetail: ext } };
+              board.applyHighlight(sub.id);
+              renderInspector();
+            },
+          });
+        });
+      });
+    };
+
+    placeExteriorSide(extIn, "in");
+    placeExteriorSide(extOut, "out");
+
+    // Test 3D submodules dock quietly in bottom-right drawer
+    if (tests.length) {
+      const dockKey = `3d:${mid}:tests`;
+      const open = state.expandedTrays.has(dockKey);
+      const dock = h(doc, "div", { class: "av-floor-dock", onClick: ev => ev.stopPropagation() });
+      if (open) {
+        const drawer = h(doc, "div", { class: "av-dock-drawer" });
+        for (const t of tests) {
+          drawer.append(h(doc, "button", {
+            type: "button",
+            class: "av-dock-row",
+            dataset: { atlasSubmodule: t.id },
+            onClick: () => drillIntoSubmodule(mid, t.id),
+          }, h(doc, "span", { text: `${t.name} (${t.fileCount} 文件)` }), h(doc, "span", { style: "color:var(--accent);", text: "进入代码层 →" })));
+        }
+        dock.append(drawer);
+      }
+      dock.append(h(doc, "button", {
+        type: "button",
+        class: "av-dock-pill",
+        onClick: () => {
+          if (open) state.expandedTrays.delete(dockKey); else state.expandedTrays.add(dockKey);
+          renderArchView();
+        },
+      }, h(doc, "span", { text: `板块内测试子模块 (${tests.length})` }), h(doc, "span", { text: open ? "收起 ▾" : "展开 ▴" })));
+      board.viewport.append(dock);
+    }
+
+    board.applyHighlight(null);
+    stage.append(board.viewport);
+  }
+
+  // ---- 2D Fractal Nested Container Board (Files L->R + Crossing External 3D/4D Portals) ----
+  function renderLevel2D(data, hintText = "") {
+    const mid = state.moduleId;
+    const sid = state.submoduleId;
+    const mod = mid ? findModule(mid) : null;
+    const sub = sid ? findSubmodule(sid) : null;
+
+    let files = (data.files || []).filter(f => (sid ? f.submoduleId === sid : (!mid || f.moduleId === mid)));
+    if (state.onlyChanged) files = files.filter(f => f.change !== "unchanged");
+
+    const ranked = files.slice().sort((a, b) => {
+      const ca = a.change !== "unchanged" ? 0 : 1;
+      const cb = b.change !== "unchanged" ? 0 : 1;
+      if (ca !== cb) return ca - cb;
+      const ea = a.entrypoints?.length ? 1 : 0;
+      const eb = b.entrypoints?.length ? 1 : 0;
+      if (ea !== eb) return eb - ea;
+      const degA = (a.inCount || 0) + (a.outCount || 0);
+      const degB = (b.inCount || 0) + (b.outCount || 0);
+      if (degA !== degB) return degB - degA;
+      return a.path.localeCompare(b.path);
+    });
+
+    const trayKey = `2d:${mid}:${sid || "all"}`;
+    const expandAll = state.expandedTrays.has(trayKey) || ranked.length <= 16;
+    const primaryLimit = Math.max(12, ranked.filter(f => f.change !== "unchanged").length);
+    const shown = expandAll ? ranked : ranked.slice(0, primaryLimit);
+    const hidden = expandAll ? [] : ranked.slice(primaryLimit);
+
+    const shownSet = new Set(shown.map(f => f.path));
+    const allContainerSet = new Set(files.map(f => f.path));
+    const internalEdges = (data.fileEdges || []).filter(e => shownSet.has(e.from) && shownSet.has(e.to));
+
+    // Aggregate crossing edges into external 3D/4D portals!
+    const fileByPath = new Map((data.files || []).map(f => [f.path, f]));
+    const inPortalsMap = new Map();
+    const outPortalsMap = new Map();
+
+    const groupKeyFor = extFile => {
+      if (!extFile) return null;
+      if (extFile.moduleId === mid && extFile.submoduleId) {
+        const peerSub = findSubmodule(extFile.submoduleId);
+        return {
+          key: `sub:${extFile.submoduleId}`,
+          label: peerSub?.name || extFile.submoduleId,
+          tag: "同板块结构",
+          moduleId: extFile.moduleId,
+          submoduleId: extFile.submoduleId,
+          isTest: Boolean(peerSub?.isTest),
+        };
+      }
+      const peerMod = findModule(extFile.moduleId);
+      return {
+        key: `mod:${extFile.moduleId}`,
+        label: peerMod?.name || extFile.moduleId,
+        tag: "外部板块",
+        moduleId: extFile.moduleId,
+        submoduleId: null,
+        isTest: isTestModule(extFile.moduleId),
+      };
+    };
+
+    for (const fe of data.fileEdges || []) {
+      const fromIn = allContainerSet.has(fe.from);
+      const toIn = allContainerSet.has(fe.to);
+      if (fromIn && !toIn && shownSet.has(fe.from)) {
+        const g = groupKeyFor(fileByPath.get(fe.to));
+        if (!g) continue;
+        if (!outPortalsMap.has(g.key)) outPortalsMap.set(g.key, { ...g, calls: 0, imports: 0, edges: [], localFiles: new Set() });
+        const rec = outPortalsMap.get(g.key);
+        rec.calls += fe.calls || 0;
+        rec.imports += fe.imports || 0;
+        rec.edges.push(fe);
+        rec.localFiles.add(fe.from);
+      } else if (!fromIn && toIn && shownSet.has(fe.to)) {
+        const g = groupKeyFor(fileByPath.get(fe.from));
+        if (!g) continue;
+        if (!inPortalsMap.has(g.key)) inPortalsMap.set(g.key, { ...g, calls: 0, imports: 0, edges: [], localFiles: new Set() });
+        const rec = inPortalsMap.get(g.key);
+        rec.calls += fe.calls || 0;
+        rec.imports += fe.imports || 0;
+        rec.edges.push(fe);
+        rec.localFiles.add(fe.to);
+      }
+    }
+
+    const rankPortal = (a, b) => (a.isTest ? 1 : 0) - (b.isTest ? 1 : 0) || (b.calls * 3 + b.imports) - (a.calls * 3 + a.imports);
+    const inPortals = [...inPortalsMap.values()].sort(rankPortal).slice(0, 6);
+    const outPortals = [...outPortalsMap.values()].sort(rankPortal).slice(0, 6);
+
+    const fileItems = shown.map(f => ({
+      id: f.path,
+      file: f,
+      sortWeight: (f.change !== "unchanged" ? 500 : 0) + (f.inCount || 0) + (f.outCount || 0),
+    }));
+    const cols2d = shown.length > 24 ? 5 : 4;
+    const perCol2d = shown.length > 24 ? Math.max(6, Math.ceil(shown.length / cols2d)) : 5;
+    const columns = computeLeftToRightColumns(fileItems, internalEdges.map(e => ({ from: e.from, to: e.to, weight: e.calls * 3 + e.imports })), {
+      maxCols: cols2d, maxPerCol: perCol2d,
+    });
+
+    const NODE_W = 232, NODE_H = 114, COL_GAP = 104, ROW_GAP = 22;
+    const PORTAL_W = 184, PORTAL_H = 68, PORTAL_GAP = 18, EXT_GAP = 116;
+    const FRAME_PAD_X = 56, FRAME_PAD_TOP = 58, FRAME_PAD_BOTTOM = 44;
+
+    const maxRows = Math.max(1, ...columns.map(c => c.length));
+    const innerW = Math.max(NODE_W, columns.length * NODE_W + Math.max(0, columns.length - 1) * COL_GAP);
+    const innerH = maxRows * NODE_H + (maxRows - 1) * ROW_GAP;
+    const frameW = innerW + FRAME_PAD_X * 2;
+    const frameH = Math.max(FRAME_PAD_TOP + innerH + FRAME_PAD_BOTTOM, Math.max(inPortals.length, outPortals.length) * (PORTAL_H + PORTAL_GAP) + 72);
+
+    const frameX = 44 + (inPortals.length ? PORTAL_W + EXT_GAP : 0);
+    const frameY = 52;
+    const boardW = frameX + frameW + (outPortals.length ? EXT_GAP + PORTAL_W : 0) + 44;
+    const boardH = frameY + frameH + 72;
+
+    const viewKey = `2d:${mid}:${sid}:${expandAll}:${state.onlyChanged}:${payload.revision}`;
+    const board = createSpatialBoard(boardW, boardH, viewKey, {
+      hintText,
+      onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
+    });
+    activeBoardCleanup = board.viewport._cleanupPan;
+
+    // Container Frame
+    const frameTitle = sub ? sub.name : (mod?.name || "项目文件");
+    const frameTag = sub ? "结构子模块" : "代码容器";
+    const frameEl = h(doc, "div", { class: "av-container-frame", dataset: { atlasContainerFrame: "2d" } },
+      h(doc, "div", { class: "av-frame-badge" },
+        h(doc, "span", { class: "av-dim-tag", text: frameTag }),
+        h(doc, "span", { text: frameTitle }),
+        h(doc, "span", { class: "av-frame-meta", text: `显示 ${shown.length} / ${files.length} 文件` }),
+      ),
+    );
+    frameEl.style.left = `${frameX}px`;
+    frameEl.style.top = `${frameY}px`;
+    frameEl.style.width = `${frameW}px`;
+    frameEl.style.height = `${frameH}px`;
+    board.world.append(frameEl);
+
+    const boxes = new Map();
+    const labelObstacles2d = [];
+    const hasIn = new Set(internalEdges.map(e => e.to));
+    const hasOut = new Set(internalEdges.map(e => e.from));
+    for (const p of inPortals) for (const lf of p.localFiles) hasIn.add(lf);
+    for (const p of outPortals) for (const lf of p.localFiles) hasOut.add(lf);
+
+    const innerTopY = frameY + FRAME_PAD_TOP;
+    columns.forEach((col, ci) => {
+      const cx = frameX + FRAME_PAD_X + ci * (NODE_W + COL_GAP);
+      const colH = col.length * NODE_H + (col.length - 1) * ROW_GAP;
+      const startY = innerTopY + (innerH - colH) / 2;
+
+      col.forEach((item, ri) => {
+        const f = item.file;
+        const cy = startY + ri * (NODE_H + ROW_GAP);
+        const box = { x: cx, y: cy, w: NODE_W, h: NODE_H, col: ci, row: ri };
+        boxes.set(f.path, box);
+        board.setBox(f.path, box);
+        labelObstacles2d.push({ x: cx, y: cy, w: NODE_W, h: NODE_H });
+
+        const isSel = state.selected?.kind === "file" && state.selected.id === f.path;
+        let cls = "av-node";
+        if (f.change === "added") cls += " is-added";
+        else if (f.change === "modified") cls += " is-changed";
+        if (isSel) cls += " is-selected";
+
+        const selectFileCard = () => {
+          state.selected = { kind: "file", id: f.path, data: f };
+          state.codeTab = "diff";
+          for (const el of board.nodeRegistry.values()) {
+            el.classList.remove("is-selected");
+            if (el.getAttribute?.("role") === "button") el.setAttribute("aria-selected", "false");
+          }
+          card.classList.add("is-selected");
+          card.setAttribute("aria-selected", "true");
+          board.applyHighlight(f.path);
+          renderInspector();
+        };
+        const pills = [...(f.entrypoints || []), ...(f.facts || [])].slice(0, 3);
+        const card = h(doc, "article", {
+          class: cls,
+          dataset: { atlasFile: f.path },
+          onMouseEnter: () => board.applyHighlight(f.path),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => { ev.stopPropagation(); selectFileCard(); },
+          onDblClick: ev => { ev.stopPropagation(); drillIntoFile(f.path); },
+        },
+          h(doc, "span", { class: `av-port-dot is-left${hasIn.has(f.path) ? " has-link" : ""}` }),
+          h(doc, "span", { class: `av-port-dot is-right${hasOut.has(f.path) ? " has-link" : ""}` }),
+          h(doc, "div", { class: "av-node-top" },
+            h(doc, "span", { class: "av-node-name", text: basename(f.path), title: f.path }),
+            h(doc, "span", { class: "av-node-meta" },
+              f.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${f.change}` }) : null,
+              h(doc, "span", { text: `入${f.inCount}·出${f.outCount}` }),
+            ),
+          ),
+          h(doc, "div", { class: "av-node-summary", text: f.summary || f.autoSummary || (f.dir === "." ? "./" : f.dir) }),
+          pills.length ? h(doc, "div", { class: "av-caps" }, pills.map(p => h(doc, "span", { class: "av-cap", text: p }))) : h(doc, "div", { class: "av-caps" }),
+          h(doc, "div", { class: "av-node-foot" },
+            h(doc, "span", { class: "av-node-foot-left" },
+              f.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 文件注释" }) : null,
+              h(doc, "span", { text: f.dir === "." ? "./" : f.dir }),
+            ),
+            h(doc, "button", {
+              type: "button",
+              class: "av-drill-btn",
+              dataset: { atlasDrillFile: f.path },
+              text: "进入函数层 →",
+              onClick: ev => { ev.stopPropagation(); drillIntoFile(f.path); },
+            }),
+          ),
+        );
+        card.style.left = `${cx}px`;
+        card.style.top = `${cy}px`;
+        card.style.width = `${NODE_W}px`;
+        card.style.height = `${NODE_H}px`;
+        board.world.append(card);
+        board.nodeRegistry.set(f.path, card);
+        board.bindKeyboardNode(card, {
+          id: f.path,
+          label: `代码文件 ${basename(f.path)}`,
+          onSelect: selectFileCard,
+          onDrill: () => drillIntoFile(f.path),
+        });
+      });
+    });
+
+    // Intra-container 2D file wires (strict anti-spiderweb budget: top 10 ambient, rest reveal on hover!)
+    const counters = { same: 0, skip: 0, back: 0 };
+    const placedLabels2d = [];
+    let labeledShown2d = 0;
+    const MAX_AMBIENT_2D = 10;
+    let ambient2dVisible = 0;
+    let total2dWires = 0;
+    const ordered2dEdges = internalEdges.slice().sort((a, b) =>
+      ((b.added > 0 ? 1 : 0) - (a.added > 0 ? 1 : 0))
+      || ((b.label ? 1 : 0) - (a.label ? 1 : 0))
+      || ((b.calls * 3 + b.imports) - (a.calls * 3 + a.imports)),
+    );
+    for (const fe of ordered2dEdges) {
+      const a = boxes.get(fe.from);
+      const b = boxes.get(fe.to);
+      if (!a || !b) continue;
+      total2dWires += 1;
+      const keepVisible = ambient2dVisible < MAX_AMBIENT_2D || fe.added > 0;
+      if (keepVisible) ambient2dVisible += 1;
+      const geom = routeSchematicEdge(a, b, counters, { corridorTop: innerTopY - 8, corridorBottom: innerTopY + innerH + 8 });
+      const sw = computeEdgeStroke(fe.calls, fe.imports, { base: 1.15, max: 3.4 });
+      const showPill = Boolean(fe.label) && labeledShown2d < 10;
+      if (showPill) labeledShown2d += 1;
+      const pillLabel = showPill ? shortPill(fe.label, 12) : "";
+      const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, pillLabel, labelObstacles2d, placedLabels2d);
+      board.addWire({
+        d: geom.d,
+        from: fe.from,
+        to: fe.to,
+        edgeKey: `${fe.from}->${fe.to}`,
+        cls: [sw.tier, fe.added > 0 ? "is-added" : ""].filter(Boolean).join(" "),
+        strokeWidth: sw.width,
+        label: pillLabel,
+        labelTitle: fe.label || "",
+        labelX: lblPos.x,
+        labelY: lblPos.y,
+        ambientHidden: !keepVisible,
+        onClick: () => {
+          state.selected = { kind: "edge", id: `${fe.from}->${fe.to}`, data: { edge: fe, dim: "2d" } };
+          board.applyHighlight(null);
+          renderInspector();
+        },
+      });
+    }
+
+    // Exterior 3D/4D Portals crossing the 2D container walls!
+    const place2DExterior = (list, side) => {
+      if (!list.length) return;
+      const isLeft = side === "in";
+      const px = isLeft ? 44 : frameX + frameW + EXT_GAP;
+      const wallX = isLeft ? frameX : frameX + frameW;
+      const totalH = list.length * PORTAL_H + (list.length - 1) * PORTAL_GAP;
+      const startY = frameY + (frameH - totalH) / 2;
+
+      const zTitle = h(doc, "div", { class: "av-zone-title", text: isLeft ? `外部上游调用 (${list.length})` : `外部下游依赖 (${list.length})` });
+      zTitle.style.left = `${px}px`;
+      zTitle.style.top = `${Math.max(14, startY - 24)}px`;
+      zTitle.style.width = `${PORTAL_W}px`;
+      board.world.append(zTitle);
+
+      list.forEach((p, idx) => {
+        const py = startY + idx * (PORTAL_H + PORTAL_GAP);
+        const portY = py + PORTAL_H / 2;
+        const pid = `ext2d-${side}:${p.key}`;
+        const localIds = [...p.localFiles];
+
+        const jumpPeer = () => {
+          if (p.submoduleId) drillIntoSubmodule(p.moduleId, p.submoduleId);
+          else drillIntoModule(p.moduleId);
+        };
+
+        const portalEl = h(doc, "div", {
+          class: `av-portal-card${p.isTest ? " is-test" : ""}`,
+          dataset: { atlasExtPortal: `${side}:${p.key}` },
+          onMouseEnter: () => board.applyHighlight(pid),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => {
+            ev.stopPropagation();
+            state.selected = { kind: "portal", id: pid, data: { portal: p, side } };
+            board.applyHighlight(pid);
+            renderInspector();
+          },
+          onDblClick: ev => { ev.stopPropagation(); jumpPeer(); },
+        },
+          h(doc, "div", { class: "av-portal-top" },
+            h(doc, "span", { class: "av-portal-name", text: p.label }),
+            h(doc, "span", { class: "av-search-tag", text: p.tag }),
+          ),
+          h(doc, "div", { class: "av-portal-foot" },
+            h(doc, "span", { text: `${p.calls}调用·${p.imports}导入` }),
+            h(doc, "button", { type: "button", class: "av-portal-jump", text: "切入 ↗", onClick: ev => { ev.stopPropagation(); jumpPeer(); } }),
+          ),
+        );
+        portalEl.style.left = `${px}px`;
+        portalEl.style.top = `${py}px`;
+        portalEl.style.width = `${PORTAL_W}px`;
+        portalEl.style.height = `${PORTAL_H}px`;
+        board.world.append(portalEl);
+        board.nodeRegistry.set(pid, portalEl);
+        board.setBox(pid, { x: px, y: py, w: PORTAL_W, h: PORTAL_H });
+
+        const wallPort = h(doc, "div", {
+          class: "av-wall-port",
+          dataset: { atlasWallPort: `${side}:${p.key}` },
+          onMouseEnter: () => board.applyHighlight(pid),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => {
+            ev.stopPropagation();
+            state.selected = { kind: "portal", id: pid, data: { portal: p, side } };
+            board.applyHighlight(pid);
+            renderInspector();
+          },
+        });
+        wallPort.style.left = `${wallX}px`;
+        wallPort.style.top = `${portY}px`;
+        board.world.append(wallPort);
+
+        const trunk = isLeft
+          ? bezierHorizontal(px + PORTAL_W, portY, wallX - 6, portY)
+          : bezierHorizontal(wallX + 6, portY, px, portY);
+        const trunkSw = computeEdgeStroke(p.calls, p.imports, { base: 1.35, max: 3.6, isTrunk: true });
+        board.addWire({
+          d: trunk.d,
+          from: isLeft ? pid : frameTitle,
+          to: isLeft ? frameTitle : pid,
+          edgeKey: pid,
+          cls: `is-trunk${p.isTest ? " is-test" : ""}`,
+          strokeWidth: trunkSw.width,
+          label: p.calls ? `${p.calls} 调用` : `${p.imports} 导入`,
+          labelX: trunk.labelX,
+          labelY: trunk.labelY - 11,
+          tags: [pid, ...localIds],
+          onClick: () => {
+            state.selected = { kind: "portal", id: pid, data: { portal: p, side } };
+            board.applyHighlight(pid);
+            renderInspector();
+          },
+        });
+
+        const fanAmbientCap = shown.length > 16 ? 0 : 1;
+        localIds.forEach((lf, li) => {
+          const fBox = boxes.get(lf);
+          if (!fBox) return;
+          total2dWires += 1;
+          const keepFan = li < fanAmbientCap;
+          if (keepFan) ambient2dVisible += 1;
+          let fanD;
+          if (isLeft) {
+            const ty = fBox.y + fBox.h / 2;
+            fanD = fBox.col === 0
+              ? bezierHorizontal(wallX + 6, portY, fBox.x, ty).d
+              : `M ${wallX + 6} ${portY} C ${wallX + 24} ${portY}, ${wallX + 20} ${frameY + 24 + (li % 3) * 9}, ${wallX + 44} ${frameY + 24 + (li % 3) * 9} L ${fBox.x - 28} ${frameY + 24 + (li % 3) * 9} C ${fBox.x - 14} ${frameY + 24 + (li % 3) * 9}, ${fBox.x - 14} ${ty}, ${fBox.x} ${ty}`;
+          } else {
+            const sy = fBox.y + fBox.h / 2;
+            const lastCol = Math.max(0, columns.length - 1);
+            fanD = fBox.col === lastCol
+              ? bezierHorizontal(fBox.x + fBox.w, sy, wallX - 6, portY).d
+              : `M ${fBox.x + fBox.w} ${sy} C ${fBox.x + fBox.w + 14} ${sy}, ${fBox.x + fBox.w + 14} ${frameY + 24 + (li % 3) * 9}, ${fBox.x + fBox.w + 28} ${frameY + 24 + (li % 3) * 9} L ${wallX - 44} ${frameY + 24 + (li % 3) * 9} C ${wallX - 20} ${frameY + 24 + (li % 3) * 9}, ${wallX - 24} ${portY}, ${wallX - 6} ${portY}`;
+          }
+          board.addWire({
+            d: fanD,
+            from: isLeft ? pid : lf,
+            to: isLeft ? lf : pid,
+            edgeKey: pid,
+            cls: p.isTest ? "is-test" : "",
+            ambientHidden: !keepFan,
+            tags: [pid, lf],
+          });
+        });
+      });
+    };
+
+    place2DExterior(inPortals, "in");
+    place2DExterior(outPortals, "out");
+    board.setBudgetHint(ambient2dVisible, total2dWires);
+
+    // Collapsed long-tail file dock (bandwidth hygiene + collapse-back toggle!)
+    if (hidden.length) {
+      const dock = h(doc, "div", { class: "av-floor-dock", onClick: ev => ev.stopPropagation() },
+        h(doc, "button", {
+          type: "button",
+          class: "av-dock-pill",
+          onClick: () => { state.expandedTrays.add(trayKey); renderArchView(); },
+        },
+          h(doc, "span", { text: `已收起 ${hidden.length} 个未改动/低频文件（按 / 可直搜）` }),
+          h(doc, "span", { style: "color:var(--accent);", text: "展开全部 ▴" }),
+        ),
+      );
+      board.viewport.append(dock);
+    } else if (ranked.length > 16 && state.expandedTrays.has(trayKey)) {
+      const dock = h(doc, "div", { class: "av-floor-dock", onClick: ev => ev.stopPropagation() },
+        h(doc, "button", {
+          type: "button",
+          class: "av-dock-pill",
+          onClick: () => { state.expandedTrays.delete(trayKey); renderArchView(); },
+        },
+          h(doc, "span", { text: `已展示全部 ${ranked.length} 个文件` }),
+          h(doc, "span", { style: "color:var(--accent);", text: "收起回核心 12 个 ▾" }),
+        ),
+      );
+      board.viewport.append(dock);
+    }
+
+    board.applyHighlight(null);
+    stage.append(board.viewport);
+  }
+
+  // ---- 1D Clean File Schematic (NO External 1D Clutter — Compact Ports -> Hierarchical Traceback!) ----
+  function renderLevel1D(data, hintText = "") {
+    const path = state.filePath;
+    const slice = getFileSymbolsSlice(path);
+    if (!slice) {
+      const loading = h(doc, "div", { class: "av-empty", text: "正在按需加载当前文件的函数层调用图…" });
+      stage.append(loading);
+      void ensureFileSymbols(path).then(() => {
+        if (destroyed || state.level !== "1d" || state.filePath !== path || loading.parentNode !== stage) return;
+        if (getFileSymbolsSlice(path)) renderArchView();
+        else loading.textContent = "暂时无法读取此文件的函数层，请刷新图谱。";
+      });
+      return;
+    }
+
+    const fileRow = findFile(path);
+    const mod = fileRow?.moduleId ? findModule(fileRow.moduleId) : null;
+    const sub = fileRow?.submoduleId ? findSubmodule(fileRow.submoduleId) : null;
+
+    const fileSyms = (slice.nodes || []).slice().sort((a, b) => a.startLine - b.startLine);
+    const internal = slice.internalEdges || [];
+    const extInBySym = new Map();
+    const extOutBySym = new Map();
+    const fileByPath = new Map((data.files || []).map(f => [f.path, f]));
+
+    for (const e of slice.externalEdges || []) {
+      if (e.targetPath === path) {
+        if (!extInBySym.has(e.target)) extInBySym.set(e.target, []);
+        extInBySym.get(e.target).push(e);
+      }
+      if (e.sourcePath === path) {
+        if (!extOutBySym.has(e.source)) extOutBySym.set(e.source, []);
+        extOutBySym.get(e.source).push(e);
+      }
+    }
+
+    // 1. Group class methods under their parent Class card (auto-fold on busy files > 16 symbols!)
+    const classMap = new Map(); // classId -> { cls, methods: [] }
+    const methodOwner = new Map(); // methodId -> classId
+    for (const s of fileSyms) {
+      if (s.kind === "class") classMap.set(s.id, { cls: s, methods: [] });
+    }
+    const classEntries = [...classMap.values()];
+    for (const s of fileSyms) {
+      if (s.kind !== "method") continue;
+      const qn = s.qualifiedName || "";
+      const owner = classEntries.find(c => {
+        const prefix = `${c.cls.qualifiedName || c.cls.name}.`;
+        return qn.startsWith(prefix);
+      });
+      if (owner) {
+        owner.methods.push(s);
+        methodOwner.set(s.id, owner.cls.id);
+      }
+    }
+
+    // Auto-expand class if the currently selected symbol is one of its folded methods.
+    const selectedSymId = state.selected?.kind === "symbol" ? state.selected.id : null;
+    if (selectedSymId && methodOwner.has(selectedSymId)) {
+      state.expandedClasses.add(methodOwner.get(selectedSymId));
+    }
+
+    const foldThreshold = fileSyms.length > 16;
+    const foldedMethodIds = new Set();
+    const foldedToClass = new Map(); // foldedMethodId -> classId
+    const classMethodCounts = new Map(); // classId -> { total, folded }
+    for (const { cls, methods } of classEntries) {
+      const shouldFold = foldThreshold && methods.length >= 2 && !state.expandedClasses.has(cls.id);
+      classMethodCounts.set(cls.id, { total: methods.length, folded: shouldFold });
+      if (shouldFold) {
+        for (const m of methods) {
+          foldedMethodIds.add(m.id);
+          foldedToClass.set(m.id, cls.id);
+        }
+      }
+    }
+
+    const resolveSymNode = id => foldedToClass.get(id) || id;
+
+    // Aggregate external edges & internal degrees (rolling folded methods up onto their Class card!)
+    const effExtIn = new Map();
+    const effExtOut = new Map();
+    const addMapArr = (map, k, item) => {
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(item);
+    };
+    for (const [sid, list] of extInBySym.entries()) {
+      const key = resolveSymNode(sid);
+      for (const e of list) addMapArr(effExtIn, key, e);
+    }
+    for (const [sid, list] of extOutBySym.entries()) {
+      const key = resolveSymNode(sid);
+      for (const e of list) addMapArr(effExtOut, key, e);
+    }
+
+    const intDeg = new Map();
+    const effInternal = [];
+    const seenEffInt = new Set();
+    for (const ie of internal) {
+      const src = resolveSymNode(ie.source);
+      const dst = resolveSymNode(ie.target);
+      if (src === dst) continue;
+      const key = `${src}->${dst}`;
+      if (seenEffInt.has(key)) continue;
+      seenEffInt.add(key);
+      effInternal.push({ ...ie, effSource: src, effTarget: dst });
+      intDeg.set(src, (intDeg.get(src) || 0) + 1);
+      intDeg.set(dst, (intDeg.get(dst) || 0) + 1);
+    }
+
+    // 2. Core-first shelf for large files (default 18 core symbols; progressive expand up to 120!)
+    const unFoldedSyms = fileSyms.filter(s => !foldedMethodIds.has(s.id));
+    const score1D = s => (
+      (s.id === selectedSymId ? 5000 : 0)
+      + (s.change !== "unchanged" ? 1000 : 0)
+      + (s.entrypoint ? 400 : 0)
+      + (((effExtIn.get(s.id)?.length || 0) + (effExtOut.get(s.id)?.length || 0)) > 0 ? 220 : 0)
+      + (s.kind === "class" ? 160 : 0)
+      + (s.exported ? 100 : 0)
+      + Math.min(80, (intDeg.get(s.id) || 0) * 8)
+      - s.startLine * 0.001
+    );
+    const ranked1D = unFoldedSyms.slice().sort((a, b) => score1D(b) - score1D(a));
+    const DEFAULT_1D_LIMIT = 18;
+    const MAX_1D_CANVAS = 120;
+    const requestedLimit = state.expanded1DLimits.get(path) || DEFAULT_1D_LIMIT;
+    const effectiveLimit = ranked1D.length <= 22 ? ranked1D.length : Math.min(MAX_1D_CANVAS, Math.max(requestedLimit, ranked1D.filter(s => s.change !== "unchanged").length));
+    const shown1D = ranked1D.slice(0, effectiveLimit);
+    const hidden1DCount = Math.max(0, ranked1D.length - shown1D.length);
+    const shown1DSet = new Set(shown1D.map(s => s.id));
+    const visibleInternal = effInternal.filter(ie => shown1DSet.has(ie.effSource) && shown1DSet.has(ie.effTarget));
+
+    const symItems = shown1D.map(s => ({
+      id: s.id,
+      sym: s,
+      sortWeight: score1D(s),
+    }));
+    const cols1d = shown1D.length > 24 ? 5 : 4;
+    const perCol1d = Math.max(6, Math.ceil(shown1D.length / cols1d));
+    const columns = computeLeftToRightColumns(symItems, visibleInternal.map(e => ({ from: e.effSource, to: e.effTarget, weight: 2 })), {
+      maxCols: cols1d, maxPerCol: perCol1d,
+    });
+
+    const NODE_W = 256, NODE_H = 104, COL_GAP = 108, ROW_GAP = 22;
+    const FRAME_PAD_X = 56, FRAME_PAD_TOP = 64, FRAME_PAD_BOTTOM = 44;
+
+    const maxRows = Math.max(1, ...columns.map(c => c.length));
+    const innerW = Math.max(NODE_W, columns.length * NODE_W + Math.max(0, columns.length - 1) * COL_GAP);
+    const innerH = maxRows * NODE_H + (maxRows - 1) * ROW_GAP;
+    const frameW = innerW + FRAME_PAD_X * 2;
+    const frameH = FRAME_PAD_TOP + innerH + FRAME_PAD_BOTTOM;
+    const frameX = 64, frameY = 56;
+    const boardW = Math.max(760, frameX * 2 + frameW);
+    const boardH = Math.max(420, frameY + frameH + 72);
+
+    const foldedSig = [...state.expandedClasses].sort().join(",");
+    const viewKey = `1d:${path}:${effectiveLimit}:${foldedSig}:${payload.revision}`;
+    const board = createSpatialBoard(boardW, boardH, viewKey, {
+      hintText,
+      onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
+    });
+    activeBoardCleanup = board.viewport._cleanupPan;
+
+    // 2D File Container Frame
+    const ownerChainText = [mod?.name || fileRow?.moduleId, sub?.name].filter(Boolean).join(" › ");
+    const frameMetaBits = [];
+    if (ownerChainText) frameMetaBits.push(`归属：${ownerChainText}`);
+    if (shown1D.length < fileSyms.length) {
+      frameMetaBits.push(`显示 ${shown1D.length} / ${fileSyms.length} 符号`);
+    }
+    const frameEl = h(doc, "div", { class: "av-container-frame is-file-frame", dataset: { atlasContainerFrame: "1d" } },
+      h(doc, "div", { class: "av-frame-badge" },
+        h(doc, "span", { class: "av-dim-tag", text: "代码文件" }),
+        h(doc, "span", { text: basename(path) }),
+        frameMetaBits.length ? h(doc, "span", { class: "av-frame-meta", text: frameMetaBits.join(" · ") }) : null,
+      ),
+    );
+    frameEl.style.left = `${frameX}px`;
+    frameEl.style.top = `${frameY}px`;
+    frameEl.style.width = `${frameW}px`;
+    frameEl.style.height = `${frameH}px`;
+    board.world.append(frameEl);
+
+    const boxes = new Map();
+    const labelObstacles1d = [];
+    const hasIntIn = new Set(visibleInternal.map(e => e.effTarget));
+    const hasIntOut = new Set(visibleInternal.map(e => e.effSource));
+    const innerTopY = frameY + FRAME_PAD_TOP;
+
+    const countModSpread = (edgeList, side) => {
+      const mods = new Set();
+      for (const e of edgeList) {
+        const p = side === "in" ? e.sourcePath : e.targetPath;
+        const m = fileByPath.get(p)?.moduleId;
+        if (m) mods.add(m);
+      }
+      return mods.size;
+    };
+
+    columns.forEach((col, ci) => {
+      const cx = frameX + FRAME_PAD_X + ci * (NODE_W + COL_GAP);
+      const colH = col.length * NODE_H + (col.length - 1) * ROW_GAP;
+      const startY = innerTopY + (innerH - colH) / 2;
+
+      col.forEach((item, ri) => {
+        const sym = item.sym;
+        const cy = startY + ri * (NODE_H + ROW_GAP);
+        const box = { x: cx, y: cy, w: NODE_W, h: NODE_H, col: ci, row: ri };
+        boxes.set(sym.id, box);
+        board.setBox(sym.id, box);
+        labelObstacles1d.push({ x: cx, y: cy, w: NODE_W, h: NODE_H });
+
+        const inEdges = effExtIn.get(sym.id) || [];
+        const outEdges = effExtOut.get(sym.id) || [];
+        const inModCount = countModSpread(inEdges, "in");
+        const outModCount = countModSpread(outEdges, "out");
+        const isSel = state.selected?.kind === "symbol" && state.selected.id === sym.id;
+        const clsInfo = classMethodCounts.get(sym.id);
+
+        let cls = "av-sym-node";
+        if (sym.change === "added") cls += " is-added";
+        else if (sym.change === "modified") cls += " is-changed";
+        if (isSel) cls += " is-selected";
+
+        const portStrip = h(doc, "div", { class: "av-sym-ports" },
+          inEdges.length
+            ? h(doc, "button", {
+              type: "button",
+              class: "av-sym-port-pill",
+              dataset: { atlasSymPortIn: sym.id },
+              title: "点击溯源：本函数 → 功能层 → 关系 → 外部调用方功能层 → 结构层 → 代码层 → 函数层",
+              text: `◀ 外部入 ${inEdges.length} (${inModCount}板块)`,
+              onClick: ev => { ev.stopPropagation(); select1DSymbol(sym, "in"); },
+            })
+            : h(doc, "span", { class: "av-sym-port-empty", text: "无外部调用" }),
+          outEdges.length
+            ? h(doc, "button", {
+              type: "button",
+              class: "av-sym-port-pill is-out",
+              dataset: { atlasSymPortOut: sym.id },
+              title: "点击溯源：本函数 → 功能层 → 关系 → 外部目标功能层 → 结构层 → 代码层 → 函数层",
+              text: `外部出 ${outEdges.length} (${outModCount}板块) ▶`,
+              onClick: ev => { ev.stopPropagation(); select1DSymbol(sym, "out"); },
+            })
+            : h(doc, "span", { class: "av-sym-port-empty", text: "" }),
+        );
+
+        const fullSymLabel = sym.qualifiedName || sym.name;
+        const displaySymLabel = (fullSymLabel.includes(".") && fullSymLabel.length > 22 && sym.name)
+          ? (sym.kind === "method" ? `${fullSymLabel.split(".").slice(-2).join(".")}` : sym.name)
+          : fullSymLabel;
+
+        const symDescText = describe1DSymbol(sym, inEdges.length, outEdges.length, visibleInternal.filter(e => e.effSource === sym.id).length);
+        const symDescTitle = sym.signature ? `${symDescText}\n签名：${sym.signature}` : symDescText;
+        const card = h(doc, "div", {
+          class: cls,
+          dataset: { atlasSymbol: sym.id },
+          onMouseEnter: () => board.applyHighlight(sym.id),
+          onMouseLeave: () => board.applyHighlight(null),
+          onClick: ev => { ev.stopPropagation(); select1DSymbol(sym); },
+        },
+          h(doc, "span", { class: `av-port-dot is-left${hasIntIn.has(sym.id) || inEdges.length ? " has-link" : ""}` }),
+          h(doc, "span", { class: `av-port-dot is-right${hasIntOut.has(sym.id) || outEdges.length ? " has-link" : ""}` }),
+          h(doc, "div", { class: "av-sym-head" },
+            h(doc, "span", { class: "av-sym-kind", text: symKindLabel(sym.kind), title: sym.kind }),
+            h(doc, "span", { class: "av-sym-name", text: displaySymLabel, title: fullSymLabel }),
+            clsInfo && clsInfo.total >= 2 && foldThreshold
+              ? h(doc, "button", {
+                type: "button",
+                class: "av-sym-fold-btn",
+                dataset: { atlasToggleClass: sym.id },
+                title: clsInfo.folded ? "展开该类下的全部方法" : "收起该类下的方法",
+                text: clsInfo.folded ? `${clsInfo.total} 方法 ▾` : `收起 ▴`,
+                onClick: ev => {
+                  ev.stopPropagation();
+                  if (state.expandedClasses.has(sym.id)) state.expandedClasses.delete(sym.id);
+                  else state.expandedClasses.add(sym.id);
+                  renderArchView();
+                },
+              })
+              : null,
+            sym.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 函数注释" }) : null,
+            sym.stale ? h(doc, "span", { class: "av-badge-stale", text: "待更新" }) : null,
+            sym.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${sym.change}` }) : null,
+            h(doc, "span", { class: "av-sym-line", text: `L${sym.startLine}` }),
+          ),
+          h(doc, "div", { class: "av-sym-doc", text: symDescText, title: symDescTitle }),
+          portStrip,
+        );
+        card.style.left = `${cx}px`;
+        card.style.top = `${cy}px`;
+        card.style.width = `${NODE_W}px`;
+        card.style.height = `${NODE_H}px`;
+        board.world.append(card);
+        board.nodeRegistry.set(sym.id, card);
+        board.bindKeyboardNode(card, {
+          id: sym.id,
+          label: `${symKindLabel(sym.kind)} ${fullSymLabel}`,
+          onSelect: () => select1DSymbol(sym),
+        });
+      });
+    });
+
+    // Crisp budgeted intra-file 1D wires (top 10 ambient, rest reveal on hover — ZERO spaghetti or pill pileups!)
+    const counters = { same: 0, skip: 0, back: 0 };
+    const placedLabels1d = [];
+    const MAX_AMBIENT_1D = 10;
+    let ambient1dVisible = 0;
+    let total1dWires = 0;
+    const ordered1dEdges = visibleInternal.slice().sort((a, b) =>
+      ((b.change !== "unchanged" ? 1 : 0) - (a.change !== "unchanged" ? 1 : 0))
+      || ((b.label ? 1 : 0) - (a.label ? 1 : 0))
+      || ((a.line || 0) - (b.line || 0)),
+    );
+    for (const ie of ordered1dEdges) {
+      const a = boxes.get(ie.effSource);
+      const b = boxes.get(ie.effTarget);
+      if (!a || !b) continue;
+      total1dWires += 1;
+      const keepVisible = ambient1dVisible < MAX_AMBIENT_1D || ie.change !== "unchanged" || Boolean(ie.label);
+      if (keepVisible) ambient1dVisible += 1;
+      const geom = routeSchematicEdge(a, b, counters, { corridorTop: innerTopY - 8, corridorBottom: innerTopY + innerH + 8 });
+      const pillText = ie.label ? `L${ie.line} ✦` : `L${ie.line}`;
+      const lblPos = keepVisible
+        ? placeEdgeLabel(geom.labelX, geom.labelY, pillText, labelObstacles1d, placedLabels1d)
+        : { x: geom.labelX, y: geom.labelY };
+      board.addWire({
+        d: geom.d,
+        from: ie.effSource,
+        to: ie.effTarget,
+        edgeKey: `${ie.source}->${ie.target}`,
+        cls: ie.change === "added" ? "is-added" : ie.change === "modified" ? "is-modified" : "",
+        strokeWidth: 1.45,
+        label: pillText,
+        labelTitle: ie.label ? `${ie.label} (L${ie.line})` : `L${ie.line} · 点击查看或补全调用语义`,
+        labelX: lblPos.x,
+        labelY: lblPos.y,
+        ambientHidden: !keepVisible,
+        onClick: () => {
+          state.selected = {
+            kind: "edge",
+            id: `${ie.source}->${ie.target}`,
+            data: {
+              edge: {
+                from: ie.source,
+                to: ie.target,
+                label: ie.label || "",
+                labelStale: Boolean(ie.labelStale),
+                calls: 1,
+                imports: 0,
+                line: ie.line,
+                kind: ie.kind,
+              },
+              dim: "1d",
+            },
+          };
+          board.applyHighlight(null);
+          renderInspector();
+        },
+      });
+    }
+    board.setBudgetHint(ambient1dVisible, total1dWires);
+
+    // Bottom-right shelf for folded/collapsed symbols on huge files!
+    if (hidden1DCount > 0 || (ranked1D.length > 22 && effectiveLimit > DEFAULT_1D_LIMIT)) {
+      const dock = h(doc, "div", { class: "av-floor-dock", dataset: { atlasSymShelf: "1" }, onClick: ev => ev.stopPropagation() });
+      const pill = h(doc, "div", { class: "av-dock-pill", style: "cursor:default;" });
+      if (hidden1DCount > 0) {
+        const atCanvasCap = effectiveLimit >= MAX_1D_CANVAS;
+        pill.append(
+          h(doc, "span", {
+            text: atCanvasCap
+              ? `画布已达上限 ${MAX_1D_CANVAS} 个，其余 ${hidden1DCount} 个符号请按 / 直搜`
+              : `已收起 ${hidden1DCount} 个内部/低频符号（按 / 可直搜）`,
+          }),
+        );
+        if (!atCanvasCap) {
+          const nextStep = Math.min(MAX_1D_CANVAS, effectiveLimit + 24);
+          pill.append(h(doc, "button", {
+            type: "button",
+            class: "av-drill-btn",
+            dataset: { atlasSymExpand: "more" },
+            text: nextStep >= ranked1D.length ? "展开全部 ▴" : `再展 ${nextStep - effectiveLimit} 个 ▴`,
+            onClick: () => { state.expanded1DLimits.set(path, nextStep); renderArchView(); },
+          }));
+        }
+      } else {
+        pill.append(h(doc, "span", { text: `已展示全部 ${ranked1D.length} 个顶级符号` }));
+      }
+      if (effectiveLimit > DEFAULT_1D_LIMIT) {
+        pill.append(h(doc, "button", {
+          type: "button",
+          class: "av-drill-btn",
+          dataset: { atlasSymCollapse: "1" },
+          text: "仅看核心 ▾",
+          onClick: () => { state.expanded1DLimits.delete(path); renderArchView(); },
+        }));
+      }
+      dock.append(pill);
+      board.viewport.append(dock);
+    }
+
+    board.applyHighlight(null);
+    stage.append(board.viewport);
+  }
+
+  // ---------------- 1D Cross-Dimension Hierarchical Traceback Builder ----------------
+  function renderTracebackSection(container, sym) {
+    const data = ov();
+    const myFile = findFile(sym.path);
+    const myModId = sym.moduleId || myFile?.moduleId || "root";
+    const mySubId = sym.submoduleId || myFile?.submoduleId || null;
+    const myMod = findModule(myModId);
+    const mySub = mySubId ? findSubmodule(mySubId) : null;
+    const fileByPath = new Map((data.files || []).map(f => [f.path, f]));
+
+    const slice = getFileSymbolsSlice(sym.path);
+    const matchSymIds = new Set([sym.id]);
+    if (sym.kind === "class" && !state.expandedClasses.has(sym.id)) {
+      const prefix = `${sym.qualifiedName || sym.name}.`;
+      for (const s of slice?.nodes || []) {
+        if (s.kind === "method" && (s.qualifiedName || "").startsWith(prefix)) matchSymIds.add(s.id);
+      }
+    }
+    const extEdges = slice?.externalEdges || [];
+    const inEdges = extEdges.filter(e => matchSymIds.has(e.target));
+    const outEdges = extEdges.filter(e => matchSymIds.has(e.source));
+    const activeDir = state.tbDir === "out" ? "out" : "in";
+    const activeEdges = activeDir === "in" ? inEdges : outEdges;
+
+    // Group edges hierarchically: 4D Module -> 3D Submodule (nullable) -> 2D File -> 1D Symbol Edges!
+    const tree4D = new Map();
+    for (const edge of activeEdges) {
+      const peerPath = activeDir === "in" ? edge.sourcePath : edge.targetPath;
+      const peerSymId = activeDir === "in" ? edge.source : edge.target;
+      const peerSymName = activeDir === "in" ? edge.sourceName : edge.targetName;
+      const peerFile = fileByPath.get(peerPath);
+      const peerModId = peerFile?.moduleId || "root";
+      const peerSubId = peerFile?.submoduleId || null;
+
+      if (!tree4D.has(peerModId)) tree4D.set(peerModId, { modId: peerModId, subs: new Map(), count: 0 });
+      const g4 = tree4D.get(peerModId);
+      g4.count += 1;
+
+      const subKey = peerSubId || "__direct__";
+      if (!g4.subs.has(subKey)) g4.subs.set(subKey, { subId: peerSubId, files: new Map(), count: 0 });
+      const g3 = g4.subs.get(subKey);
+      g3.count += 1;
+
+      if (!g3.files.has(peerPath)) g3.files.set(peerPath, { path: peerPath, edges: [] });
+      g3.files.get(peerPath).edges.push({ edge, peerPath, peerSymId, peerSymName });
+    }
+
+    const groups4D = [...tree4D.values()].sort((a, b) => {
+      const sameA = a.modId === myModId ? 1 : 0;
+      const sameB = b.modId === myModId ? 1 : 0;
+      const testA = isTestModule(a.modId) ? 2 : 0;
+      const testB = isTestModule(b.modId) ? 2 : 0;
+      return (testA + sameA) - (testB + sameB) || b.count - a.count || a.modId.localeCompare(b.modId);
+    });
+
+    const sec = h(doc, "div", { class: "av-ins-section", dataset: { atlasTraceback: "1" } });
+    const expandAll = () => {
+      for (const g4 of groups4D) {
+        state.tbExpanded.add(`4d:${activeDir}:${g4.modId}`);
+        for (const [sk, g3] of g4.subs.entries()) {
+          state.tbExpanded.add(`3d:${activeDir}:${g4.modId}:${sk}`);
+          for (const p of g3.files.keys()) state.tbExpanded.add(`2d:${activeDir}:${p}`);
+        }
+      }
+      renderInspector();
+    };
+    const collapseAll = () => {
+      state.tbExpanded.clear();
+      renderInspector();
+    };
+
+    sec.append(h(doc, "div", { class: "av-ins-sec-title" },
+      h(doc, "span", { text: "跨层逐级溯源 (函数层 → 功能层 ↔ 对端函数)" }),
+      activeEdges.length
+        ? h(doc, "button", {
+          type: "button",
+          class: "av-tb-mini-btn",
+          text: state.tbExpanded.size ? "收起回功能层" : "展开全部层级",
+          onClick: () => { if (state.tbExpanded.size) collapseAll(); else expandAll(); },
+        })
+        : null,
+    ));
+
+    const box = h(doc, "div", { class: "av-tb-box" });
+
+    // Stage 1: Upward Ownership Chain (函数层 -> 代码层 -> 结构层 -> 功能层)
+    const ownerRow = h(doc, "div", { class: "av-tb-owner" },
+      h(doc, "span", { class: "av-dim-tag", text: "本源归属" }),
+      h(doc, "span", { style: "font-family:var(--font-mono);font-weight:600;", text: sym.name }),
+      h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
+      h(doc, "button", {
+        type: "button", class: "av-tb-owner-step", text: `代码层 ${basename(sym.path)}`,
+        onClick: () => { if (mySubId) drillIntoSubmodule(myModId, mySubId); else drillIntoModule(myModId); },
+      }),
+    );
+    if (mySub) {
+      ownerRow.append(
+        h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
+        h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `结构层 ${mySub.name}`, onClick: () => drillIntoSubmodule(myModId, mySub.id) }),
+      );
+    }
+    ownerRow.append(
+      h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
+      h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `功能层 ${myMod?.name || myModId}`, onClick: () => drillIntoModule(myModId) }),
+    );
+    box.append(ownerRow);
+
+    // Direction Switcher
+    box.append(h(doc, "div", { class: "av-tb-tabs" },
+      h(doc, "button", {
+        type: "button",
+        class: `av-tb-tab${activeDir === "in" ? " is-active" : ""}`,
+        dataset: { atlasTbDir: "in" },
+        text: `◀ 溯源谁调用了我 (${inEdges.length})`,
+        onClick: () => { state.tbDir = "in"; state.tbExpanded.clear(); renderInspector(); },
+      }),
+      h(doc, "button", {
+        type: "button",
+        class: `av-tb-tab${activeDir === "out" ? " is-active" : ""}`,
+        dataset: { atlasTbDir: "out" },
+        text: `▶ 溯源我调用了谁 (${outEdges.length})`,
+        onClick: () => { state.tbDir = "out"; state.tbExpanded.clear(); renderInspector(); },
+      }),
+    ));
+
+    if (!groups4D.length) {
+      box.append(h(doc, "div", { style: "font-size:11.5px;color:var(--text-dim);padding:4px 2px;", text: activeDir === "in" ? "当前函数暂无跨文件调用方。" : "当前函数暂未调用其他文件的函数。" }));
+      sec.append(box);
+      container.append(sec);
+      return;
+    }
+
+    // Stage 2 -> 3 -> 4 -> 5 Interactive Expandable Ladder
+    const treeEl = h(doc, "div", { class: "av-tb-tree" });
+    for (const g4 of groups4D) {
+      const peerMod = findModule(g4.modId);
+      const isSame4D = g4.modId === myModId;
+      const k4 = `4d:${activeDir}:${g4.modId}`;
+      const open4 = state.tbExpanded.has(k4);
+
+      const rel4D = isSame4D
+        ? null
+        : (activeDir === "in" ? find4DRelation(g4.modId, myModId) : find4DRelation(myModId, g4.modId));
+      const bridgeText = isSame4D
+        ? `同功能板块内部协作（${myMod?.name || myModId}）`
+        : rel4D?.label
+          ? `关系：${rel4D.label}`
+          : activeDir === "in"
+            ? `功能层关系：${peerMod?.name || g4.modId} → ${myMod?.name || myModId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`
+            : `功能层关系：${myMod?.name || myModId} → ${peerMod?.name || g4.modId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`;
+
+      const groupEl = h(doc, "div", { class: "av-tb-group" });
+      groupEl.append(h(doc, "button", {
+        type: "button",
+        class: "av-tb-head",
+        dataset: { atlasTb4d: g4.modId },
+        onClick: () => {
+          if (open4) state.tbExpanded.delete(k4); else state.tbExpanded.add(k4);
+          renderInspector();
+        },
+      },
+        h(doc, "div", { class: "av-tb-head-row" },
+          h(doc, "span", { text: open4 ? "▾" : "▸" }),
+          h(doc, "span", { class: "av-dim-tag", text: "功能层" }),
+          h(doc, "span", { style: "flex:1;", text: peerMod?.name || g4.modId }),
+          h(doc, "span", { style: "font-size:11px;color:var(--text-dim);font-weight:400;", text: `${g4.count} 处` }),
+        ),
+        h(doc, "div", { class: "av-tb-rel-bridge", text: bridgeText }),
+      ));
+
+      if (open4) {
+        const ch4 = h(doc, "div", { class: "av-tb-children" });
+        for (const [subKey, g3] of g4.subs.entries()) {
+          const peerSub = g3.subId ? findSubmodule(g3.subId) : null;
+          const k3 = `3d:${activeDir}:${g4.modId}:${subKey}`;
+          const renderFilesInto = parentEl => {
+            for (const [peerPath, g2] of g3.files.entries()) {
+              const k2 = `2d:${activeDir}:${peerPath}`;
+              const open2 = state.tbExpanded.has(k2);
+              const fEdge = activeDir === "in" ? findFileEdge(peerPath, sym.path) : findFileEdge(sym.path, peerPath);
+              parentEl.append(h(doc, "button", {
+                type: "button",
+                class: "av-tb-sub-btn",
+                dataset: { atlasTb2d: peerPath },
+                onClick: () => {
+                  if (open2) state.tbExpanded.delete(k2); else state.tbExpanded.add(k2);
+                  renderInspector();
+                },
+              },
+                h(doc, "span", { text: `${open2 ? "▾" : "▸"} [代码层] ${peerPath}` }),
+                h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: fEdge?.label || `${g2.edges.length} 调用` }),
+              ));
+
+              if (open2) {
+                const ch2 = h(doc, "div", { class: "av-tb-children" });
+                for (const item of g2.edges) {
+                  const isModTop = item.peerSymName === "<module>";
+                  const labelName = isModTop ? `模块顶层代码 (L${item.edge.line})` : `${item.peerSymName} (L${item.edge.line})`;
+                  const canPreview = Boolean(!isModTop && loadSource && symbolsById.has(item.peerSymId));
+                  const previewOpen = state.tbPreviewSym === item.peerSymId;
+                  const edgeFromId = item.edge.source;
+                  const edgeToId = item.edge.target;
+                  const edgeFromLabel = item.edge.sourceName || edgeFromId.split("#")[1] || edgeFromId;
+                  const edgeToLabel = item.edge.targetName || edgeToId.split("#")[1] || edgeToId;
+
+                  const leaf = h(doc, "div", { class: "av-tb-leaf", dataset: { atlasTb1d: item.peerSymId } },
+                    h(doc, "div", { class: "av-tb-leaf-top" },
+                      h(doc, "span", { class: "av-tb-leaf-name", text: `[函数层] ${labelName}` }),
+                      h(doc, "div", { class: "av-tb-leaf-actions" },
+                        h(doc, "button", {
+                          type: "button",
+                          class: "av-tb-mini-btn",
+                          dataset: { atlasTbAnnotateEdge: `${edgeFromId}->${edgeToId}` },
+                          title: "补全此函数调用的「A 靠 B 干什么」说明",
+                          text: hostCaps.canDispatchAgent ? "⚡ 补语义" : "✨ 补语义",
+                          onClick: () => {
+                            void triggerSingleAnnotate({
+                              target: { scope: "node", layer: "1d", targetId: `${edgeFromId}->${edgeToId}` },
+                              title: `补全调用语义「${edgeFromLabel} → ${edgeToLabel}」`,
+                              subtitle: `说明函数「${edgeFromLabel}」调用「${edgeToLabel}」(L${item.edge.line}) 具体完成什么任务。`,
+                              prompt: [
+                                `Use Atlas's atlas_annotate${annotateRunHint()} to describe the Function Layer call relation "${edgeFromId}->${edgeToId}" in ${annotateTargetLabel()} in my conversation language:`,
+                                `- Inspect the call at ${item.edge.sourcePath || edgeFromId.split("#")[0]}:${item.edge.line} calling "${edgeToId}".`,
+                                `- Call atlas_annotate with targetType: "relation", target: "${edgeFromId}->${edgeToId}" with a concise one-line explanation of what "${edgeFromLabel}" relies on "${edgeToLabel}" to do.`,
+                              ].join("\n"),
+                            });
+                          },
+                        }),
+                        canPreview ? h(doc, "button", {
+                          type: "button",
+                          class: "av-tb-mini-btn",
+                          text: previewOpen ? "收起代码" : "看代码",
+                          onClick: () => {
+                            state.tbPreviewSym = previewOpen ? null : item.peerSymId;
+                            renderInspector();
+                          },
+                        }) : null,
+                        h(doc, "button", {
+                          type: "button",
+                          class: "av-tb-mini-btn",
+                          text: "跳至函数层 ↗",
+                          onClick: () => drillIntoFile(item.peerPath, isModTop ? null : item.peerSymId),
+                        }),
+                      ),
+                    ),
+                    item.edge.label ? h(doc, "div", { class: "av-rel-label", style: "font-size:11px;margin-top:2px;", text: `语义：${item.edge.label}` }) : null,
+                  );
+                  if (previewOpen && canPreview) {
+                    const previewHost = h(doc, "div");
+                    if (sourceCache.has(item.peerSymId)) {
+                      previewHost.append(renderSourceLines(doc, sourceCache.get(item.peerSymId)));
+                    } else {
+                      previewHost.append(h(doc, "div", { style: "font-size:11px;color:var(--text-dim);", text: "正在读取调用方源码…" }));
+                      const sig = activeAbort ? activeAbort.signal : undefined;
+                      void Promise.resolve(loadSource(item.peerSymId, sig)).then(res => {
+                        if (destroyed) return;
+                        sourceCache.set(item.peerSymId, res);
+                        if (state.tbPreviewSym === item.peerSymId) renderInspector();
+                      }).catch(() => {});
+                    }
+                    leaf.append(previewHost);
+                  }
+                  ch2.append(leaf);
+                }
+                parentEl.append(ch2);
+              }
+            }
+          };
+
+          if (!peerSub) {
+            renderFilesInto(ch4);
+          } else {
+            const open3 = state.tbExpanded.has(k3);
+            const rel3D = isSame4D && mySubId && peerSub.id !== mySubId
+              ? (activeDir === "in" ? find3DRelation(peerSub.id, mySubId) : find3DRelation(mySubId, peerSub.id))
+              : null;
+            ch4.append(h(doc, "button", {
+              type: "button",
+              class: "av-tb-sub-btn",
+              dataset: { atlasTb3d: peerSub.id },
+              onClick: () => {
+                if (open3) state.tbExpanded.delete(k3); else state.tbExpanded.add(k3);
+                renderInspector();
+              },
+            },
+              h(doc, "span", { text: `${open3 ? "▾" : "▸"} [结构层] ${peerSub.name}${rel3D?.label ? ` · ${rel3D.label}` : ""}` }),
+              h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: `${g3.files.size} 文件 · ${g3.count} 处` }),
+            ));
+            if (open3) {
+              const ch3 = h(doc, "div", { class: "av-tb-children" });
+              renderFilesInto(ch3);
+              ch4.append(ch3);
+            }
+          }
+        }
+        groupEl.append(ch4);
+      }
+      treeEl.append(groupEl);
+    }
+
+    box.append(treeEl);
+    sec.append(box);
+    container.append(sec);
+  }
+
+  // ---------------- Right Contextual Focus Inspector ----------------
+  function renderRiskCard(risk) {
+    const card = h(doc, "div", { class: `av-risk-card is-${risk.severity || "warn"}` },
+      h(doc, "div", { class: "av-risk-head" },
+        h(doc, "span", {
+          class: risk.source === "ai" ? "av-badge-ai" : "av-search-tag",
+          text: risk.source === "ai" ? "AI 检查点" : "静态实测",
+        }),
+        risk.stale ? h(doc, "span", { class: "av-badge-stale", text: "已过期" }) : null,
+        h(doc, "span", { text: risk.path }),
+      ),
+      h(doc, "div", { text: risk.note }),
+    );
+    if (risk.callers?.length) {
+      const chips = h(doc, "div", { class: "av-caller-chips" });
+      for (const c of risk.callers) {
+        chips.append(h(doc, "button", {
+          type: "button",
+          class: "av-caller-btn",
+          text: `${basename(c.path)}#${c.name} ↗`,
+          title: `跳转到旁路调用方 ${c.path}`,
+          onClick: () => drillIntoFile(c.path, c.id),
+        }));
+      }
+      card.append(chips);
+    }
+    return card;
+  }
+
+  function mountCodeViewer(container, { path, symbolId, allowSymbolDiff }) {
+    const tabs = h(doc, "div", { class: "av-code-tabs" });
+    const choices = [];
+    if (allowSymbolDiff && symbolId && loadSymbolDiff) choices.push(["symbolDiff", english ? "Symbol diff" : "符号 Diff"]);
+    if (path && loadDiff) choices.push(["diff", english ? "File diff" : "整文件 Diff"]);
+    if (symbolId && loadSource) choices.push(["source", english ? "Source" : "源码"]);
+    if (!choices.length) return;
+
+    if (!choices.some(([k]) => k === state.codeTab)) state.codeTab = choices[0][0];
+    const codeHost = h(doc, "div");
+
+    function showSource(source) {
+      const removed = symbolsById.get(symbolId)?.change === "removed";
+      if (onOpenSource && (source.path !== path || (removed && !source.historical))) {
+        codeHost.append(h(doc, "div", { role: "alert", text: "图谱源码版本已变化，请重新读取。" }));
+        return;
+      }
+      if (sourceLabels && source.historical) {
+        codeHost.append(h(doc, "span", { class: "av-search-tag", text: sourceLabels.historical }));
+      }
+      if (onOpenSource && sourceLabels && !removed && source.historical === false && source.sha256) {
+        const jump = h(doc, "button", {
+          type: "button",
+          class: "av-code-tab",
+          dataset: { atlasPreviewOpenSource: "" },
+          text: sourceLabels.open,
+          onClick: async () => {
+            const signal = activeAbort?.signal;
+            jump.disabled = true;
+            try {
+              await onOpenSource(symbolId, source, signal);
+            } catch (error) {
+              if (!destroyed && !signal?.aborted) setStatus(error.message, "error");
+            } finally {
+              if (jump.isConnected) jump.disabled = false;
+            }
+          },
+        });
+        codeHost.append(jump);
+      }
+      codeHost.append(renderSourceLines(doc, source));
+    }
+
+    const loadActive = () => {
+      clearNode(codeHost);
+      const tab = state.codeTab;
+      if (tab === "symbolDiff" && symbolId && loadSymbolDiff) {
+        if (symDiffCache.has(symbolId)) {
+          codeHost.append(renderDiffLines(doc, symDiffCache.get(symbolId).text));
+          return;
+        }
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取符号级 Diff…" }));
+        const sig = activeAbort ? activeAbort.signal : undefined;
+        void Promise.resolve(loadSymbolDiff(symbolId, sig)).then(res => {
+          if (destroyed) return;
+          symDiffCache.set(symbolId, res);
+          if (state.codeTab === "symbolDiff") {
+            clearNode(codeHost);
+            codeHost.append(renderDiffLines(doc, res.text));
+          }
+        }).catch(err => {
+          if (!destroyed) { clearNode(codeHost); codeHost.append(h(doc, "div", { style: "color:var(--red);font-size:12px;", text: err.message })); }
+        });
+      } else if (tab === "diff" && path && loadDiff) {
+        if (diffCache.has(path)) {
+          codeHost.append(renderDiffLines(doc, diffCache.get(path).text));
+          return;
+        }
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取文件 Diff…" }));
+        const sig = activeAbort ? activeAbort.signal : undefined;
+        void Promise.resolve(loadDiff(path, sig)).then(res => {
+          if (destroyed) return;
+          diffCache.set(path, res);
+          if (state.codeTab === "diff") {
+            clearNode(codeHost);
+            codeHost.append(renderDiffLines(doc, res.text));
+          }
+        }).catch(err => {
+          if (!destroyed) { clearNode(codeHost); codeHost.append(h(doc, "div", { style: "color:var(--red);font-size:12px;", text: err.message })); }
+        });
+      } else if (tab === "source" && symbolId && loadSource) {
+        if (sourceCache.has(symbolId)) {
+          showSource(sourceCache.get(symbolId));
+          return;
+        }
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取源码…" }));
+        const sig = activeAbort ? activeAbort.signal : undefined;
+        void Promise.resolve(loadSource(symbolId, sig)).then(res => {
+          if (destroyed || sig?.aborted) return;
+          sourceCache.set(symbolId, res);
+          if (state.codeTab === "source") {
+            clearNode(codeHost);
+            showSource(res);
+          }
+        }).catch(err => {
+          if (!destroyed && !sig?.aborted) { clearNode(codeHost); codeHost.append(h(doc, "div", { style: "color:var(--red);font-size:12px;", text: err.message })); }
+        });
+      }
+    };
+
+    for (const [key, label] of choices) {
+      tabs.append(h(doc, "button", {
+        type: "button",
+        class: `av-code-tab${state.codeTab === key ? " is-active" : ""}`,
+        dataset: { atlasCodeTab: key },
+        text: label,
+        onClick: () => {
+          state.codeTab = key;
+          for (const btn of tabs.childNodes) btn.classList.toggle("is-active", btn.textContent === label);
+          loadActive();
+        },
+      }));
+    }
+
+    container.append(
+      h(doc, "div", { class: "av-ins-sec-title" }, h(doc, "span", { text: "代码与差异" }), tabs),
+      codeHost,
+    );
+    loadActive();
+  }
+
+  function renderInspector() {
+    clearNode(inspector);
+    const wasOpen = inspector.classList.contains("is-open");
+    const sel = state.selected;
+    if (!sel || !ov()) {
+      inspector.classList.remove("is-open");
+      lastInspectorPannedKey = "";
+      if (wasOpen && activeBoardSyncInspector) activeBoardSyncInspector(true, false, null);
+      return;
+    }
+    if (sel.kind === "symbol" && symbolsById.has(sel.id)) sel.data = symbolsById.get(sel.id);
+    inspector.classList.add("is-open");
+    const selKey = `${boardCam.key}|${sel.kind}|${sel.id}`;
+    if (activeBoardSyncInspector && (!wasOpen || selKey !== lastInspectorPannedKey)) {
+      lastInspectorPannedKey = selKey;
+      activeBoardSyncInspector(wasOpen, true, sel);
+    }
+
+    const data = ov();
+    const headKicker = h(doc, "div", { class: "av-ins-kicker" });
+    const headTitle = h(doc, "div", { class: "av-ins-title" });
+    const insBody = h(doc, "div", { class: "av-ins-body" });
+
+    inspector.append(
+      h(doc, "div", { class: "av-ins-head" },
+        h(doc, "div", { class: "av-ins-title-wrap" }, headKicker, headTitle),
+        h(doc, "button", {
+          type: "button",
+          class: "av-ins-close",
+          text: "×",
+          title: "关闭详情面板",
+          onClick: () => {
+            state.selected = null;
+            if (activeBoardResetHighlight) activeBoardResetHighlight();
+            renderInspector();
+          },
+        }),
+      ),
+      insBody,
+    );
+
+    if (sel.kind === "step") {
+      const { step, stepIdx } = sel.data;
+      const mod = findModule(step.moduleId);
+      const sub = step.submoduleId ? findSubmodule(step.submoduleId) : null;
+      const fileLoc = step.symbolName ? `${basename(step.path)}#${step.symbolName}` : basename(step.path);
+      headKicker.append(
+        h(doc, "span", { class: "av-dim-tag", text: `STEP ${stepIdx + 1}` }),
+        h(doc, "span", { text: [fileLoc, mod?.name || step.moduleId, sub?.name].filter(Boolean).join(" · ") }),
+      );
+      headTitle.textContent = step.label;
+
+      insBody.append(h(doc, "div", { class: "av-ins-actions" },
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-primary",
+          dataset: { atlasLocateArch: "1" },
+          text: "在函数层定位 ↗",
+          onClick: () => drillIntoFile(step.path, step.symbolId || null),
+        }),
+        mod ? h(doc, "button", {
+          type: "button",
+          class: "av-btn-ghost",
+          text: `查看板块 ${mod.name}`,
+          onClick: () => { state.mode = "arch"; drillIntoModule(mod.id); },
+        }) : null,
+      ));
+
+      if (step.summary) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: "函数说明" }),
+          h(doc, "div", { text: step.summary }),
+        ));
+      }
+
+      if (step.changeNote) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: "本步变化" }),
+          h(doc, "div", { text: step.changeNote }),
+        ));
+      }
+
+      const codeSec = h(doc, "div", { class: "av-ins-section" });
+      mountCodeViewer(codeSec, { path: step.path, symbolId: step.symbolId, allowSymbolDiff: step.change !== "unchanged" });
+      if (codeSec.childNodes.length) insBody.append(codeSec);
+
+      const matchedRisks = (data.risks || []).filter(r => (step.symbolId ? r.symbolId === step.symbolId : r.path === step.path));
+      if (matchedRisks.length) {
+        const rSec = h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `关联风险与旁路边界 (${matchedRisks.length})` }),
+        );
+        for (const r of matchedRisks) rSec.append(renderRiskCard(r));
+        insBody.append(rSec);
+      }
+
+      const flowSteps = sel.data.flow?.steps || [];
+      if (flowSteps.length > 1) {
+        const navList = h(doc, "div", { class: "av-step-neighbors" });
+        const addNeighbor = (idx, tag) => {
+          const targetStep = flowSteps[idx];
+          if (!targetStep) return;
+          navList.append(h(doc, "button", {
+            type: "button",
+            class: "av-step-neighbor-btn",
+            dataset: { atlasStepNeighbor: String(idx) },
+            onClick: () => {
+              state.selectedStepIdx = idx;
+              state.codeTab = targetStep.symbolId ? "symbolDiff" : "diff";
+              state.selected = { kind: "step", id: `${sel.data.flow.id}:${idx}`, data: { flow: sel.data.flow, step: targetStep, stepIdx: idx } };
+              renderAll();
+            },
+          },
+            h(doc, "span", { class: "av-step-neighbor-tag", text: tag }),
+            h(doc, "span", { class: "av-step-neighbor-label", text: `${idx + 1}. ${targetStep.label}` }),
+          ));
+        };
+        addNeighbor(stepIdx - 1, "← 上一步");
+        addNeighbor(stepIdx + 1, "下一步 →");
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `所属链路上下文（第 ${stepIdx + 1}/${flowSteps.length} 步）` }),
+          navList,
+        ));
+      }
+      return;
+    }
+
+    if (sel.kind === "module") {
+      const mod = sel.data;
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: "功能层板块" }), h(doc, "span", { text: mod.scope }));
+      headTitle.textContent = mod.name;
+
+      const actions = h(doc, "div", { class: "av-ins-actions" });
+      if (mod.change !== "removed") {
+        actions.append(h(doc, "button", {
+          type: "button",
+          class: "av-btn-primary",
+          text: mod.hasSubmodules ? `进入结构层 (${mod.submoduleCount}) →` : `进入代码层 (${mod.fileCount}) →`,
+          onClick: () => drillIntoModule(mod.id),
+        }));
+      }
+      if (mod.change !== "unchanged") {
+        actions.append(h(doc, "button", {
+          type: "button",
+          class: "av-btn-ghost",
+          text: "查看此板块改动流程 →",
+          onClick: () => openFlowForModule(mod.id),
+        }));
+      }
+      if (mod.change !== "removed") {
+        const icon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+        actions.append(h(doc, "button", {
+          type: "button",
+          class: "av-btn-violet",
+          dataset: { atlasAnnotateOne: "module" },
+          text: onAnnotate
+            ? (english ? "Annotate this module" : `${icon} 补全此板块`)
+            : `${icon} 补全此板块（含结构层）`,
+          onClick: () => {
+            const connRels = (data.relations || []).filter(r => r.from === mod.id || r.to === mod.id).map(r => `${r.from}->${r.to}`);
+            void triggerSingleAnnotate({
+              target: { scope: "node", layer: "4d", targetId: mod.id },
+              title: `补全功能板块「${mod.name}」`,
+              subtitle: `为板块 ${mod.id} 补充职责、能力标签、内部结构子模块与相邻跨板块关系说明。`,
+              prompt: [
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Functional Layer module "${mod.id}" (${mod.scope}) of ${annotateTargetLabel()} in my conversation language:`,
+                `- Inspect entry files under ${mod.scope} and update targetType: "module", target: "${mod.id}" (name, summary, 2-4 capabilities).`,
+                mod.hasSubmodules ? `- Also refine its Structural Layer (3D) submodules via targetType: "submodule", target: "${mod.id}".` : "",
+                connRels.length ? `- Also ensure connected Functional Layer relations are explained ("A relies on B to ..."): ${connRels.join(", ")}` : "",
+              ].filter(Boolean).join("\n"),
+            });
+          },
+        }));
+      }
+      insBody.append(actions);
+
+      if (mod.summary || mod.autoSummary || mod.detail) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title" },
+            h(doc, "span", { text: "板块职责与能力概述" }),
+            renderSourceBadge(doc, mod.annotationSource, mod.stale),
+          ),
+          mod.summary ? h(doc, "div", { text: mod.summary }) : null,
+          mod.autoSummary && mod.autoSummary !== mod.summary && mod.annotationSource !== "ai"
+            ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: mod.autoSummary })
+            : null,
+          mod.detail ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: mod.detail }) : null,
+        ));
+      }
+
+      if (mod.capabilities?.length) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: "核心子能力" }),
+          h(doc, "div", { class: "av-caps", style: "flex-wrap:wrap;" }, mod.capabilities.map(c => h(doc, "span", { class: "av-cap", text: c }))),
+        ));
+      }
+
+      const rels = (data.relations || []).filter(r => r.from === mod.id || r.to === mod.id);
+      if (rels.length) {
+        const sec = h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `协作关系：A 靠 B 干什么 (${rels.length})` }),
+        );
+        for (const r of rels) {
+          const isOut = r.from === mod.id;
+          const peer = findModule(isOut ? r.to : r.from);
+          sec.append(h(doc, "button", {
+            type: "button",
+            class: "av-rel-row",
+            onClick: () => { state.selected = { kind: "edge", id: `${r.from}->${r.to}`, data: { edge: r, dim: "4d" } }; renderInspector(); },
+          },
+            h(doc, "div", { class: "av-rel-top" },
+              h(doc, "span", { text: isOut ? `依赖 → ${peer?.name || r.to}` : `被 ${peer?.name || r.from} 依赖` }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: r.protocol ? "协议桥接" : `${r.calls}调用·${r.imports}导入` }),
+            ),
+            r.label ? h(doc, "div", { class: "av-rel-label", text: r.label }) : null,
+            r.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: r.samples.slice(0, 2).join("  |  ") }) : null,
+          ));
+        }
+        insBody.append(sec);
+      }
+      return;
+    }
+
+    if (sel.kind === "submodule") {
+      const sub = sel.data;
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: sub.isHub ? "结构层 · 共享底座" : "结构层 · 子模块" }), h(doc, "span", { text: `${sub.fileCount} 文件` }));
+      headTitle.textContent = sub.name;
+      const subIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+      insBody.append(h(doc, "div", { class: "av-ins-actions" },
+        h(doc, "button", { type: "button", class: "av-btn-primary", text: "进入代码层文件协作 →", onClick: () => drillIntoSubmodule(sub.moduleId, sub.id) }),
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-violet",
+          dataset: { atlasAnnotateOne: "submodule" },
+          text: onAnnotate
+            ? (english ? "Annotate this submodule" : `${subIcon} 补全此子模块`)
+            : `${subIcon} 补全此子模块（含代码层）`,
+          onClick: () => {
+            const batchPaths = (sub.paths || []).slice(0, 25);
+            void triggerSingleAnnotate({
+              target: { scope: "node", layer: "3d", targetId: sub.id },
+              title: `补全结构子模块「${sub.name}」及代码层文件`,
+              subtitle: `为子模块 ${sub.name} 及前 ${batchPaths.length} 个源码文件补充说明。`,
+              prompt: [
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Structural Layer submodule "${sub.name}" (${sub.id}) and its Code Layer files in ${annotateTargetLabel()} in my conversation language:`,
+                `- Inspect these ${batchPaths.length} files and batch-call atlas_annotate with targetType: "file" for each:`,
+                ...batchPaths.map(p => `  - ${p}`),
+                `- Also refine the Structural Layer submodule summary for "${sub.moduleId}" if needed.`,
+              ].join("\n"),
+            });
+          },
+        }),
+      ));
+      if (sub.summary || sub.autoSummary) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title" },
+            h(doc, "span", { text: "子模块职责" }),
+            renderSourceBadge(doc, sub.annotationSource, sub.stale),
+          ),
+          sub.summary ? h(doc, "div", { text: sub.summary }) : null,
+          sub.autoSummary && sub.autoSummary !== sub.summary && sub.annotationSource !== "ai"
+            ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: sub.autoSummary })
+            : null,
+        ));
+      }
+
+      // Show how this 3D submodule extends outward through the 4D container walls!
+      const extRows = [
+        ...(sub.externalIn || []).map(x => ({ dir: "in", ...x })),
+        ...(sub.externalOut || []).map(x => ({ dir: "out", ...x })),
+      ];
+      if (extRows.length) {
+        const eSec = h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `穿透功能板块的外延接口 (${extRows.length})` }),
+        );
+        for (const x of extRows) {
+          const peer = findModule(x.moduleId);
+          const parentRel = x.dir === "in" ? find4DRelation(x.moduleId, sub.moduleId) : find4DRelation(sub.moduleId, x.moduleId);
+          eSec.append(h(doc, "button", {
+            type: "button",
+            class: "av-rel-row",
+            onClick: () => drillIntoModule(x.moduleId),
+          },
+            h(doc, "div", { class: "av-rel-top" },
+              h(doc, "span", { text: x.dir === "in" ? `◀ 来自外部板块：${peer?.name || x.moduleId}` : `▶ 指向外部板块：${peer?.name || x.moduleId}` }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${x.calls || 0}调用·${x.imports || 0}导入` }),
+            ),
+            parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: parentRel.label }) : null,
+            x.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: x.samples.slice(0, 2).join("  |  ") }) : null,
+          ));
+        }
+        insBody.append(eSec);
+      }
+
+      const fSec = h(doc, "div", { class: "av-ins-section" },
+        h(doc, "div", { class: "av-ins-sec-title", text: `包含文件 (前 12 / ${sub.paths.length})` }),
+      );
+      for (const p of sub.paths.slice(0, 12)) {
+        fSec.append(h(doc, "button", {
+          type: "button",
+          class: "av-rel-row",
+          onClick: () => drillIntoFile(p),
+        }, h(doc, "div", { class: "av-rel-top" }, h(doc, "span", { text: basename(p) }), h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: "函数层 →" }))));
+      }
+      insBody.append(fSec);
+      return;
+    }
+
+    if (sel.kind === "edge") {
+      const { edge, dim } = sel.data;
+      const symLabel = id => symbolsById.get(id)?.qualifiedName || symbolsById.get(id)?.name || (String(id).includes("#") ? String(id).split("#")[1] : id);
+      const fromName = dim === "4d" ? (findModule(edge.from)?.name || edge.from)
+        : dim === "3d" ? (findSubmodule(edge.from)?.name || edge.from)
+        : dim === "1d" ? symLabel(edge.from)
+        : basename(edge.from);
+      const toName = dim === "4d" ? (findModule(edge.to)?.name || edge.to)
+        : dim === "3d" ? (findSubmodule(edge.to)?.name || edge.to)
+        : dim === "1d" ? symLabel(edge.to)
+        : basename(edge.to);
+      headKicker.append(
+        h(doc, "span", { class: "av-dim-tag", text: `${LAYER_TITLES[dim] || dim}关系` }),
+        edge.protocol ? h(doc, "span", { class: "av-badge-proto", text: "跨语言协议桥接" }) : null,
+        dim === "1d" && edge.line ? h(doc, "span", { text: `调用行 L${edge.line}` }) : null,
+      );
+      headTitle.textContent = `${fromName} → ${toName}`;
+
+      const edgeIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+      const edgeActions = h(doc, "div", { class: "av-ins-actions" });
+      if (dim === "4d") {
+        edgeActions.append(
+          h(doc, "button", { type: "button", class: "av-btn-ghost", text: `进入 ${fromName} →`, onClick: () => drillIntoModule(edge.from) }),
+          h(doc, "button", { type: "button", class: "av-btn-primary", text: `进入 ${toName} →`, onClick: () => drillIntoModule(edge.to) }),
+        );
+      } else if (dim === "1d") {
+        const srcSym = symbolsById.get(edge.from);
+        const dstSym = symbolsById.get(edge.to);
+        if (srcSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-ghost", text: `查看 ${fromName}`, onClick: () => select1DSymbol(srcSym) }));
+        if (dstSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-primary", text: `查看 ${toName}`, onClick: () => select1DSymbol(dstSym) }));
+      }
+      edgeActions.append(h(doc, "button", {
+        type: "button",
+        class: "av-btn-violet",
+        dataset: { atlasAnnotateOne: "edge" },
+        text: onAnnotate && english ? "Annotate this relationship" : `${edgeIcon} 补全此关系语义`,
+        onClick: () => {
+          void triggerSingleAnnotate({
+            target: { scope: "node", layer: dim, targetId: `${edge.from}->${edge.to}` },
+            title: `补全${LAYER_TITLES[dim] || ""}关系「${fromName} → ${toName}」`,
+            subtitle: `说明「${fromName}」依赖「${toName}」具体完成什么职责。`,
+            prompt: [
+              `Use Atlas's atlas_annotate${annotateRunHint()} to describe the ${LAYER_TITLES[dim] || dim} (${dim.toUpperCase()}) relation "${edge.from}->${edge.to}" in ${annotateTargetLabel()} in my conversation language:`,
+              `- Inspect the call sites between "${edge.from}" and "${edge.to}"${edge.line ? ` (line ${edge.line})` : ""}${edge.samples?.length ? ` (samples: ${edge.samples.join(", ")})` : ""}.`,
+              `- Call atlas_annotate with targetType: "relation", target: "${edge.from}->${edge.to}" explaining concretely what "${fromName}" relies on "${toName}" to do.`,
+            ].join("\n"),
+          });
+        },
+      }));
+      insBody.append(edgeActions);
+
+      insBody.append(h(doc, "div", { class: "av-ins-section" },
+        h(doc, "div", { class: "av-ins-sec-title", text: "协作语义（A 靠 B 干什么）" }),
+        h(doc, "div", { class: "av-rel-label", text: edge.label || "（尚未补充 AI 语义标注，以下为实测底层调用）" }),
+        h(doc, "div", {
+          style: "font-size:12px;color:var(--text-muted);",
+          text: edge.protocol
+            ? "运行时跨语言协议/IPC 桥接（无直接静态 import）"
+            : dim === "1d"
+              ? `实测函数调用：第 ${edge.line || "?"} 行`
+              : `实测：${edge.calls || 0} 次调用 · ${edge.imports || 0} 次导入`,
+        }),
+      ));
+
+      // Fractal Structural Decomposition of a Functional Relation!
+      if (edge.subBreakdown?.length) {
+        const bSec = h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `向下拆解：由以下结构子模块承接 (${edge.subBreakdown.length})` }),
+        );
+        for (const b of edge.subBreakdown.slice(0, 8)) {
+          const fs = b.fromSub ? findSubmodule(b.fromSub) : null;
+          const ts = b.toSub ? findSubmodule(b.toSub) : null;
+          bSec.append(h(doc, "button", {
+            type: "button",
+            class: "av-rel-row",
+            onClick: () => {
+              if (ts) drillIntoSubmodule(ts.moduleId, ts.id);
+              else if (fs) drillIntoSubmodule(fs.moduleId, fs.id);
+              else drillIntoModule(edge.to);
+            },
+          },
+            h(doc, "div", { class: "av-rel-top" },
+              h(doc, "span", { text: `${fs?.name || fromName} → ${ts?.name || toName}` }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${b.calls}调用·${b.imports}导入` }),
+            ),
+            b.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: b.samples.join("  |  ") }) : null,
+          ));
+        }
+        insBody.append(bSec);
+      }
+
+      if (edge.samples?.length) {
+        const sSec = h(doc, "div", { class: "av-ins-section" }, h(doc, "div", { class: "av-ins-sec-title", text: "真实底层调用样本" }));
+        for (const sample of edge.samples) sSec.append(h(doc, "div", { class: "av-rel-samples", text: sample }));
+        insBody.append(sSec);
+      }
+      return;
+    }
+
+    if (sel.kind === "portal") {
+      const { portal, side } = sel.data;
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: side === "in" ? "外部上游端口" : "外部下游端口" }), h(doc, "span", { text: portal.tag }));
+      headTitle.textContent = portal.label;
+      insBody.append(h(doc, "div", { class: "av-ins-actions" },
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-primary",
+          text: portal.submoduleId ? `进入该结构子模块 →` : `进入该功能板块 →`,
+          onClick: () => { if (portal.submoduleId) drillIntoSubmodule(portal.moduleId, portal.submoduleId); else drillIntoModule(portal.moduleId); },
+        }),
+      ));
+      const eSec = h(doc, "div", { class: "av-ins-section" },
+        h(doc, "div", { class: "av-ins-sec-title", text: `穿透边界的文件调用 (${portal.edges.length})` }),
+      );
+      for (const fe of portal.edges.slice(0, 12)) {
+        eSec.append(h(doc, "button", {
+          type: "button",
+          class: "av-rel-row",
+          onClick: () => drillIntoFile(side === "in" ? fe.from : fe.to),
+        },
+          h(doc, "div", { class: "av-rel-top" },
+            h(doc, "span", { text: `${basename(fe.from)} → ${basename(fe.to)}` }),
+            h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${fe.calls}调用·${fe.imports}导入` }),
+          ),
+          fe.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: fe.samples.slice(0, 2).join("  |  ") }) : null,
+        ));
+      }
+      insBody.append(eSec);
+      return;
+    }
+
+    if (sel.kind === "file") {
+      const f = sel.data;
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: "代码层文件" }), h(doc, "span", { text: f.path }));
+      headTitle.textContent = basename(f.path);
+      const fileIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+      insBody.append(h(doc, "div", { class: "av-ins-actions" },
+        h(doc, "button", { type: "button", class: "av-btn-primary", text: "进入函数层与逐级溯源 →", onClick: () => drillIntoFile(f.path) }),
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-violet",
+          dataset: { atlasAnnotateOne: "file" },
+          text: onAnnotate
+            ? (english ? "Annotate this file" : `${fileIcon} 补全此文件`)
+            : `${fileIcon} 补全此文件（含函数层）`,
+          onClick: () => {
+            const fSyms = (symbolsByPath.get(f.path) || []).slice(0, 30);
+            void triggerSingleAnnotate({
+              target: { scope: "node", layer: "2d", targetId: f.path },
+              title: `补全文件「${basename(f.path)}」及内部函数`,
+              subtitle: `读取 ${f.path} 并一次补全该源码文件与内部关键函数/类注释。`,
+              prompt: [
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Code Layer file "${f.path}" and its Function Layer symbols in ${annotateTargetLabel()} in my conversation language:`,
+                `- Read "${f.path}" and batch-call atlas_annotate:`,
+                `  1) targetType: "file", target: "${f.path}" (concise summary & optional detail)`,
+                fSyms.length
+                  ? `  2) targetType: "symbol" for its key functions/classes: ${fSyms.map(s => s.id).join(", ")}`
+                  : `  2) targetType: "symbol" ("${f.path}#<symbol>") for each key exported/core function or class in this file.`,
+              ].join("\n"),
+            });
+          },
+        }),
+      ));
+      if (f.summary || f.autoSummary || f.detail) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title" },
+            h(doc, "span", { text: "文件职责" }),
+            renderSourceBadge(doc, f.annotationSource, f.stale),
+          ),
+          f.summary ? h(doc, "div", { text: f.summary }) : null,
+          f.autoSummary && f.autoSummary !== f.summary && f.annotationSource !== "ai"
+            ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: f.autoSummary })
+            : null,
+          f.detail ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: f.detail }) : null,
+        ));
+      }
+      if (f.change !== "unchanged") {
+        const codeSec = h(doc, "div", { class: "av-ins-section" });
+        mountCodeViewer(codeSec, { path: f.path, symbolId: null, allowSymbolDiff: false });
+        if (codeSec.childNodes.length) insBody.append(codeSec);
+      }
+      return;
+    }
+
+    if (sel.kind === "symbol") {
+      const sym = sel.data;
+      headKicker.append(
+        h(doc, "span", { class: "av-dim-tag", text: `函数层 · ${symKindLabel(sym.kind)}`, title: sym.kind }),
+        h(doc, "span", { text: `${sym.path}:${sym.startLine}-${sym.endLine}` }),
+      );
+      headTitle.textContent = sym.qualifiedName || sym.name;
+      const symIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+      insBody.append(h(doc, "div", { class: "av-ins-actions" },
+        h(doc, "button", {
+          type: "button",
+          class: "av-btn-violet",
+          dataset: { atlasAnnotateOne: "symbol" },
+          text: onAnnotate && english ? "Annotate this symbol" : `${symIcon} 补全此函数注释`,
+          onClick: () => {
+            void triggerSingleAnnotate({
+              target: { scope: "node", layer: "1d", targetId: sym.id },
+              title: `补全函数「${sym.qualifiedName || sym.name}」`,
+              subtitle: `读取 ${sym.path}:${sym.startLine}-${sym.endLine} 并写入该函数的精准注释。`,
+              prompt: [
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Function Layer symbol "${sym.id}" (${sym.path}:${sym.startLine}-${sym.endLine}) in ${annotateTargetLabel()} in my conversation language:`,
+                `- Read lines ${sym.startLine}-${sym.endLine} of "${sym.path}".`,
+                `- Call atlas_annotate with targetType: "symbol", target: "${sym.id}" (clear beginner-friendly summary and optional detail).`,
+              ].join("\n"),
+            });
+          },
+        }),
+      ));
+      const symSlice = getFileSymbolsSlice(sym.path);
+      const symDesc = describe1DSymbol(
+        sym,
+        (symSlice?.externalEdges || []).filter(e => e.target === sym.id).length,
+        (symSlice?.externalEdges || []).filter(e => e.source === sym.id).length,
+        (symSlice?.internalEdges || []).filter(e => e.source === sym.id).length,
+      );
+      if (sym.signature || symDesc || sym.detail) {
+        insBody.append(h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title" },
+            h(doc, "span", { text: "函数职责说明" }),
+            renderSourceBadge(doc, sym.annotationSource || (sym.doc ? "doc" : "facts"), sym.stale),
+          ),
+          sym.signature ? h(doc, "div", { class: "av-rel-samples", text: sym.signature }) : null,
+          symDesc ? h(doc, "div", { text: symDesc }) : null,
+          sym.detail ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: sym.detail }) : null,
+        ));
+      }
+
+      // Cross-Dimension Hierarchical Traceback Ladder (1D -> 4D <-> 4D -> 3D -> 2D -> 1D)!
+      renderTracebackSection(insBody, sym);
+
+      const codeSec = h(doc, "div", { class: "av-ins-section" });
+      mountCodeViewer(codeSec, { path: sym.path, symbolId: sym.id, allowSymbolDiff: sym.change !== "unchanged" });
+      if (codeSec.childNodes.length) insBody.append(codeSec);
+
+      const symRisks = (data.risks || []).filter(r => r.symbolId === sym.id);
+      if (symRisks.length) {
+        const rSec = h(doc, "div", { class: "av-ins-section" },
+          h(doc, "div", { class: "av-ins-sec-title", text: `边界与风险 (${symRisks.length})` }),
+        );
+        for (const r of symRisks) rSec.append(renderRiskCard(r));
+        insBody.append(rSec);
+      }
+    }
+  }
+
+  // ---------------- Top Header Sync & Full Render ----------------
+  function renderHeader() {
+    if (!payload) return;
+    titleEl.textContent = payload.projectName || "Atlas 图谱";
+    const impact = ov()?.impact || { scale: "local", changedFileCount: 0 };
+    const changed = impact.changedFileCount || 0;
+    const prodChanged = (ov()?.modules || []).some(
+      m => m.layerId !== "layer:tests" && m.change !== "unchanged",
+    );
+    const peripheralOnly = changed > 0 && !prodChanged && !ov()?.turn;
+    flowCountEl.textContent = String(changed);
+    flowCountEl.style.display = changed > 0 ? "inline-flex" : "none";
+    flowCountEl.classList.toggle("is-peripheral-only", peripheralOnly);
+    modeFlowBtn.setAttribute(
+      "title",
+      peripheralOnly ? "仅测试 / 外围板块有改动（点击仍可查看改动流程）" : "查看本次改动流程与影响范围",
+    );
+
+    modeFlowBtn.classList.toggle("is-active", state.mode === "flow");
+    modeArchBtn.classList.toggle("is-active", state.mode === "arch");
+
+    scopeDot.className = `av-dot av-dot-${impact.scale || "local"}`;
+    scopeText.textContent = scopeDisplayTitle(payload, hostLocale);
+  }
+
+  function renderProgressIntoStage() {
+    clearStage();
+    if (!progressState) {
+      stage.append(h(doc, "div", { class: "av-empty", text: "请选择或打开项目图谱" }));
+      return;
+    }
+    const pct = clamp(Number(progressState.percent) || 0, 0, 100);
+    const stepBadge = progressState.step && progressState.totalSteps
+      ? `步骤 ${progressState.step}/${progressState.totalSteps}`
+      : "加载中";
+    const elapsed = Number.isFinite(progressState.elapsedMs) && progressState.elapsedMs > 0
+      ? `${(progressState.elapsedMs / 1000).toFixed(1)}s`
+      : "";
+    const fill = h(doc, "div", { class: "av-loader-fill" });
+    fill.style.width = `${pct}%`;
+    stage.append(
+      h(doc, "div", { class: "av-loader-wrap", dataset: { atlasProgress: "1" } },
+        h(doc, "div", { class: "av-loader-card" },
+          h(doc, "div", { class: "av-loader-head" },
+            h(doc, "div", { class: "av-loader-title" },
+              h(doc, "span", { class: "av-dim-tag", text: stepBadge }),
+              h(doc, "span", { text: progressState.label || "正在加载图谱…" }),
+            ),
+            h(doc, "span", { class: "av-loader-pct", text: `${pct}%` }),
+          ),
+          h(doc, "div", { class: "av-loader-bar" }, fill),
+          h(doc, "div", { class: "av-loader-detail" },
+            h(doc, "span", { text: progressState.detail || "正在分析项目代码结构，请稍候…" }),
+            elapsed ? h(doc, "span", { text: elapsed }) : null,
+          ),
+        ),
+      ),
+    );
+  }
+
+  function renderAll() {
+    if (destroyed) return;
+    renderHeader();
+    renderPopovers();
+    if (!payload) {
+      renderProgressIntoStage();
+      inspector.classList.remove("is-open");
+      return;
+    }
+    if (state.mode === "flow") renderFlowView();
+    else renderArchView();
+  }
+
+  // ---------------- Event Listeners ----------------
+  searchInput.addEventListener("focus", () => {
+    state.searchOpen = true;
+    state.scopeOpen = false;
+    renderPopovers();
+  });
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
+    state.searchOpen = true;
+    renderSearchPopover();
+  });
+  searchInput.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") {
+      const first = searchList.querySelector("button[data-atlas-search-result]");
+      if (first) first.click();
+    } else if (ev.key === "Escape") {
+      state.searchOpen = false;
+      renderPopovers();
+      searchInput.blur();
+    }
+  });
+
+  const onDocClick = ev => {
+    const path = ev.composedPath ? ev.composedPath() : [ev.target];
+    let changed = false;
+    if (state.scopeOpen && !path.includes(scopeWrap)) { state.scopeOpen = false; changed = true; }
+    if (state.searchOpen && !path.includes(searchWrap)) { state.searchOpen = false; changed = true; }
+    if (state.aiMenuOpen && activeAiMenuEl && !path.includes(activeAiMenuEl)) {
+      state.aiMenuOpen = false;
+      activeAiMenuEl.classList.remove("is-open");
+    }
+    if (changed) renderPopovers();
+  };
+  const onKeyDown = ev => {
+    if (ev.key === "Escape" && modalBackdrop.classList.contains("is-open")) {
+      ev.preventDefault();
+      closeAnnotateModal();
+      return;
+    }
+    if (ev.key === "Escape" && (state.searchOpen || state.scopeOpen || state.aiMenuOpen)) {
+      ev.preventDefault();
+      state.searchOpen = false;
+      state.scopeOpen = false;
+      state.aiMenuOpen = false;
+      if (activeAiMenuEl) activeAiMenuEl.classList.remove("is-open");
+      renderPopovers();
+      return;
+    }
+    if (ev.key === "Escape" && state.selected && inspector.classList.contains("is-open")) {
+      ev.preventDefault();
+      state.selected = null;
+      if (activeBoardResetHighlight) activeBoardResetHighlight();
+      renderInspector();
+      return;
+    }
+    const keyTarget = ev.composedPath ? ev.composedPath()[0] : ev.target;
+    const keyTag = keyTarget?.tagName;
+    const inEditable = keyTag === "INPUT" || keyTag === "TEXTAREA" || keyTag === "SELECT";
+    if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if (!inEditable && payload) {
+        ev.preventDefault();
+        searchInput.focus();
+        state.searchOpen = true;
+        renderPopovers();
+        return;
+      }
+    }
+    if (ev.key === "Backspace" && !inEditable && !ev.ctrlKey && !ev.metaKey && !ev.altKey && state.mode === "arch" && state.historyIdx > 0) {
+      ev.preventDefault();
+      goBack();
+      return;
+    }
+    if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); goBack(); }
+    else if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); goForward(); }
+  };
+
+  doc.addEventListener("click", onDocClick);
+  doc.addEventListener("keydown", onKeyDown);
+
+  // ---------------- Formal Host Controller API ----------------
+  function setGraph(nextPayload, notice = "") {
+    if (destroyed) return;
+    abortLoads();
+    symbolsData = null;
+    symbolsPromise = null;
+    symbolsByPath = new Map();
+    symbolsById = new Map();
+    sourceCache.clear();
+    diffCache.clear();
+    symDiffCache.clear();
+    fileSymbolsCache.clear();
+    fileSymbolsPending.clear();
+    serverSearchCache.clear();
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
+    state.expandedClasses.clear();
+    state.expanded1DLimits.clear();
+
+    const prevRunId = payload?.runId;
+    const prevScope = payload?.activeScope;
+    payload = nextPayload;
+    setUpdateNotice(null);
+    if (notice) setStatus(notice);
+
+    if (!payload) {
+      renderAll();
+      return;
+    }
+    if (payload.symbols) indexSymbols(payload.symbols);
+
+    const prodChanged = (payload.overview?.modules || []).some(
+      m => m.layerId !== "layer:tests" && m.change !== "unchanged",
+    );
+    const hasTurn = Boolean(payload.overview?.turn);
+    const hasChanges = hasTurn
+      || prodChanged
+      || (payload.activeScope !== "working" && (
+        (payload.overview?.impact?.changedFileCount || 0) > 0
+        || (payload.overview?.changeFlows?.length || 0) > 0
+      ));
+    const isFreshOpen = prevRunId !== payload.runId;
+    const scopeChanged = prevScope !== payload.activeScope;
+
+    if (isFreshOpen) {
+      state.mode = hasChanges ? "flow" : "arch";
+      state.level = payload.overview?.mode === "2d" ? "2d" : "4d";
+      state.moduleId = payload.overview?.mode === "2d" ? (payload.overview?.modules?.[0]?.id || null) : null;
+      state.submoduleId = null;
+      state.filePath = null;
+      state.history = [{ level: state.level, moduleId: state.moduleId, submoduleId: null, filePath: null }];
+      state.historyIdx = 0;
+      state.flowModuleFilter = "";
+      state.selectedFlowIdx = 0;
+      state.selectedStepIdx = 0;
+      state.selected = null;
+      state.tbExpanded.clear();
+      boardCam.key = "";
+    } else if (scopeChanged) {
+      state.flowModuleFilter = "";
+      state.selectedFlowIdx = 0;
+      state.selectedStepIdx = 0;
+      state.selected = null;
+      state.tbExpanded.clear();
+      boardCam.key = "";
+    } else if (state.selected) {
+      const selected = state.selected;
+      if (selected.kind === "module") {
+        const module = findModule(selected.id);
+        state.selected = module ? { ...selected, data: module } : null;
+      } else if (selected.kind === "submodule") {
+        const submodule = findSubmodule(selected.id);
+        state.selected = submodule ? { ...selected, data: submodule } : null;
+      } else if (selected.kind === "file") {
+        const file = findFile(selected.id);
+        state.selected = file ? { ...selected, data: file } : null;
+      } else if (selected.kind === "edge") {
+        const { edge, dim } = selected.data;
+        const relation = dim === "4d" ? find4DRelation(edge.from, edge.to)
+          : dim === "3d" ? find3DRelation(edge.from, edge.to)
+          : dim === "2d" ? findFileEdge(edge.from, edge.to) : null;
+        if (relation) selected.data = { ...selected.data, edge: relation };
+      }
+    }
+
+    renderAll();
+  }
+
+  function setSubBar(node) {
+    clearNode(subBarSlot);
+    if (node) subBarSlot.append(node);
+    syncSubBarVisibility();
+  }
+
+  function setStatus(text, isError = false) {
+    statusEl.textContent = text || "";
+    statusEl.className = "av-status-msg" + (isError === true || isError === "error" ? " is-error" : isError === "warn" ? " is-warn" : "");
+    syncSubBarVisibility();
+  }
+
+  function setProgress(nextProgress) {
+    if (destroyed) return;
+    progressState = nextProgress && typeof nextProgress === "object" ? nextProgress : null;
+    if (progressState) {
+      const pct = clamp(Number(progressState.percent) || 0, 0, 100);
+      topProgressBar.classList.add("is-active");
+      topProgressFill.style.width = `${pct}%`;
+      if (payload) {
+        const stepTag = progressState.step && progressState.totalSteps
+          ? `[${progressState.step}/${progressState.totalSteps}] `
+          : "";
+        const det = progressState.detail ? ` · ${progressState.detail}` : "";
+        setStatus(`${stepTag}${progressState.label || "加载中…"} (${pct}%)${det}`);
+      } else {
+        renderProgressIntoStage();
+      }
+    } else {
+      topProgressBar.classList.remove("is-active");
+      topProgressFill.style.width = "0%";
+      if (!payload) renderProgressIntoStage();
+    }
+  }
+
+  function setUpdateNotice(notice) {
+    if (destroyed) return;
+    clearNode(updateBanner);
+    if (!notice || !notice.message) {
+      updateBanner.classList.remove("is-visible");
+      return;
+    }
+    updateBanner.append(
+      h(doc, "span", { class: "av-update-banner-left" },
+        h(doc, "span", { class: "av-dot av-dot-added" }),
+        h(doc, "span", { text: `✨ ${notice.message}` }),
+      ),
+      h(doc, "div", { class: "av-update-banner-actions" },
+        notice.onAction
+          ? h(doc, "button", {
+            type: "button",
+            class: "av-btn-primary",
+            dataset: { atlasUpdateRefresh: "1" },
+            text: notice.actionLabel || "立即刷新",
+            onClick: () => {
+              setUpdateNotice(null);
+              notice.onAction();
+            },
+          })
+          : null,
+        h(doc, "button", {
+          type: "button",
+          class: "av-ins-close",
+          text: "×",
+          title: "暂不提醒",
+          onClick: () => setUpdateNotice(null),
+        }),
+      ),
+    );
+    updateBanner.classList.add("is-visible");
+  }
+
+  function setTheme(theme, { fromHost = false } = {}) {
+    if (destroyed) return;
+    if (fromHost && userPinnedTheme) return;
+    const next = theme === "light" ? "light" : "dark";
+    currentTheme = next;
+    shell.dataset.theme = next;
+    if (!hostTheme && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = next;
+    themeBtn.textContent = next === "light" ? "☾" : "☀";
+    themeBtn.setAttribute("title", next === "light" ? "切换为深色主题" : "切换为浅色主题");
+  }
+
+  function setBusy(busy) {
+    refreshBtn.disabled = Boolean(busy);
+    scopeBtn.disabled = Boolean(busy);
+  }
+
+  function setHostCapabilities(caps) {
+    hostCaps.canDispatchAgent = Boolean(caps?.canDispatchAgent);
+    hostCaps.canDispatchBackground = caps?.canDispatchBackground !== undefined
+      ? Boolean(caps.canDispatchBackground)
+      : hostCaps.canDispatchAgent;
+    if (payload && state.mode === "arch") renderArchView();
+  }
+
+  function setDisplayModeAction(labelOrSpec, disabled = false) {
+    if (!labelOrSpec) {
+      displayModeBtn.style.display = "none";
+      return;
+    }
+    if (typeof labelOrSpec === "string") {
+      displayModeBtn.textContent = labelOrSpec;
+      displayModeBtn.disabled = Boolean(disabled);
+    } else {
+      displayModeBtn.textContent = labelOrSpec.label;
+      displayModeBtn.disabled = false;
+      displayModeBtn.onclick = labelOrSpec.onClick;
+    }
+    displayModeBtn.style.display = "inline-flex";
+  }
+
+  function focusFile(path) {
+    if (!payload || !path) return;
+    drillIntoFile(path);
+  }
+
+  function destroy() {
+    destroyed = true;
+    abortLoads();
+    if (activeBoardCleanup) { activeBoardCleanup(); activeBoardCleanup = null; }
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
+    if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    doc.removeEventListener("click", onDocClick);
+    doc.removeEventListener("keydown", onKeyDown);
+    clearNode(root);
+  }
+
+  return {
+    setGraph, setSubBar, setStatus, setProgress, setUpdateNotice, setTheme,
+    setBusy, setHostCapabilities, setDisplayModeAction, focusFile, destroy,
+  };
+}

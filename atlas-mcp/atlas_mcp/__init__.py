@@ -1,1 +1,5 @@
-"""Standalone MCP and local viewer for the Dual-Plane Project Atlas."""
+"""MCP App adapter for the Modot Atlas code graph."""
+
+
+class ServiceError(ValueError):
+    """A request could not be completed within the configured project scope."""

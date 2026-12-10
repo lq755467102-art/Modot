@@ -1,0 +1,716 @@
+"""Atlas graph and shared publication for the current conversation checkout."""
+
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+import json
+import logging
+from pathlib import Path
+import re
+from secrets import token_hex
+from threading import Lock, Thread
+
+from atlas_preview_core.annotations import AnnotationStore
+from atlas_preview_core.boundaries import BoundaryError, CONFIG_NAME, parse_boundaries
+from atlas_preview_core.engine import AtlasEngine, ScanLimits, Snapshot, _source_text, source_digest
+from atlas_preview_core.git_compare import local_master_revision, symbol_unified_diff, unified_source_diff
+from atlas_preview_core.graph import build_graph
+from atlas_preview_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_preview_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
+from atlas_preview_core.turns import baseline_is_current, merge_turn_bundle
+
+from . import atlas_observations, baseline, change_history, change_ranges, index, leaks, native_atlas, workbench as W
+
+
+class _InMemoryEngine(AtlasEngine):
+    def _cache(self, snapshot):
+        # The pilot owns no durable index or additional copy of project source.
+        pass
+
+
+@dataclass(frozen=True)
+class _SourceVersion:
+    digest: str
+    kind: str
+    reference: object = None
+
+
+@dataclass(frozen=True)
+class _Source:
+    path: str
+    first: int
+    last: int
+    version: _SourceVersion
+
+
+@dataclass(frozen=True)
+class _View:
+    revision: str
+    pages: dict
+    locations: dict
+    file_fingerprints: dict
+    versions: dict
+    before_spans: dict
+    after_symbols: frozenset
+    overview: dict
+    symbols: dict
+    live: bool
+    working_changed_count: int | None
+
+
+@dataclass(frozen=True)
+class _Projection:
+    snapshot: Snapshot
+    sources: dict
+    kind: str = "live"
+    references: dict = field(default_factory=dict)
+
+    def version(self, path):
+        if path not in self.snapshot.files:
+            return None
+        return _SourceVersion(W.digest(self.sources[path]), self.kind, self.references.get(path))
+
+
+@dataclass(frozen=True)
+class _Workspace:
+    before: _Projection
+    after: _Projection
+    has_git: bool
+    baseline_revision: str
+    notice: str
+    turn_bundle: dict | None = None
+
+
+@dataclass(frozen=True)
+class _FileVersions:
+    before: _SourceVersion | None
+    after: _SourceVersion | None
+
+
+_CACHE_LOCK = Lock()
+_VIEWS = OrderedDict()
+_MAX_VIEWS = 4
+_PUBLICATION_LOCK = Lock()
+_PUBLICATIONS = {}
+_LOG = logging.getLogger(__name__)
+_SCOPES = {"working", "master", "task", "baseline", "unrecorded"}
+_RETAINED_SCOPE = re.compile(r"(?:run|turn|topic):[A-Za-z0-9_.-]{1,128}\Z")
+
+
+def _redact_graph(value):
+    if isinstance(value, str):
+        return leaks.redact_source(value)
+    if isinstance(value, dict):
+        return {key: _redact_graph(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_graph(item) for item in value]
+    return value
+
+
+def _snapshot(engine, sources):
+    if engine.typescript is None:
+        sources = {path: raw for path, raw in sources.items()
+                   if Path(path).suffix.casefold() not in native_atlas._JS_SUFFIXES}
+    return engine.snapshot_sources(sources)
+
+
+@contextmanager
+def _engine(root, runtime):
+    extractor = TypeScriptExtractor(*runtime[:2], electron=runtime[2] == "electron") if runtime else None
+    try:
+        limits = ScanLimits(native_atlas._LIMITS.max_file_bytes, native_atlas._LIMITS.max_files)
+        yield _InMemoryEngine(root, index.atlas_graph_path(root).parent, limits, typescript=extractor)
+    finally:
+        if extractor is not None:
+            extractor.close()
+
+
+def snapshot_from_sources(auth, sources):
+    """Analyze already authorized source bytes without reading checkout files."""
+    native_atlas._recheck(auth)
+    with _engine(Path(auth["path"]), native_atlas._host_runtime()) as engine:
+        snapshot = _snapshot(engine, sources)
+    native_atlas._recheck(auth)
+    return replace(snapshot, project_root="")
+
+
+def _locations(before, after, versions):
+    # Use the raw original digest for source retrieval and workroom file versions.
+    # New Atlas snapshot fingerprints normalize CRLF for graph comparisons.
+    result = {}
+    for node in after.nodes:
+        path = node["path"]
+        result[node["id"]] = _Source(path, node["startLine"], node["endLine"], versions[path].after)
+    for node in before.nodes:
+        path = node["path"]
+        proof = versions[path]
+        if node["id"] not in result:
+            result[node["id"]] = _Source(path, node["startLine"], node["endLine"], proof.before)
+    return result
+
+
+def _file_versions(workspace):
+    before, after = workspace.before, workspace.after
+    return {path: _FileVersions(before.version(path), after.version(path))
+            for path in before.snapshot.files.keys() | after.snapshot.files.keys()}
+
+
+def _master_revision(root):
+    return local_master_revision(
+        lambda *args: native_atlas._git(root, list(args), accepted=(0, 1), local_only=True),
+    )
+
+
+def _workspace(auth, scope):
+    native_atlas._recheck(auth)
+    root = Path(auth["path"])
+    protected = baseline.read_snapshot_guard()
+    live, _, skipped = native_atlas._live_sources(root, {}, {}, (), protected)
+    has_git = W.checkout_marker(root) is not None
+    head = ""
+    if scope == "master":
+        head = _master_revision(root) if has_git else None
+        if not head:
+            raise W.Problem("atlas_master_missing", "当前代码目录没有本地 master 分支。", 409)
+    elif has_git:
+        head = native_atlas._git(root, ["rev-parse", "--verify", "HEAD"],
+                                 accepted=(0, 128), local_only=True).decode("ascii").strip()
+    saved, objects = {}, {}
+    if head:
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            raise BoundaryError("Git 基线标识不可核对")
+        objects, links, base_skipped = native_atlas._git_tree(root, head, protected, local_only=True)
+        saved = native_atlas._git_contents(root, objects, live, local_only=True)
+        parse_boundaries(saved.get(CONFIG_NAME), links=links)
+        skipped = skipped or base_skipped
+    native_atlas._recheck(auth)
+
+    runtime = native_atlas._host_runtime()
+    with _engine(root, runtime) as engine:
+        after = _snapshot(engine, live)
+        before = _snapshot(engine, saved) if head else after
+
+    notice = "工作区相对 Git HEAD 的结构变化。" if head else "当前无 Git 提交，显示工作区结构。"
+    if scope == "master":
+        notice = f"工作区相对本地 master（{head[:12]}）的结构变化。"
+    if skipped:
+        notice += " 部分源文件超过现有读取上限。"
+    if not runtime and any(Path(path).suffix.casefold() in native_atlas._JS_SUFFIXES
+                           for sources in (live, saved) for path in sources):
+        notice += " TypeScript 编译器不可用，未提取 TypeScript 和 JavaScript 结构。"
+    native_atlas._recheck(auth)
+    # Atlas can otherwise read project manifests and READMEs outside the native scan.
+    current = _Projection(replace(after, project_root=""), live)
+    prior = _Projection(replace(before, project_root=""), saved, "git", objects) if head else current
+    return _Workspace(prior, current, has_git, head, notice)
+
+
+def workspace_snapshots(auth):
+    """Return verified working versus HEAD snapshots and the admitted live source bytes."""
+    workspace = _workspace(auth, "working")
+    return workspace.before.snapshot, workspace.after.snapshot, {
+        path: workspace.after.sources[path] for path in workspace.after.snapshot.files
+    }
+
+
+def workspace_sources(auth):
+    """Return both working snapshots with their admitted before and after source bytes."""
+    workspace = _workspace(auth, "working")
+    return (workspace.before.snapshot, workspace.after.snapshot,
+            {path: workspace.before.sources[path] for path in workspace.before.snapshot.files},
+            {path: workspace.after.sources[path] for path in workspace.after.snapshot.files})
+
+
+def _allowed_paths(root, paths):
+    protected = baseline.read_snapshot_guard()
+    allowed = {path for path in paths if native_atlas._selected_path(root, path, protected)}
+    return allowed - native_atlas._ignored(root, allowed - {CONFIG_NAME})
+
+
+def _retained_workspace(auth, scope):
+    root = Path(auth["path"])
+    kind, _, run_id = scope.partition(":")
+    record = change_ranges.materialize(auth["conversationId"], auth["resourceId"], kind, run_id or None)
+    if record["resourcePath"] != auth["path"]:
+        raise W.Problem("workroom_changed", "保留的审查版本属于另一检出目录", 409)
+    with change_history.database() as db:
+        stored = change_history.load_snapshot(db, record["baseline"])["files"]
+    before, after = dict(stored), dict(stored)
+    for row in record["files"]:
+        before[row["path"]], after[row["path"]] = row["before"], row["after"]
+    allowed = _allowed_paths(root, before.keys() | after.keys())
+
+    def read_projection(refs):
+        metadata = {path: value for path, value in refs.items() if path in allowed}
+        raw = native_atlas._retained_sources(metadata)
+        return _Projection(snapshot_from_sources(auth, raw), raw, "retained", metadata)
+
+    return _Workspace(read_projection(before), read_projection(after), W.checkout_marker(root) is not None,
+                      "", record["notice"])
+
+
+def _ledger_projection(auth, ledger, files, revision):
+    if files.keys() != _allowed_paths(Path(auth["path"]), files):
+        raise W.Problem("resource_denied", "当前资料范围已不允许读取封存图谱源码", 403)
+    sources = {path: ledger.read_blob(digest) for path, digest in files.items()}
+    if any(raw is None for raw in sources.values()):
+        raise W.Problem("atlas_source_unavailable", "所选图谱缺少封存源码", 409)
+    snapshot = snapshot_from_sources(auth, sources)
+    if snapshot.revision != revision:
+        raise W.Problem("atlas_changed", "封存源码与所选图谱版本不一致", 409)
+    return _Projection(snapshot, sources, "ledger", files)
+
+
+def _scope_workspace(auth, scope, ledger):
+    if scope in {"working", "master"}:
+        return _workspace(auth, scope)
+    if scope == "task" or scope.startswith("run:"):
+        return _retained_workspace(auth, scope)
+
+    data = ledger.load()
+    turns = data["turns"]
+    pinned = data.get("baseline")
+    latest = turns[-1] if turns else None
+    if scope in {"baseline", "unrecorded"}:
+        working = _workspace(auth, "working")
+        if scope == "baseline":
+            if pinned is None:
+                raise W.Problem("atlas_baseline_missing", "当前会话没有封存图谱基线", 409)
+            previous = _ledger_projection(auth, ledger, pinned["files"], pinned["revision"])
+            return replace(working, before=previous, notice="工作区相对本会话封存基线的结构变化。")
+        if baseline_is_current(pinned, latest):
+            previous = _ledger_projection(auth, ledger, pinned["files"], pinned["revision"])
+        elif latest is not None:
+            previous = _ledger_projection(auth, ledger, latest["headFiles"], latest["headRevision"])
+        else:
+            previous = working.before
+        return replace(working, before=previous, notice="工作区自上次记录以来的结构变化。")
+
+    prefix, _, ident = scope.partition(":")
+    selected = [turn for turn in turns if turn["id" if prefix == "turn" else "topicId"] == ident]
+    if not selected:
+        raise W.Problem("atlas_turn_missing", "所选图谱轮次或批次不属于当前会话", 404)
+    first, last = selected[0], selected[-1]
+    topic = data["topics"].get(last["topicId"], {})
+    prior = _ledger_projection(auth, ledger, first["baseFiles"], first["baseRevision"])
+    current = _ledger_projection(auth, ledger, last["headFiles"], last["headRevision"])
+    bundle = merge_turn_bundle(scope, selected, topic_title=topic.get("title", ""))
+    return _Workspace(prior, current, W.checkout_marker(Path(auth["path"])) is not None,
+                      "", "显示本会话已经封存的原始源码版本。", turn_bundle=bundle)
+
+
+def _retained_scopes(auth):
+    owner = auth["conversationId"], auth["resourceId"]
+    with change_history.database() as db:
+        task = db.execute("SELECT 1 FROM baselines WHERE thread=? AND resource=?", owner).fetchone()
+        runs = [run for (run,) in db.execute(
+            """SELECT run FROM run_baselines WHERE thread=? AND resource=?
+               UNION
+               SELECT DISTINCT json_extract(data,'$.source.runId') FROM changes
+               WHERE thread=? AND json_extract(data,'$.resourceId')=?
+                 AND json_extract(data,'$.resourcePath')=?
+                 AND json_extract(data,'$.state')='observed'
+                 AND json_array_length(data,'$.capturePaths')>0
+                 AND EXISTS (SELECT 1 FROM json_each(data,'$.files') AS f
+                             WHERE json_extract(f.value,'$.attribution')='verified_file_write')""",
+            (*owner, *owner, auth["path"]),
+        ) if run]
+    result = [{"id": "task", "label": "本任务累计"}] if task or runs else []
+    return result + [{"id": f"run:{run}", "label": f"运行 {run}", "runId": run} for run in reversed(runs)]
+
+
+def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger):
+    if scope == "working":
+        working_count = changed_count
+    else:
+        with _CACHE_LOCK:
+            working_view = _VIEWS.get(_view_key(auth))
+        working_count = working_view.working_changed_count if working_view is not None else None
+    timeline = ledger.timeline_summary(
+        current_revision=workspace.after.snapshot.revision if workspace.after.kind == "live" else None,
+        working_changed_count=working_count or 0, has_git=workspace.has_git,
+        can_compare_master=can_compare_master, active_scope=scope,
+    )
+    timeline.update(retainedScopes=_retained_scopes(auth))
+    if working_count is None:
+        timeline.pop("workingChangedCount", None)
+    return timeline
+
+
+def _make_view(auth, scope="working"):
+    from .atlas_annotations import turn_ledger
+
+    ledger = turn_ledger(auth)
+    workspace = _scope_workspace(auth, scope, ledger)
+    root = Path(auth["path"])
+    cache = shared_cache_root()
+    annotations = AnnotationStore(root, cache)
+    shared = SharedProjects(cache) if scope == "working" else None
+    revision = token_hex(32)
+    can_compare_master = scope == "master" or bool(workspace.has_git and _master_revision(root))
+    branch = (native_atlas._git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], accepted=(0, 1),
+                                local_only=True).decode("utf-8").strip()
+              if shared and workspace.baseline_revision else "")
+    for _ in range(2):
+        notes, signature = annotations.snapshot()
+        graph = build_graph(workspace.before.snapshot, workspace.after.snapshot,
+                            annotations=notes, turn_bundle=workspace.turn_bundle,
+                            run_id=auth["conversationId"])
+        graph["scope"]["projectRoot"] = str(root)
+        changed = graph["overview"]["impact"]["changedFileCount"]
+        graph.update(
+            runId=auth["conversationId"], revision=revision, activeScope=scope,
+            projectName=root.name, hasGit=workspace.has_git,
+            canCompareMaster=can_compare_master, notice=workspace.notice,
+            timeline=_timeline(auth, workspace, scope, can_compare_master, changed, ledger),
+        )
+        sanitized = _redact_graph(graph)
+        native_atlas._recheck(auth)
+        if shared is None or shared.publish(
+            root, sanitized, host="Modot", branch=branch, annotation_signature=signature,
+        ) is not None:
+            break
+    symbols = sanitized.pop("symbols")
+    pages = {"overview": _encode(sanitized), "symbols": _encode(symbols)}
+    versions = _file_versions(workspace)
+    return _View(revision, pages, _locations(workspace.before.snapshot, workspace.after.snapshot, versions),
+                 workspace.after.snapshot.files, versions,
+                 {node["id"]: (node["startLine"], node["endLine"]) for node in workspace.before.snapshot.nodes},
+                 frozenset(node["id"] for node in workspace.after.snapshot.nodes),
+                 sanitized["overview"], symbols, workspace.after.kind == "live",
+                 working_changed_count=changed if scope == "working" else None)
+
+
+def _encode(data):
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _cached_view(key):
+    with _CACHE_LOCK:
+        view = _VIEWS.get(key)
+        if view is None:
+            raise W.Problem("atlas_changed", "图谱版本已变化或过期，请刷新图谱", 409)
+        _VIEWS.move_to_end(key)
+        return view
+
+
+def _remember(key, view):
+    with _CACHE_LOCK:
+        _VIEWS[key] = view
+        _VIEWS.move_to_end(key)
+        while len(_VIEWS) > _MAX_VIEWS:
+            _VIEWS.popitem(last=False)
+
+
+def _read_version(auth, path, version):
+    if version is None:
+        return None
+    root = Path(auth["path"])
+    if version.kind == "live":
+        try:
+            raw = native_atlas.read_project_bytes(root, path)
+        except FileNotFoundError:
+            raw = None
+    elif version.kind == "git":
+        raw = native_atlas._git_contents(root, {path: version.reference}, {}, local_only=True)[path]
+    elif version.kind == "retained":
+        raw = change_history.raw_content(version.reference)
+    else:
+        from .atlas_annotations import turn_ledger
+
+        raw = turn_ledger(auth).read_blob(version.reference)
+    if raw is None or W.digest(raw) != version.digest:
+        raise W.Problem("atlas_changed", "源码已不属于所选图谱版本，请刷新图谱", 409)
+    return raw
+
+
+def _source(auth, view, symbol):
+    entry = view.locations.get(symbol)
+    if entry is None:
+        raise W.Problem("atlas_symbol", "此符号不属于所选图谱版本", 404)
+    if not native_atlas.allowed_path(Path(auth["path"]), entry.path):
+        raise W.Problem("resource_denied", "所选图谱源码不可读取", 403)
+    raw = _read_version(auth, entry.path, entry.version)
+    suffix = Path(entry.path).suffix.casefold()
+    text = leaks.redact_source(_source_text(raw, suffix))
+    line_breaks = r"\r\n?|\n" if suffix == ".py" else r"\r\n?|[\n\u2028\u2029]"
+    lines = re.split(line_breaks, text)
+    native_atlas._recheck(auth)
+    return dict(path=entry.path, startLine=entry.first, endLine=entry.last,
+                text="\n".join(lines[entry.first - 1:entry.last]),
+                sha256=entry.version.digest, historical=entry.version.kind != "live")
+
+
+def _diff_text(auth, view, path, versions):
+    root = Path(auth["path"])
+    if not native_atlas.allowed_path(root, path):
+        raise W.Problem("resource_denied", "所选图谱源码不可读取", 403)
+    if view.live and versions.after is None:
+        try:
+            native_atlas.read_project_bytes(root, path)
+        except FileNotFoundError:
+            pass
+        else:
+            raise W.Problem("atlas_changed", "文件已变化，请刷新后重新比较。", 409)
+    after = _read_version(auth, path, versions.after)
+    before = after if versions.before == versions.after else _read_version(auth, path, versions.before)
+    suffix = Path(path).suffix.casefold()
+    return tuple(leaks.redact_source(_source_text(raw, suffix)) if raw is not None else None
+                 for raw in (before, after))
+
+
+def _diff(auth, view, path, *, symbol=None):
+    entry = view.locations.get(symbol) if symbol is not None else None
+    if symbol is not None and entry is None:
+        raise W.Problem("atlas_symbol", "此符号不属于所选图谱版本", 404)
+    if entry is not None:
+        path = entry.path
+    versions = view.versions.get(path)
+    if versions is None:
+        raise W.Problem("atlas_diff", "此文件不属于所选图谱版本", 404)
+    before, after = _diff_text(auth, view, path, versions)
+    if entry is None:
+        text = unified_source_diff(path, before, after)
+    else:
+        after_span = (entry.first, entry.last) if symbol in view.after_symbols else None
+        text = symbol_unified_diff(path, before, after, view.before_spans.get(symbol), after_span)
+    return {"path": path, "text": text}
+
+
+def _file_symbols(auth, view, path):
+    if path not in view.versions:
+        raise W.Problem("atlas_symbol", "此文件不属于所选图谱版本", 404)
+    if not native_atlas.allowed_path(Path(auth["path"]), path):
+        raise W.Problem("resource_denied", "所选图谱源码不可读取", 403)
+    symbols = view.symbols
+    nodes = [node for node in symbols["nodes"] if node["path"] == path]
+    internal = [edge for edge in symbols["internalEdges"] if edge["path"] == path]
+    external = [edge for edge in symbols["externalEdges"] if path in
+                (edge.get("sourcePath"), edge.get("targetPath"))]
+    peer_ids = {edge[key] for edge in external for key in ("source", "target")}
+    peers = [dict(id=node["id"], path=node["path"], name=node["name"],
+                  qualifiedName=node.get("qualifiedName", node["name"]), kind=node.get("kind", "function"),
+                  startLine=node.get("startLine", 1), endLine=node.get("endLine", 1))
+             for node in symbols["nodes"] if node["id"] in peer_ids and node["path"] != path]
+    return dict(path=path, nodes=nodes, internalEdges=internal, externalEdges=external, peerNodes=peers)
+
+
+def _search(view, query, mode):
+    term = query.strip().casefold()
+    results = []
+    total = 0
+    groups = (("module", "功能", view.overview["modules"]),
+              ("submodule", "结构", view.overview.get("submodules", ())),
+              ("file", "代码", view.overview["files"]),
+              ("symbol", "函数", view.symbols["nodes"]))
+    for kind, tag, entries in groups:
+        for item in entries:
+            if mode == "changed" and item.get("change", "unchanged") == "unchanged":
+                continue
+            if mode == "orphan" and (kind != "symbol" or not item.get("orphan")):
+                continue
+            path = item.get("path")
+            name = item.get("qualifiedName") or item.get("name") or Path(path).name
+            description = item.get("summary") or item.get("doc") or item.get("scope") or ""
+            fields = [name, description, path or "", item.get("id") or "", item.get("moduleId") or ""]
+            fields.extend(item.get("facts") or item.get("capabilities") or ())
+            if term and term not in " ".join(fields).casefold():
+                continue
+            total += 1
+            if len(results) == 40:
+                continue
+            location = f"{path}:{item['startLine']}" if kind == "symbol" else path
+            result = dict(kind=kind, tag=tag, id=item.get("id") or path, name=name,
+                          sub=f"{location} · {description}" if location and description else location or description)
+            if path:
+                result["path"] = path
+            if kind == "module":
+                result["moduleId"] = item["id"]
+            if kind == "submodule":
+                result["submoduleId"] = item["id"]
+            for field in ("moduleId", "submoduleId"):
+                if item.get(field):
+                    result[field] = item[field]
+            results.append(result)
+    return dict(results=results, totalMatched=total)
+
+
+def _query_args(query):
+    if any(len(values) != 1 or (key != "query" and not values[0]) for key, values in query.items()):
+        raise W.Problem("atlas_arguments", "图谱预览参数缺失或重复")
+    return {key: values[0] for key, values in query.items()}
+
+
+def _page_offset(args):
+    offset = args.get("offset")
+    page_revision = args.get("pageRevision")
+    if (offset is None) != (page_revision is None) or (offset is not None and (
+            not re.fullmatch(r"[1-9][0-9]{0,11}", offset) or not re.fullmatch(r"[0-9a-f]{64}", page_revision))):
+        raise W.Problem("atlas_cursor", "图谱续读位置无效")
+    return int(offset or 0)
+
+
+def _page_arguments(query, required):
+    args = _query_args(query)
+    if not required <= args.keys() <= required | {"offset", "pageRevision"}:
+        raise W.Problem("atlas_arguments", "图谱预览请求缺少参数或包含未知字段")
+    return args, _page_offset(args)
+
+
+def _page(content, revision, section, args, offset, page_chars):
+    target = args.get("path") or args.get("symbolId")
+    key = f"{revision}:{section}" + (f":{target}" if target else "")
+    page_revision = W.digest(key.encode("utf-8"))
+    if args.get("pageRevision", page_revision) != page_revision:
+        raise W.Problem("atlas_changed", "续读期间图谱已更新，请刷新图谱", 409)
+    if offset >= len(content):
+        raise W.Problem("atlas_cursor", "图谱续读位置已超出当前图谱")
+    end = offset + page_chars
+    return dict(pageRevision=page_revision, offset=offset,
+                nextOffset=end if end < len(content) else None, chunk=content[offset:end])
+
+
+def _arguments(query):
+    args = _query_args(query)
+    section = args.get("section")
+    common = {"resourceId", "scopeRevision", "section"}
+    if section == "source":
+        required = common | {"revision", "symbolId"}
+        optional = {"scope"}
+    elif section == "receipts":
+        required = common | {"revision", "runId"}
+        optional = {"scope"}
+    elif section == "shared":
+        required = common
+        optional = set()
+    elif section == "search":
+        required = common | {"revision", "query"}
+        optional = {"scope", "filter"}
+    elif section in {"overview", "symbols", "fileSymbols", "diff", "symbolDiff"}:
+        required = common | ({"revision"} if section != "overview" else set())
+        if section in {"fileSymbols", "diff"}:
+            required.add("path")
+        if section == "symbolDiff":
+            required.add("symbolId")
+        optional = {"scope", "offset", "pageRevision"}
+    else:
+        raise W.Problem("atlas_arguments", "请选择图谱总览、符号、源码或检查回执")
+    if not required <= args.keys() <= required | optional:
+        raise W.Problem("atlas_arguments", "图谱预览请求缺少参数或包含未知字段")
+    scope = args.get("scope", "working")
+    if scope not in _SCOPES and not _RETAINED_SCOPE.fullmatch(scope):
+        raise W.Problem("atlas_arguments", "图谱范围无效")
+    if args.get("filter", "all") not in {"all", "changed", "orphan"}:
+        raise W.Problem("atlas_arguments", "图谱搜索范围无效")
+    return args, _page_offset(args)
+
+
+def _view_key(auth, scope="working"):
+    return (auth["conversationId"], auth["resourceId"], auth["scopeRevision"],
+            auth["path"], auth["projectId"], scope)
+
+
+def _publish_pending(path):
+    while True:
+        with _PUBLICATION_LOCK:
+            auth = _PUBLICATIONS[path]
+            if auth is None:
+                del _PUBLICATIONS[path]
+                return
+            _PUBLICATIONS[path] = None
+        try:
+            native_atlas._recheck(auth)
+            with native_atlas._safe_errors():
+                _make_view(auth)
+        except (W.Problem, ValueError):
+            _LOG.warning("Shared Atlas graph refresh failed", exc_info=True)
+
+
+def _queue_publication(auth):
+    path = auth["path"]
+    with _PUBLICATION_LOCK:
+        running = path in _PUBLICATIONS
+        _PUBLICATIONS[path] = auth
+    if not running:
+        Thread(target=_publish_pending, args=(path,), daemon=True, name="atlas-shared-refresh").start()
+
+
+def refresh_if_shared(auth):
+    if not Path(auth["path"]).is_dir():
+        return False
+    store = SharedProjects()
+    if not store.metadata(store.project_id(auth["path"])):
+        return False
+    _queue_publication(auth)
+    return True
+
+
+def update(conversation_id, action, body):
+    auth = native_atlas.authority(conversation_id, body.get("resourceId"), body.get("scopeRevision"))
+    root = Path(auth["path"])
+    store = SharedProjects()
+    if action == "publish":
+        return {"scheduled": refresh_if_shared(auth)}
+    view = _cached_view(_view_key(auth))
+    if body.get("revision") != view.revision:
+        raise W.Problem("atlas_changed", "图谱版本已变化，请刷新图谱", 409)
+    path, text = body.get("path"), body.get("summary")
+    if not isinstance(path, str) or not isinstance(text, str) or not text.strip():
+        raise W.Problem("atlas_arguments", "请选择源码文件并填写白话说明。")
+    fingerprint = view.file_fingerprints.get(path)
+    if not fingerprint:
+        raise W.Problem("atlas_arguments", "所选文件不在当前图谱。")
+    with native_atlas._safe_errors():
+        if source_digest(native_atlas.read_project_bytes(root, path)) != fingerprint:
+            raise W.Problem("atlas_changed", "所选文件已修改，请刷新图谱", 409)
+        native_atlas._recheck(auth)
+        try:
+            saved = AnnotationStore(root, store.cache_root).apply(
+                [{"targetType": "file", "target": path, "summary": leaks.redact_source(text)}],
+                live_files={path: fingerprint}, live_modules={},
+            )
+        except ValueError as error:
+            raise W.Problem("atlas_arguments", str(error)) from error
+    _queue_publication(auth)
+    return {"saved": saved}
+
+
+def get(conversation_id, query, *, page_chars):
+    args, offset = _arguments(query)
+    section = args["section"]
+    auth = native_atlas.authority(conversation_id, args["resourceId"], args["scopeRevision"])
+    if section == "shared":
+        store = SharedProjects()
+        return store.metadata(store.project_id(auth["path"]))
+    scope = args.get("scope", "working")
+    key = _view_key(auth, scope)
+    with native_atlas._safe_errors():
+        try:
+            if section == "overview" and not offset:
+                view = _make_view(auth, scope)
+                _remember(key, view)
+            else:
+                view = _cached_view(key)
+            if args.get("revision", view.revision) != view.revision:
+                raise W.Problem("atlas_changed", "图谱版本已变化，请刷新图谱", 409)
+            if section == "source":
+                return _source(auth, view, args["symbolId"])
+            if section == "receipts":
+                run = args["runId"]
+                receipts = atlas_observations.retained_receipts(auth, run)
+                native_atlas._recheck(auth)
+                return {"runId": run, "receipts": _redact_graph(receipts)}
+            if section == "search":
+                results = _search(view, args["query"], args.get("filter", "all"))
+                native_atlas._recheck(auth)
+                return results
+            if section == "fileSymbols":
+                content = _encode(_file_symbols(auth, view, args["path"]))
+            elif section in {"diff", "symbolDiff"}:
+                content = _encode(_diff(auth, view, args.get("path"), symbol=args.get("symbolId")))
+            else:
+                content = view.pages[section]
+            native_atlas._recheck(auth)
+            return _page(content, view.revision, section, args, offset, page_chars)
+        except (BoundaryError, TypeScriptExtractionError) as error:
+            raise W.Problem("atlas_source_invalid", "图谱预览无法核对源码、边界配置或编译器", 409) from error

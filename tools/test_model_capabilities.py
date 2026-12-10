@@ -4,6 +4,8 @@ import json
 from io import BytesIO
 import os
 from pathlib import Path
+import runpy
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -160,6 +162,128 @@ class ModelCapabilitiesTests(unittest.TestCase):
             self.assertEqual(self.action("capabilities", ident)["code"], "stale_models")
         self.assertEqual(models.resolve()["model"], "deepseek-v4-pro")
         self.assertNotIn("capabilities", models.resolve())
+
+    def test_additional_provider_families_parse_only_declared_limits(self):
+        self.assertEqual(model_capabilities.family("https://openrouter.ai/api/v1"), "openrouter")
+        self.assertEqual(model_capabilities.family("https://api.mistral.ai/v1"), "mistral")
+        self.assertEqual(model_capabilities.family("https://api.groq.com/openai/v1"), "groq")
+        self.assertEqual(model_capabilities.family("https://generativelanguage.googleapis.com/v1beta/openai"), "gemini")
+        self.assertEqual(model_capabilities.family("https://api.openai.com/v1"), "")
+
+        openrouter_caps = model_capabilities.from_model("openrouter", {
+            "id": "anthropic/claude-sonnet-4",
+            "context_length": 200000,
+            "top_provider": {"max_completion_tokens": 64000},
+        })
+        self.assertEqual(openrouter_caps, {
+            "source": "endpoint",
+            "totalContextTokens": 200000,
+            "maxOutputTokens": 64000,
+        })
+        self.assertNotIn("maxInputTokens", openrouter_caps)
+
+        mistral_caps = model_capabilities.from_model("mistral", {
+            "id": "mistral-large-latest",
+            "max_context_length": 131072,
+        })
+        self.assertEqual(mistral_caps, {"source": "endpoint", "totalContextTokens": 131072})
+
+        gemini_caps = model_capabilities.from_model("gemini", {
+            "id": "models/gemini-2.5-pro",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536,
+        })
+        self.assertEqual(gemini_caps, {
+            "source": "endpoint",
+            "maxInputTokens": 1048576,
+            "maxOutputTokens": 65536,
+        })
+        self.assertNotIn("totalContextTokens", gemini_caps)
+
+    def test_runtime_capacity_and_output_limit_align_with_probed_capabilities(self):
+        from types import SimpleNamespace
+        from loop import context_manager, provider as provider_mod
+
+        ident = self.make_profile(GROK, "grok-4.7")
+        self.catalog(**{
+            "/v1/models": {"data": [{"id": "grok-id", "aliases": ["grok-4.7"], "context_length": 500000}]},
+            "/v1/language-models": {"models": [{"id": "grok-id", "capabilities": {"reasoning_effort": ["low", "high"]}}]},
+        })
+        self.assertTrue(self.action("capabilities", ident)["ok"])
+        resolved = models.resolve()
+        session = SimpleNamespace(context_model_limits={}, context_user_limit=2000000)
+        fake_provider = SimpleNamespace(
+            base_url=resolved["base_url"],
+            api_key=resolved["api_key"],
+            model=resolved["model"],
+            request_context_limit=0,
+            model_capabilities=resolved["capabilities"],
+        )
+        with patch("loop.limits.probe_window", side_effect=AssertionError("should use cached capabilities")):
+            self.assertEqual(context_manager.capacity_for(session, fake_provider), 500000)
+            self.assertEqual(context_manager.model_window(session, fake_provider), 500000)
+
+        # DeepSeek independent maxInputTokens caps effective input without overwriting total apiWindow.
+        ds_id = self.make_profile(DEEPSEEK, "deepseek-flash")
+        self.catalog(**{"/v1/models": {"data": [DEEPSEEK_MODEL]}})
+        self.assertTrue(self.action("capabilities", ds_id)["ok"])
+        self.assertTrue(self.action("select", ds_id, role="main")["ok"])
+        ds_provider = provider_mod.OpenAICompatProvider()
+        ds_session = SimpleNamespace(context_model_limits={}, context_user_limit=2000000)
+        with patch("loop.limits.probe_window", side_effect=AssertionError("should use cached capabilities")):
+            self.assertEqual(context_manager.capacity_for(ds_session, ds_provider), 900000)
+            self.assertEqual(context_manager.model_window(ds_session, ds_provider), 1048576)
+
+        # Endpoint-declared maxOutputTokens tighter than service default clamps provider.max_tokens.
+        or_id = self.make_profile("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4")
+        self.catalog(**{"/api/v1/models": {"data": [{
+            "id": "anthropic/claude-sonnet-4",
+            "context_length": 200000,
+            "top_provider": {"max_completion_tokens": 32768},
+        }]}})
+        self.assertTrue(self.action("capabilities", or_id)["ok"])
+        self.assertTrue(self.action("select", or_id, role="main")["ok"])
+        or_provider = provider_mod.OpenAICompatProvider()
+        self.assertEqual(or_provider.model_output_limit, 32768)
+        self.assertEqual(or_provider.max_tokens, 32768)
+
+    def test_run_startup_keeps_saved_total_and_separate_input_limits(self):
+        from types import SimpleNamespace
+        from loop import context_manager, input_budget, limits
+
+        with patch.object(sys, "path", sys.path.copy()):
+            entry = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "run-task.py"))
+        cases = (
+            ("saved-total", "grok-4.7", GROK, {"totalContextTokens": 500000},
+             [], 500000, 500000, 372000),
+            ("input-only", "gemini-test", "https://generativelanguage.googleapis.com/v1beta/openai",
+             {"maxInputTokens": 900000, "maxOutputTokens": 128000},
+             [{"id": "gemini-test", "inputTokenLimit": 900000, "outputTokenLimit": 128000,
+               "limits": {"max_tokens": 900000}}],
+             None, 900000, 900000),
+            ("unprobed-input-only", "gemini-test", "https://generativelanguage.googleapis.com/v1beta/openai",
+             {}, [{"id": "gemini-test", "inputTokenLimit": 900000}], None, 2000000, 2000000),
+            ("legacy-input-hint", "unclassified", "https://unclassified.example/v1", {},
+             [{"id": "unclassified", "max_input_tokens": 900000}], 900000, 900000, 772000),
+        )
+        for label, model, endpoint, capabilities, models_reply, window, budget, effective_input in cases:
+            with self.subTest(label=label):
+                provider = SimpleNamespace(base_url=endpoint, model=model, api_key="fixture-key",
+                                           model_capabilities=capabilities)
+                startup = SimpleNamespace(ctx=2000000, no_compact=True)
+                catalog = Catalog({urlsplit(endpoint).path + "/models": {"data": models_reply}})
+                with (patch.object(entry["CH"], "load_config", return_value={}),
+                      patch.dict(limits._CACHE, clear=True),
+                      patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open)):
+                    _, api_window, _, request_limit = entry["_prepare_run_context"](startup, provider)
+                session = SimpleNamespace(context_user_limit=startup.ctx, request_context_limit=request_limit)
+                context_manager.bind_capacity(session, provider, api_window)
+                actual = context_manager.capacity_for(session, provider)
+                actual_window = context_manager.model_window(session, provider)
+                self.assertEqual((actual_window, actual), (window, budget))
+                self.assertEqual(input_budget.input_limit(actual, actual_window, 128000), effective_input)
+                if label == "saved-total":
+                    self.assertEqual(catalog.requests, [])
 
 
 if __name__ == "__main__":

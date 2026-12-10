@@ -1,0 +1,335 @@
+/* Conversation styling. Keep it scoped to the chat surface and its Workroom dock. */
+:where(.legacy-conversation):is(.legacy-conversation), :where(.legacy-conversation) :is(.legacy-conversation){
+    --bg:var(--bg-canvas); --panel:var(--bg-surface); --line:var(--border-control); --ink:var(--fg-default);
+    --dim:var(--fg-muted); --faint:var(--fg-subtle); --blue:var(--accent-text); --blue-bg:var(--accent-subtle);
+    --green:var(--success-text); --amber:var(--warning-text); --red:var(--danger-text);
+  }
+:where(.legacy-conversation):is(*), :where(.legacy-conversation) :is(*){box-sizing:border-box}
+:where(.legacy-conversation):is(.legacy-conversation,.legacy-conversation), :where(.legacy-conversation) :is(.legacy-conversation,.legacy-conversation){height:100%}
+:where(.legacy-conversation):is(.legacy-conversation), :where(.legacy-conversation) :is(.legacy-conversation){margin:0;background:var(--bg);color:var(--ink);overflow:hidden;
+    /* ★ 字号从 13 提到 13.5，字体优先圆润的那几个。
+       用户：「整体的字体都是偏小的，看起来很费劲，也不够圆润」 */
+    /* ★★ 用 WorkBuddy **原来那一串**（`--cb-font-family`），不是我拼的近似版。
+       关键差别在**谁先命中**：
+         WorkBuddy：-apple-system → BlinkMacSystemFont → **Segoe UI**（Windows 落到这个）
+         我上一版：PingFang SC（Windows 没有）→ -apple-system（无效）→
+                   Helvetica Neue（多半没有）→ **Arial**（有！）
+       所以英文和数字的字形一直是 Arial 而不是 Segoe UI —— 用户说"还是没一模一样"就是这个。
+       中文仍然落到微软雅黑（Segoe UI 不含中文）。 */
+    font:13.5px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,
+      "Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif}
+:where(.legacy-conversation):is(.app), :where(.legacy-conversation) :is(.app){display:flex;flex-direction:column;height:100vh}
+/* 顶栏 */
+/* ★ 「顶部的空间是否可以缩小一点」：10px→5px，字号和间距一起收。 */
+:where(.legacy-conversation):is(.bar), :where(.legacy-conversation) :is(.bar){display:flex;align-items:center;gap:9px;padding:5px 13px;
+    background:var(--panel);border-bottom:1px solid var(--line);-webkit-app-region:drag}
+:where(.legacy-conversation):is(.bar>*), :where(.legacy-conversation) :is(.bar>*){-webkit-app-region:no-drag}
+:where(.legacy-conversation):is(.brand), :where(.legacy-conversation) :is(.brand){font-size:var(--text-sm);font-weight:600;letter-spacing:.02em}
+:where(.legacy-conversation):is(.pill), :where(.legacy-conversation) :is(.pill){display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:var(--radius-full);
+    font-size:var(--text-xs);background:var(--bg-sidebar);color:var(--dim)}
+:where(.legacy-conversation):is(.pill b), :where(.legacy-conversation) :is(.pill b){font-weight:600;color:var(--ink)}
+:where(.legacy-conversation):is(.pill.warn), :where(.legacy-conversation) :is(.pill.warn){background:var(--bg-sidebar);color:var(--amber)}
+:where(.legacy-conversation):is(#mdl .spare), :where(.legacy-conversation) :is(#mdl .spare){color:var(--faint)}
+/* 换模型横幅（2026-10-26）。它**不进**「过程」那一块折起来 ——
+     换模型不是一次工具调用，是"你看到的答案换了个人写的"，必须一直看得见。 */
+:where(.legacy-conversation):is(.mswitch), :where(.legacy-conversation) :is(.mswitch){display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+    margin:6px 0 6px 2px;padding:5px 10px;border-left:2px solid var(--amber);
+    background:var(--bg-sidebar);border-radius:var(--radius-sm);font-size:var(--text-xs);color:var(--amber)}
+:where(.legacy-conversation):is(.mswitch .mk), :where(.legacy-conversation) :is(.mswitch .mk){font-weight:600}
+:where(.legacy-conversation):is(.mswitch .mt b), :where(.legacy-conversation) :is(.mswitch .mt b){font-weight:600;color:var(--ink)}
+:where(.legacy-conversation):is(.mswitch .mkind), :where(.legacy-conversation) :is(.mswitch .mkind){font-size:var(--text-2xs);padding:0 6px;border-radius:var(--radius-full);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.mswitch .mwhy), :where(.legacy-conversation) :is(.mswitch .mwhy){font-size:var(--text-2xs);color:var(--faint);flex:1 1 100%;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 派工单（2026-10-26）：父 agent 派出去的每一趟立一张卡。
+     它也不是工具行 —— 工具行说"它做了什么"，这张卡说"**另外一个人**在做什么"。
+     卡片默认收着（不占地方），但**派了什么、进行到哪**必须一眼看得见。 */
+:where(.legacy-conversation):is(.subcard), :where(.legacy-conversation) :is(.subcard){margin:7px 0;border:0;border-left:0;border-radius:0;
+    background:transparent;overflow:hidden}
+:where(.legacy-conversation):is(.subcard.done,.subcard.bad), :where(.legacy-conversation) :is(.subcard.done,.subcard.bad){border-left-color:transparent}
+:where(.legacy-conversation):is(.subcard .sh), :where(.legacy-conversation) :is(.subcard .sh){display:flex;align-items:baseline;gap:8px;padding:6px 10px;
+    font-size:var(--text-xs);cursor:pointer;flex-wrap:wrap}
+:where(.legacy-conversation):is(.subcard .stag), :where(.legacy-conversation) :is(.subcard .stag){font-size:var(--text-2xs);padding:0 6px;border-radius:var(--radius-full);
+    background:var(--blue-bg);color:var(--blue)}
+:where(.legacy-conversation):is(.subcard .sname), :where(.legacy-conversation) :is(.subcard .sname){font-weight:600}
+:where(.legacy-conversation):is(.subcard .srun), :where(.legacy-conversation) :is(.subcard .srun){color:var(--amber)}
+:where(.legacy-conversation):is(.subcard .srun.ok), :where(.legacy-conversation) :is(.subcard .srun.ok){color:var(--green)}
+:where(.legacy-conversation):is(.subcard .srun.no), :where(.legacy-conversation) :is(.subcard .srun.no){color:var(--red)}
+:where(.legacy-conversation):is(.subcard .stime), :where(.legacy-conversation) :is(.subcard .stime){color:var(--faint);font-size:var(--text-2xs);margin-left:auto}
+:where(.legacy-conversation):is(.subcard .sbtn), :where(.legacy-conversation) :is(.subcard .sbtn){font-size:var(--text-2xs);padding:1px 7px;border-radius:var(--radius-sm);
+    border:1px solid var(--line);background:var(--panel);cursor:pointer}
+:where(.legacy-conversation):is(.subcard .sbtn:hover), :where(.legacy-conversation) :is(.subcard .sbtn:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.subcard .sbody), :where(.legacy-conversation) :is(.subcard .sbody){display:none;padding:4px 0 9px;border-top:0}
+:where(.legacy-conversation):is(.subcard.open .sbody), :where(.legacy-conversation) :is(.subcard.open .sbody){display:block}
+:where(.legacy-conversation):is(.subcard .swhy), :where(.legacy-conversation) :is(.subcard .swhy){font-size:var(--text-xs);color:var(--dim);margin:3px 0 6px;white-space:pre-wrap}
+:where(.legacy-conversation):is(.subcard .sres), :where(.legacy-conversation) :is(.subcard .sres){font-size:var(--text-xs);background:transparent;border:0;
+    border-radius:0;padding:6px 0;white-space:pre-wrap;max-height:200px;overflow:auto}
+:where(.legacy-conversation):is(.subcard .sline), :where(.legacy-conversation) :is(.subcard .sline){font-size:var(--text-xs);color:var(--dim);padding:1px 0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.subcard .sline.say), :where(.legacy-conversation) :is(.subcard .sline.say){color:var(--ink);white-space:pre-wrap}
+:where(.legacy-conversation):is(.subcard .sapply-w), :where(.legacy-conversation) :is(.subcard .sapply-w){margin-top:7px;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+:where(.legacy-conversation):is(.subcard .steerbox), :where(.legacy-conversation) :is(.subcard .steerbox){display:none;gap:6px;align-items:center;padding:6px 10px;
+    border-top:0;background:transparent}
+:where(.legacy-conversation):is(.subcard .steerbox.on), :where(.legacy-conversation) :is(.subcard .steerbox.on){display:flex}
+:where(.legacy-conversation):is(.subcard .steerin), :where(.legacy-conversation) :is(.subcard .steerin){flex:1;min-width:0;font-size:var(--text-xs);padding:3px 8px;border-radius:var(--radius-sm);
+    border:1px solid var(--line);background:var(--panel)}
+:where(.legacy-conversation):is(.subcard .steernote), :where(.legacy-conversation) :is(.subcard .steernote){font-size:var(--text-2xs);color:var(--faint)}
+/* 习惯开关（2026-10-26）：组一行、每条一个勾。 */
+:where(.legacy-conversation):is(.hbgroup), :where(.legacy-conversation) :is(.hbgroup){display:flex;align-items:center;gap:8px;margin:6px 0 2px;font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbgroup .hbname), :where(.legacy-conversation) :is(.hbgroup .hbname){font-weight:500}
+:where(.legacy-conversation):is(.hbleaf), :where(.legacy-conversation) :is(.hbleaf){display:flex;align-items:center;gap:7px;font-size:var(--text-xs);
+    padding:1px 0 1px 14px;cursor:pointer}
+:where(.legacy-conversation):is(.hbleaf input), :where(.legacy-conversation) :is(.hbleaf input){width:13px;height:13px;margin:0}
+:where(.legacy-conversation):is(.hbleaf .tlt), :where(.legacy-conversation) :is(.hbleaf .tlt){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 预算条与改名（2026-10-26）。 */
+:where(.legacy-conversation):is(.hbbar), :where(.legacy-conversation) :is(.hbbar){height:4px;border-radius:var(--radius-sm);background:var(--bg-hover);overflow:hidden;margin:6px 0 3px}
+:where(.legacy-conversation):is(.hbfill), :where(.legacy-conversation) :is(.hbfill){height:100%;background:var(--green);transition:width .18s}
+:where(.legacy-conversation):is(.hbfill.over), :where(.legacy-conversation) :is(.hbfill.over){background:var(--amber)}
+:where(.legacy-conversation):is(.hbnote), :where(.legacy-conversation) :is(.hbnote){font-size:var(--text-2xs);color:var(--faint);margin-bottom:4px}
+:where(.legacy-conversation):is(.hbwarn), :where(.legacy-conversation) :is(.hbwarn){color:var(--amber)}
+:where(.legacy-conversation):is(.hbren), :where(.legacy-conversation) :is(.hbren){flex:1;min-width:0;font-size:var(--text-xs);padding:1px 6px;border-radius:var(--radius-sm);
+    border:1px solid var(--accent-border);background:var(--panel)}
+/* 每条习惯的操作（2026-10-26）：平时不占位，鼠标上来才露。 */
+:where(.legacy-conversation):is(.hbleaf), :where(.legacy-conversation) :is(.hbleaf){position:relative}
+:where(.legacy-conversation):is(.hbleaf .hact), :where(.legacy-conversation) :is(.hbleaf .hact){display:none;gap:3px;align-items:center}
+:where(.legacy-conversation):is(.hbleaf:hover .hact), :where(.legacy-conversation) :is(.hbleaf:hover .hact){display:flex}
+:where(.legacy-conversation):is(.hbtn), :where(.legacy-conversation) :is(.hbtn){border:0;background:transparent;color:var(--faint);cursor:pointer;
+    font-size:var(--text-2xs);padding:0 3px;border-radius:var(--radius-sm);line-height:16px}
+:where(.legacy-conversation):is(.hbtn:hover), :where(.legacy-conversation) :is(.hbtn:hover){background:var(--bg-sidebar);color:var(--ink)}
+:where(.legacy-conversation):is(.hbtn.danger), :where(.legacy-conversation) :is(.hbtn.danger){color:var(--red)}
+:where(.legacy-conversation):is(.hbedit), :where(.legacy-conversation) :is(.hbedit){display:block;padding:3px 0 7px 14px}
+:where(.legacy-conversation):is(.hbedit textarea), :where(.legacy-conversation) :is(.hbedit textarea){width:100%;box-sizing:border-box;min-height:56px;resize:vertical;
+    font:12px/1.55 inherit;padding:6px 8px;border-radius:var(--radius-sm);border:1px solid var(--line);
+    background:var(--panel);color:var(--ink)}
+:where(.legacy-conversation):is(.hbedit .hbrow), :where(.legacy-conversation) :is(.hbedit .hbrow){display:flex;gap:7px;align-items:center;margin-top:5px}
+:where(.legacy-conversation):is(.hbadd), :where(.legacy-conversation) :is(.hbadd){margin:4px 0 0 14px}
+/* ★ 习惯区自己的按钮用**独立 class**（2026-10-26）：复用 `.tadd` 会被树那边的
+     「＋ 加一个节点」批量绑定顺手覆盖成 `_askNode(undefined)` —— 点上去毫无反应。 */
+:where(.legacy-conversation):is(.hbbtn), :where(.legacy-conversation) :is(.hbbtn){border:1px dashed var(--border-control);background:none;font:inherit;font-size:var(--text-xs);
+    color:var(--faint);padding:2px 8px;border-radius:var(--radius-sm);cursor:pointer}
+:where(.legacy-conversation):is(.hbbtn:hover), :where(.legacy-conversation) :is(.hbbtn:hover){border-color:var(--border-strong);color:var(--dim)}
+/* 档位落到层上（2026-10-26）：本档不带的那层压暗，带的高亮。 */
+:where(.legacy-conversation):is(.tnode.offlayer > summary), :where(.legacy-conversation) :is(.tnode.offlayer > summary){opacity:.5}
+:where(.legacy-conversation):is(.tnode.onlayer), :where(.legacy-conversation) :is(.tnode.onlayer){border-left:2px solid var(--blue);padding-left:6px;margin-left:-8px}
+/* 档位行 + 节点勾（2026-10-26）。 */
+:where(.legacy-conversation):is(.moderow), :where(.legacy-conversation) :is(.moderow){display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+    margin:2px 0 6px;font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.modebtn), :where(.legacy-conversation) :is(.modebtn){border:1px solid var(--line);background:var(--panel);font:inherit;font-size:var(--text-xs);
+    color:var(--dim);padding:2px 8px;border-radius:var(--radius-full);cursor:pointer}
+:where(.legacy-conversation):is(.modebtn.on), :where(.legacy-conversation) :is(.modebtn.on){background:var(--blue-bg);border-color:var(--accent-border);color:var(--blue);font-weight:500}
+:where(.legacy-conversation):is(.modebtn .up), :where(.legacy-conversation) :is(.modebtn .up){color:var(--amber);font-size:var(--text-2xs);margin-left:3px}
+:where(.legacy-conversation):is(.rleaf), :where(.legacy-conversation) :is(.rleaf){display:flex;align-items:center;gap:7px;font-size:var(--text-xs);padding:1px 0 1px 2px}
+:where(.legacy-conversation):is(.rleaf input), :where(.legacy-conversation) :is(.rleaf input){width:13px;height:13px;margin:0}
+:where(.legacy-conversation):is(.rleaf.fixed), :where(.legacy-conversation) :is(.rleaf.fixed){color:var(--faint);font-size:var(--text-2xs)}
+/* 待采纳的提案（2026-10-26）：它不进任何注入，所以样式上要跟"已经是规则"区分开。 */
+:where(.legacy-conversation):is(.propose), :where(.legacy-conversation) :is(.propose){border:1px dashed var(--border-control);border-radius:var(--radius-md);padding:7px 9px;margin:4px 0 8px;
+    background:var(--bg-canvas)}
+:where(.legacy-conversation):is(.propose .pt), :where(.legacy-conversation) :is(.propose .pt){font-size:var(--text-xs);font-weight:500;margin-bottom:2px}
+:where(.legacy-conversation):is(.propose .pb), :where(.legacy-conversation) :is(.propose .pb){font-size:var(--text-xs);color:var(--ink);white-space:pre-wrap;
+    max-height:66px;overflow:hidden}
+:where(.legacy-conversation):is(.propose .pm), :where(.legacy-conversation) :is(.propose .pm){font-size:var(--text-2xs);color:var(--faint);margin-top:4px}
+:where(.legacy-conversation):is(.propose .pact), :where(.legacy-conversation) :is(.propose .pact){display:flex;gap:7px;align-items:center;margin-top:6px}
+/* 免问提案（2026-10-26）：这一种采纳之后会**扩大权力**，视觉上不能和"多一条规矩"一样轻。 */
+:where(.legacy-conversation):is(.propose.pallow), :where(.legacy-conversation) :is(.propose.pallow){border-color:var(--border-control);background:var(--bg-canvas)}
+/* 待采纳提案的行内编辑（2026-10-26）：默认收起，点了才展开。 */
+:where(.legacy-conversation):is(.peditbox), :where(.legacy-conversation) :is(.peditbox){margin-top:6px}
+:where(.legacy-conversation):is(.pedit), :where(.legacy-conversation) :is(.pedit){width:100%;box-sizing:border-box;min-height:70px;font:inherit;font-size:var(--text-xs);
+    border:1px solid var(--line);border-radius:var(--radius-md);padding:6px 8px;background:var(--panel);
+    color:var(--ink);resize:vertical;line-height:1.55}
+:where(.legacy-conversation):is(.subcard .sbtn.done), :where(.legacy-conversation) :is(.subcard .sbtn.done){background:var(--bg-sidebar);border-color:var(--success-border);color:var(--green)}
+:where(.legacy-conversation):is(.spacer), :where(.legacy-conversation) :is(.spacer){flex:1}
+:where(.legacy-conversation):is(select,button,input), :where(.legacy-conversation) :is(select,button,input){font:inherit;color:inherit}
+:where(.legacy-conversation):is(select), :where(.legacy-conversation) :is(select){border:1px solid var(--line);background:var(--panel);border-radius:var(--radius-md);
+    padding:5px 8px;outline:none}
+:where(.legacy-conversation):is(button), :where(.legacy-conversation) :is(button){border:1px solid var(--line);background:var(--panel);border-radius:var(--radius-md);
+    padding:6px 13px;cursor:pointer}
+:where(.legacy-conversation):is(button:hover), :where(.legacy-conversation) :is(button:hover){border-color:var(--faint)}
+:where(.legacy-conversation):is(button:disabled), :where(.legacy-conversation) :is(button:disabled){opacity:.45;cursor:default}
+:where(.legacy-conversation):is(button.primary), :where(.legacy-conversation) :is(button.primary){background:var(--blue);border-color:var(--blue);color:var(--fg-on-accent)}
+:where(.legacy-conversation):is(button.primary:hover), :where(.legacy-conversation) :is(button.primary:hover){background:var(--accent-solid)}
+:where(.legacy-conversation):is(button.danger), :where(.legacy-conversation) :is(button.danger){color:var(--red);border-color:var(--danger-border)}
+/* 三栏 */
+/* ★ 这个容器原名叫 .body，和消息气泡的 .body 撞了 —— 见 .msg .body 那条注释。 */
+/* ★ 两栏：项目/会话（含收起的详情抽屉） + 执行流。
+     原来是三栏 236/1fr/292 —— 最右那 292px 是"偶尔查一下"的东西，
+     却天天占着正文的宽度。用户说的"粘黏"有一半来自这里。 */
+/* ★ 左栏宽度是变量（--leftw），由拖拽条改，记在 localStorage。
+     用户：「是否可以让这个界面可以自己调整容器的大小？就像 workbuddy 一样」 */
+:where(.legacy-conversation):is(.shell), :where(.legacy-conversation) :is(.shell){flex:1;display:grid;
+    grid-template-columns:var(--leftw,252px) 7px 1fr;
+    gap:8px;padding:10px 12px;min-height:0}
+/* 拖拽条：6px 的抓手，hover 时显形 */
+:where(.legacy-conversation):is(.splitter), :where(.legacy-conversation) :is(.splitter){cursor:col-resize;border-radius:var(--radius-sm);background:transparent;
+    position:relative;align-self:stretch}
+:where(.legacy-conversation):is(.splitter:hover,.splitter.dragging), :where(.legacy-conversation) :is(.splitter:hover,.splitter.dragging){background:var(--line)}
+:where(.legacy-conversation):is(.splitter::after), :where(.legacy-conversation) :is(.splitter::after){content:'';position:absolute;left:2.5px;top:50%;
+    width:2px;height:26px;margin-top:-13px;border-radius:var(--radius-sm);background:var(--bg-active)}
+:where(.legacy-conversation):is(.splitter:hover::after,.splitter.dragging::after), :where(.legacy-conversation) :is(.splitter:hover::after,.splitter.dragging::after){background:var(--bg-active)}
+/* ── 进度抽屉（2026-10-26 从左栏搬到右边缘）──
+     形态：贴右边缘一条竖把手，悬停滑出一栏。
+     ★ 用 transform 而不是改 width：改宽度会触发布局重排（连正文一起重算），
+       而这条抽屉每次悬停都要动 —— 用 transform 只走合成层，正文不抖。
+     ★ 自己不设 overflow:hidden。它要能伸到把手左边去，
+       裁掉的话抽屉就只剩 20px 宽。 */
+:where(.legacy-conversation):is(.railside), :where(.legacy-conversation) :is(.railside){position:fixed;right:0;top:92px;bottom:186px;width:20px;z-index:var(--z-dropdown)}
+:where(.legacy-conversation):is(.railhint), :where(.legacy-conversation) :is(.railhint){position:absolute;right:0;top:50%;transform:translateY(-50%);
+    width:20px;padding:12px 0;border-radius:var(--radius-md);cursor:default;
+    background:var(--bg-sidebar);border:1px solid var(--line);border-right:0;
+    font-size:var(--text-2xs);color:var(--fg-muted);letter-spacing:.06em;
+    writing-mode:vertical-rl;text-align:center;
+    display:flex;align-items:center;gap:6px}
+:where(.legacy-conversation):is(.railhint:hover), :where(.legacy-conversation) :is(.railhint:hover){background:var(--bg-hover);color:var(--ink-2)}
+:where(.legacy-conversation):is(.railnum), :where(.legacy-conversation) :is(.railnum){font-variant-numeric:tabular-nums;color:var(--faint);letter-spacing:0}
+:where(.legacy-conversation):is(.raildrawer), :where(.legacy-conversation) :is(.raildrawer){position:absolute;right:0;top:0;bottom:0;width:322px;
+    background:var(--panel);border:1px solid var(--line);border-right:0;
+    border-radius:var(--radius-md);box-shadow:var(--shadow-lg);
+    padding:9px 10px 10px;display:flex;flex-direction:column;
+    transform:translateX(100%);transition:transform .16s ease-out;will-change:transform}
+/* 展开/钉住 ⇒ 滑出来。★ 两者都留：只靠悬停的话，点完节点鼠标一移就没了。
+     ★ 用 .open 类而不是 :hover（2026-10-26 实测踩到）：`:hover` 没法从 JS 触发，
+       于是"悬停会不会展开"这件事**永远测不到** —— 探针里发真鼠标事件也不生效
+       （Electron 的 sendInputEvent 不改变伪类）。测不到就等于没验证过，
+       所以我把它改成一个可观测的状态类，mouseenter/mouseleave 去切换它。 */
+:where(.legacy-conversation):is(.railside.open .raildrawer,.railside.pin .raildrawer), :where(.legacy-conversation) :is(.railside.open .raildrawer,.railside.pin .raildrawer){transform:translateX(0)}
+:where(.legacy-conversation):is(.railside.open .railhint,.railside.pin .railhint), :where(.legacy-conversation) :is(.railside.open .railhint,.railside.pin .railhint){opacity:0}
+:where(.legacy-conversation):is(.nphead), :where(.legacy-conversation) :is(.nphead){font-size:var(--text-2xs);font-weight:600;color:var(--dim);letter-spacing:.04em;
+    margin:0 0 5px 2px;display:flex;align-items:center;gap:6px}
+:where(.legacy-conversation):is(.npnum), :where(.legacy-conversation) :is(.npnum){font-weight:400;color:var(--faint)}
+:where(.legacy-conversation):is(.railpin), :where(.legacy-conversation) :is(.railpin){margin-left:auto;font:inherit;font-size:var(--text-2xs);font-weight:400;
+    color:var(--faint);background:transparent;border:1px solid var(--line);
+    border-radius:var(--radius-sm);padding:0 6px;line-height:16px;cursor:pointer}
+:where(.legacy-conversation):is(.railpin:hover), :where(.legacy-conversation) :is(.railpin:hover){color:var(--ink-2);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.railside.pin .railpin), :where(.legacy-conversation) :is(.railside.pin .railpin){color:var(--ink-2);background:var(--bg-hover);border-color:var(--border-control)}
+:where(.legacy-conversation):is(.npbody), :where(.legacy-conversation) :is(.npbody){flex:1;overflow:auto;min-height:0;font-size:var(--text-xs)}
+/* 一条节点 = · + 时间 + 一句（单行，超出省略，全文在 title） */
+/* ★ 节点可点（2026-10-26 用户：「每一个进度用鼠标点击都能溯源到那次对话」）——
+     所以它得看起来像能点的：手型 + 悬停底色。不加这两样，没人会去点。 */
+:where(.legacy-conversation):is(.node), :where(.legacy-conversation) :is(.node){display:flex;gap:5px;align-items:baseline;padding:4px 3px 4px 4px;
+    border-bottom:1px solid var(--border-hairline);line-height:1.45;border-radius:var(--radius-sm);
+    cursor:pointer}
+:where(.legacy-conversation):is(.node:hover), :where(.legacy-conversation) :is(.node:hover){background:var(--bg-sidebar)}
+/* 溯源的落点：滚过去之后**闪一下**。只滚不闪的话，人不知道自己到了哪儿 ——
+     正文里每一段长得都差不多，靠"读一遍来确认"太慢。 */
+@keyframes flashTurn{0%{background:var(--warning-subtle);box-shadow:var(--shadow-sm)}
+    100%{background:transparent;box-shadow:var(--shadow-sm)}}
+:where(.legacy-conversation):is(.turn.flash), :where(.legacy-conversation) :is(.turn.flash){animation:flashTurn 1.25s ease-out 1;border-radius:var(--radius-md)}
+:where(.legacy-conversation):is(.node::before), :where(.legacy-conversation) :is(.node::before){content:'·';color:var(--fg-subtle);flex:0 0 auto;font-weight:600}
+:where(.legacy-conversation):is(.nt), :where(.legacy-conversation) :is(.nt){flex:0 0 auto;color:var(--faint);font-size:var(--text-2xs);
+    font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+/* ★ 用户：「进度栏里面的文字不要不够显示就不显示了，自动换行一下吧」。
+     现在是两行内换行，超两行才省略（行高小，两行 = 一句话的长度）。 */
+:where(.legacy-conversation):is(.nx), :where(.legacy-conversation) :is(.nx){flex:1;min-width:0;color:var(--dim);
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+    overflow:hidden;word-break:break-word}
+:where(.legacy-conversation):is(.col), :where(.legacy-conversation) :is(.col){display:flex;flex-direction:column;min-height:0;min-width:0}
+:where(.legacy-conversation):is(.cap), :where(.legacy-conversation) :is(.cap){font-size:var(--text-2xs);color:var(--dim);font-weight:600;letter-spacing:.04em;
+    margin:0 0 6px 2px}
+:where(.legacy-conversation):is(.capwarn), :where(.legacy-conversation) :is(.capwarn){color:var(--accent-text);font-weight:600;letter-spacing:0}
+/* 左栏底部的"这个会话做了什么"：默认收起，展开后自己滚 */
+:where(.legacy-conversation):is(.sidedrawer), :where(.legacy-conversation) :is(.sidedrawer){flex:0 0 auto;margin-top:8px;background:var(--panel);
+    border:1px solid var(--line);border-radius:var(--radius-md);padding:6px 9px;
+    font-size:var(--text-xs);color:var(--dim);max-height:44%;min-height:0;display:flex;
+    flex-direction:column}
+:where(.legacy-conversation):is(.sidedrawer>summary), :where(.legacy-conversation) :is(.sidedrawer>summary){cursor:pointer;font-weight:600;color:var(--dim);outline:none;
+    list-style:none}
+:where(.legacy-conversation):is(.sidedrawer>summary::-webkit-details-marker), :where(.legacy-conversation) :is(.sidedrawer>summary::-webkit-details-marker){display:none}
+:where(.legacy-conversation):is(.sidedrawer-body), :where(.legacy-conversation) :is(.sidedrawer-body){overflow:auto;min-height:0;margin-top:4px}
+/* ── 左栏（2026-10-26 第三版：按 WorkBuddy 左栏的实测截图重排）──
+     那张图的结构（逐条对照）：
+       产品名 + 版本 + 右上一个小按钮
+       一组"图标 + 文字"的菜单项（新建任务 / 助理 / 专家…），**不是蓝色大按钮**
+       「置顶 (2)」分组 —— 组名后面带**括号数字**
+       会话行是**一行**：标题在左、相对时间在右（11分钟前 / 10月17日）
+       「查看更多 (5)」
+       「空间 (1)」分组
+     ★ 所以这一版改的几件事，都不是自创：
+       · 新建会话改用菜单项样式（它本来就该和"设置/状态"同一层，不该是个促销按钮）
+       · 组名改成「名称 (n)」，数字不再是右边一个孤零零的 6
+       · 会话行去掉"· 27 条"，时间挪到右边 —— 一列对齐的时间比标题下面一行小字好扫
+       · 去掉折叠箭头，改成「查看更多」（WorkBuddy 那三组都不折叠） */
+:where(.legacy-conversation):is(.list), :where(.legacy-conversation) :is(.list){flex:1 1 auto;overflow:auto;background:var(--panel);border:1px solid var(--line);
+    border-radius:var(--radius-md);padding:3px;overscroll-behavior:contain}
+:where(.legacy-conversation):is(.colhead), :where(.legacy-conversation) :is(.colhead){display:flex;align-items:center;gap:5px;margin:0 2px 4px}
+:where(.legacy-conversation):is(.colhead select), :where(.legacy-conversation) :is(.colhead select){flex:1;min-width:0}
+:where(.legacy-conversation):is(button.tiny), :where(.legacy-conversation) :is(button.tiny){font-size:var(--text-xs);padding:2px 8px;border-radius:var(--radius-sm);color:var(--dim)}
+/* 菜单项：图标 + 文字。左栏里所有"动作"都长这样，包括新建 */
+:where(.legacy-conversation):is(.sitem), :where(.legacy-conversation) :is(.sitem){display:flex;align-items:center;gap:9px;width:100%;box-sizing:border-box;
+    padding:7px 9px;border:0;background:transparent;border-radius:var(--radius-md);
+    font:inherit;font-size:var(--text-sm);color:var(--ink-2);cursor:pointer;text-align:left}
+:where(.legacy-conversation):is(.sitem:hover), :where(.legacy-conversation) :is(.sitem:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.sitem svg), :where(.legacy-conversation) :is(.sitem svg){flex:0 0 auto;opacity:.6}
+:where(.legacy-conversation):is(.sitem kbd), :where(.legacy-conversation) :is(.sitem kbd){margin-left:auto;font-size:var(--text-2xs);color:var(--fg-subtle);font-family:inherit}
+/* 搜索框 */
+:where(.legacy-conversation):is(.ssearch), :where(.legacy-conversation) :is(.ssearch){position:relative;margin:2px 2px 6px}
+:where(.legacy-conversation):is(.ssearch svg), :where(.legacy-conversation) :is(.ssearch svg){position:absolute;left:8px;top:50%;transform:translateY(-50%);
+    color:var(--faint);pointer-events:none}
+:where(.legacy-conversation):is(.ssearch input), :where(.legacy-conversation) :is(.ssearch input){width:100%;box-sizing:border-box;border:1px solid var(--line);
+    background:var(--panel);border-radius:var(--radius-md);padding:5px 8px 5px 26px;
+    font:inherit;font-size:var(--text-xs);outline:none;color:var(--ink)}
+:where(.legacy-conversation):is(.ssearch input:focus), :where(.legacy-conversation) :is(.ssearch input:focus){border-color:var(--accent);background:var(--panel)}
+:where(.legacy-conversation):is(.ssearch input::placeholder), :where(.legacy-conversation) :is(.ssearch input::placeholder){color:var(--fg-subtle)}
+/* 分组头：「名称 (n)」，小字灰色，不折叠 */
+:where(.legacy-conversation):is(.proj), :where(.legacy-conversation) :is(.proj){margin:2px 0}
+:where(.legacy-conversation):is(.pjhead), :where(.legacy-conversation) :is(.pjhead){display:flex;align-items:baseline;gap:4px;
+    padding:11px 9px 3px;font-size:var(--text-xs);color:var(--faint);font-weight:600}
+:where(.legacy-conversation):is(.pjname), :where(.legacy-conversation) :is(.pjname){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+:where(.legacy-conversation):is(.pjnum), :where(.legacy-conversation) :is(.pjnum){flex:0 0 auto}
+:where(.legacy-conversation):is(.pjlist), :where(.legacy-conversation) :is(.pjlist){padding:0}
+/* 「查看更多 (n)」 */
+:where(.legacy-conversation):is(.smore), :where(.legacy-conversation) :is(.smore){display:block;width:100%;box-sizing:border-box;padding:5px 9px;border:0;
+    background:transparent;border-radius:var(--radius-sm);text-align:left;
+    font:inherit;font-size:var(--text-xs);color:var(--faint);cursor:pointer}
+:where(.legacy-conversation):is(.smore:hover), :where(.legacy-conversation) :is(.smore:hover){background:var(--bg-sidebar);color:var(--ink-2)}
+/* 添加项目用的输入框：Electron 里 window.prompt 不可用，所以自己做一个 */
+:where(.legacy-conversation):is(dialog), :where(.legacy-conversation) :is(dialog){border:1px solid var(--line);border-radius:var(--radius-lg);padding:16px 18px;
+    box-shadow:var(--shadow-lg);background:var(--panel);min-width:420px}
+:where(.legacy-conversation):is(dialog::backdrop), :where(.legacy-conversation) :is(dialog::backdrop){background:var(--bg-hover)}
+:where(.legacy-conversation):is(dialog input), :where(.legacy-conversation) :is(dialog input){width:100%;margin-top:2px;font-family:var(--font-mono);font-size:var(--text-xs)}
+/* 设置面板 */
+:where(.legacy-conversation):is(.cfgwrap), :where(.legacy-conversation) :is(.cfgwrap){min-width:470px}
+:where(.legacy-conversation):is(.cfgttl), :where(.legacy-conversation) :is(.cfgttl){margin:0 0 4px;font-size:var(--text-md);font-weight:600;color:var(--ink-2)}
+:where(.legacy-conversation):is(.cfgnote), :where(.legacy-conversation) :is(.cfgnote){margin:0 0 12px;font-size:var(--text-xs);color:var(--faint);line-height:1.65}
+:where(.legacy-conversation):is(.cfgnote code), :where(.legacy-conversation) :is(.cfgnote code){background:var(--bg-sidebar);padding:0 3px;border-radius:var(--radius-sm);
+    font-family:var(--font-mono);font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.cfgsub), :where(.legacy-conversation) :is(.cfgsub){margin:11px 0 5px;font-size:var(--text-xs);color:var(--fg-muted);font-weight:600}
+:where(.legacy-conversation):is(#cfgdialog label), :where(.legacy-conversation) :is(#cfgdialog label){display:block;margin:7px 0;font-size:var(--text-xs);color:var(--dim)}
+:where(.legacy-conversation):is(#cfgdialog hr), :where(.legacy-conversation) :is(#cfgdialog hr){border:none;border-top:1px solid var(--line);margin:13px 0 0}
+:where(.legacy-conversation):is(.cfgfoot), :where(.legacy-conversation) :is(.cfgfoot){margin-top:15px;text-align:right}
+:where(.legacy-conversation):is(.cfgfoot button), :where(.legacy-conversation) :is(.cfgfoot button){margin-left:6px}
+/* ── 技能分页（2026-10-26）──
+     它和执行流占同一个位置，开哪个显示哪个。做法是给 body 加 .skillmode，
+     用 CSS 决定"谁让位"，而不是把元素搬来搬去 —— 搬 DOM 会丢滚动位置和事件绑定。 */
+:where(.legacy-conversation):is(.sitem .snum), :where(.legacy-conversation) :is(.sitem .snum){margin-left:auto;font-size:var(--text-2xs);color:var(--faint);
+    background:var(--bg-sidebar);border-radius:var(--radius-md);padding:0 6px;line-height:15px}
+:where(.legacy-conversation):is(.skillpage), :where(.legacy-conversation) :is(.skillpage){flex:1;min-height:0;display:flex;flex-direction:column;gap:8px}
+:where(.legacy-conversation):is(.sphead), :where(.legacy-conversation) :is(.sphead){display:flex;align-items:center;gap:8px;flex:0 0 auto}
+:where(.legacy-conversation):is(.sphead b), :where(.legacy-conversation) :is(.sphead b){font-size:var(--text-sm)}
+/* 页签：一条下划线表示"现在在哪"，不用胶囊按钮 ——
+     胶囊在两个页签之间读起来像"两个动作"，而它们是同一页的两个角度 */
+:where(.legacy-conversation):is(.sptabs), :where(.legacy-conversation) :is(.sptabs){display:flex;gap:2px}
+:where(.legacy-conversation):is(.sptab), :where(.legacy-conversation) :is(.sptab){border:0;background:transparent;font:inherit;font-size:var(--text-xs);color:var(--faint);
+    padding:4px 9px 5px;border-radius:var(--radius-sm);cursor:pointer;
+    border-bottom:2px solid transparent;display:flex;align-items:center;gap:5px}
+:where(.legacy-conversation):is(.sptab:hover), :where(.legacy-conversation) :is(.sptab:hover){color:var(--ink-2);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.sptab.on), :where(.legacy-conversation) :is(.sptab.on){color:var(--fg-default);font-weight:600;border-bottom-color:var(--border-strong)}
+:where(.legacy-conversation):is(.sptab .snum), :where(.legacy-conversation) :is(.sptab .snum){font-size:var(--text-2xs);color:var(--faint);background:var(--bg-sidebar);border-radius:var(--radius-md);
+    padding:0 5px;line-height:15px;font-weight:400}
+:where(.legacy-conversation):is(.sptab.on .snum), :where(.legacy-conversation) :is(.sptab.on .snum){color:var(--fg-muted)}
+/* 外部工具那一张卡：传输方式单独一个标记，因为"它跑在哪"决定了
+     排查时该看进程还是该看网络 */
+:where(.legacy-conversation):is(.mcp-tr), :where(.legacy-conversation) :is(.mcp-tr){font-size:var(--text-2xs);color:var(--accent-text);background:var(--bg-sidebar);border-radius:var(--radius-sm);padding:0 5px}
+:where(.legacy-conversation):is(.mcp-tr.http), :where(.legacy-conversation) :is(.mcp-tr.http){color:var(--info-text);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.tk), :where(.legacy-conversation) :is(.tk){display:flex;align-items:baseline;gap:7px;padding:4px 0;
+    border-bottom:1px solid var(--border-hairline);font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tk:last-child), :where(.legacy-conversation) :is(.tk:last-child){border-bottom:0}
+:where(.legacy-conversation):is(.tk .tkname), :where(.legacy-conversation) :is(.tk .tkname){font-family:var(--font-mono);font-size:var(--text-xs);color:var(--ink-2);flex:0 0 auto}
+:where(.legacy-conversation):is(.tk .tkd), :where(.legacy-conversation) :is(.tk .tkd){color:var(--faint);font-size:var(--text-xs);min-width:0;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.tk .tkflag), :where(.legacy-conversation) :is(.tk .tkflag){margin-left:auto;flex:0 0 auto;font-size:var(--text-2xs);border-radius:var(--radius-sm);padding:0 5px}
+:where(.legacy-conversation):is(.tk .tkflag.deny), :where(.legacy-conversation) :is(.tk .tkflag.deny){color:var(--danger-text);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.tk .tkflag.ask), :where(.legacy-conversation) :is(.tk .tkflag.ask){color:var(--fg-muted);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.tk .tkflag.ok), :where(.legacy-conversation) :is(.tk .tkflag.ok){color:var(--success-text);background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.spfoot em), :where(.legacy-conversation) :is(.spfoot em){font-style:normal;font-weight:600;color:var(--fg-muted)}
+:where(.legacy-conversation):is(.sphint), :where(.legacy-conversation) :is(.sphint){font-size:var(--text-xs);color:var(--faint)}
+:where(.legacy-conversation):is(.spspace), :where(.legacy-conversation) :is(.spspace){flex:1}
+:where(.legacy-conversation):is(.splist), :where(.legacy-conversation) :is(.splist){flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px;
+    background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-md);padding:9px}

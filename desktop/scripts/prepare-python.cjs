@@ -236,7 +236,7 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
   );
   for (const relative of sourceManifest.backend) {
     if (
-      !/^(bin|loop|harness|atlas-core\/atlas_core)\/[A-Za-z0-9_./-]+$/.test(relative) ||
+      !/^(bin|loop|harness|atlas-core\/atlas_core|atlas_preview_core)\/[A-Za-z0-9_./-]+$/.test(relative) ||
       relative.split("/").includes("..")
     )
       throw Error("非法发行清单路径");

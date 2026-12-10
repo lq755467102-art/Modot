@@ -9,6 +9,7 @@ from .boundaries import BoundaryError, is_excluded, is_link, project_root
 from .consistency import consistency_alerts, reachable_symbols
 from .contracts import ContractError, validate_atlas, validate_behavior_record
 from .engine import anchor_for, cache_directory, graph_delta
+from .topology import build_architecture, validate_architecture_input, validate_flow_input, validate_refinement_input
 
 
 _SCHEMA = """
@@ -103,6 +104,47 @@ class BehaviorLedger:
         with self._db(write=True) as db:
             return self._write(db, "step", step)
 
+    def record_architecture(self, architecture, snapshot):
+        self._scope(snapshot)
+        try:
+            normalized, fingerprints = validate_architecture_input(architecture, snapshot)
+        except ValueError as error:
+            raise ContractError(str(error)) from error
+        with self._db(write=True) as db:
+            return db.execute(
+                """INSERT INTO behavior_events(run_id,kind,entity_id,record,fingerprints)
+                   VALUES(?,?,?,?,?)""",
+                (self.run_id, "architecture", "default", _dump(normalized), _dump(fingerprints)),
+            ).lastrowid
+
+    def record_flow(self, flow, snapshot):
+        self._scope(snapshot)
+        try:
+            normalized, fingerprints = validate_flow_input(flow, snapshot)
+        except ValueError as error:
+            raise ContractError(str(error)) from error
+        with self._db(write=True) as db:
+            return db.execute(
+                """INSERT INTO behavior_events(run_id,kind,entity_id,record,fingerprints)
+                   VALUES(?,?,?,?,?)""",
+                (self.run_id, "flow", normalized["id"], _dump(normalized), _dump(fingerprints)),
+            ).lastrowid
+
+    def refine_domain(self, refinement, snapshot):
+        self._scope(snapshot)
+        try:
+            normalized, fingerprints = validate_refinement_input(refinement, snapshot)
+        except ValueError as error:
+            raise ContractError(str(error)) from error
+        slot = "split" if normalized["action"] in {"split", "merge"} else "demote"
+        entity_id = f"{slot}:{normalized['domainId']}"
+        with self._db(write=True) as db:
+            return db.execute(
+                """INSERT INTO behavior_events(run_id,kind,entity_id,record,fingerprints)
+                   VALUES(?,?,?,?,?)""",
+                (self.run_id, "refinement", entity_id, _dump(normalized), _dump(fingerprints)),
+            ).lastrowid
+
     def attach_receipt(self, step_id, evidence_ref, snapshot, *, require_step_revision=False):
         """Attach only a receipt obtained from a trusted host for this checked revision."""
         self._scope(snapshot)
@@ -164,23 +206,43 @@ class BehaviorLedger:
     def _refresh(self, snapshot):
         self._scope(snapshot)
         plane = {"bindings": [], "steps": [], "deliverables": []}
+        ai_overlay = {"architecture": None, "flows": [], "refinements": []}
         with self._db(write=True) as db:
             rows = list(_rows(db, self.run_id))
             for _, kind, raw, witnesses in rows:
                 row = json.loads(raw)
+                if kind == "architecture":
+                    ai_overlay["architecture"] = {
+                        "architecture": row,
+                        "fingerprints": json.loads(witnesses),
+                    }
+                    continue
+                if kind == "flow":
+                    ai_overlay["flows"].append({
+                        "flow": row,
+                        "fingerprints": json.loads(witnesses),
+                    })
+                    continue
+                if kind == "refinement":
+                    ai_overlay["refinements"].append({
+                        "refinement": row,
+                        "fingerprints": json.loads(witnesses),
+                    })
+                    continue
                 if kind == "step" and row["status"] in {"verified", "failed"}:
                     recorded = json.loads(witnesses)
                     if recorded != _fingerprints(snapshot, row["codeAnchors"]):
                         row["status"] = "stale"
                         self._write(db, kind, row, recorded)
                 plane[kind + "s"].append(row)
-        return plane
+        return plane, ai_overlay
 
     def project(self, before, after):
         """Build a versioned report and automatically invalidate old receipts."""
         self._scope(before)
         self._scope(after)
-        return project_behavior(before, after, self.run_id, self._refresh(after))
+        plane, ai_overlay = self._refresh(after)
+        return project_behavior(before, after, self.run_id, plane, ai_overlay=ai_overlay)
 
     def history(self):
         with self._db() as db:
@@ -193,9 +255,9 @@ class BehaviorLedger:
             ]
 
 
-def project_behavior(before, after, run_id, plane):
+def project_behavior(before, after, run_id, plane, *, ai_overlay=None):
     """Combine measured structure with one host's already scoped behavior records."""
-    delta = graph_delta(before, after, run_id=run_id)
+    delta = graph_delta(before, after, run_id=run_id, validate=False)
     plane = dict(plane, entrypoints=delta["behaviorPlane"]["entrypoints"],
                  deliverables=list(plane["deliverables"]))
     runtime_paths = {row["path"] for row in plane["deliverables"]}
@@ -214,6 +276,7 @@ def project_behavior(before, after, run_id, plane):
         anchor["symbolId"] for alert in alerts if alert["code"] == "orphan_export"
         for anchor in alert["anchors"]
     })
+    delta["architecture"] = build_architecture(delta, after.files, ai_overlay=ai_overlay)
     return validate_atlas(delta)
 
 

@@ -385,15 +385,10 @@ def _resume_input_scope(prior_config, *, native_l0, scheduled_new_task, delegati
 def _prepare_run_context(a, provider):
     """Resolve the provider window and prepare per-run compaction settings."""
     from loop import execution_policy
+    from loop.context_manager import discover_model_window, provider_capability_limit
 
     config = CH.load_config()
-    from loop import limits
-
-    api_window = limits.probe_window(
-        getattr(provider, "base_url", ""),
-        getattr(provider, "api_key", ""),
-        getattr(provider, "model", ""),
-    ) or 0
+    api_window = discover_model_window(provider) or 0
     if int(getattr(a, "ctx", 0) or 0) <= 0:
         try:
             configured_window = int(config.get("context_limit") or 0)
@@ -424,6 +419,9 @@ def _prepare_run_context(a, provider):
         context_limit = min(context_limit, api_window) if context_limit else api_window
     elif context_limit:
         context_limit = max(context_limit, execution_policy.MIN_CONTEXT_LIMIT)
+    input_ceiling = provider_capability_limit(provider, "maxInputTokens")
+    if input_ceiling:
+        context_limit = min(context_limit, input_ceiling) if context_limit else input_ceiling
     if not a.no_compact and compact_cfg["enabled"]:
         if context_limit > 0:
             print("压缩：仅实际输入用量达到 %d 或 API 明确超限时触发；估算不触发" % context_limit)
@@ -1432,9 +1430,10 @@ def main(argv=None) -> int:
                      trace_path=trace, system=system, system_fragments=prompt_fragments,
                      peer=watcher.drain if watcher is not None else None,
                      session=_sess,
-                     # 轮次边界认「步边界插话」；执行步内部只认立即暂停。
+                     # 轮次边界认「步边界插话」；工具执行只认立即暂停；模型思考/流式另支持「立即打断重审」。
                      should_stop=lambda: _stop["v"] or _watch(),
                      should_stop_step=lambda: _stop["v"] or _watch.immediate(),
+                     should_stop_model=lambda: _stop["v"] or _watch.interrupt_model(),
                      resume_msgs=messages, task_message=Msg("user", _task_agent, context_parts=_task_parts),
                      on_turn=_on_turn,
                      parallel_tools=not a.no_parallel_tools,

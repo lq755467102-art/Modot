@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 import re
+from collections import OrderedDict
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,9 @@ GIT_CHANGE_PAGE_SIZE = 200
 GIT_CHANGE_PAGE_BYTES = 512 * 1024
 GIT_CHANGE_REVISION_MAX_BYTES = 6 * 1024 * 1024 - 512
 GIT_CHANGE_REVISION_SECONDS = 17
+_GIT_CHANGES_CACHE_MAX = 4
+_git_changes_cache = OrderedDict()
+_git_changes_lock = threading.RLock()
 MAX_PROCESS_OUTPUT = 32 * 1024 * 1024
 _output_lock = threading.Lock()
 IGNORE = {
@@ -765,22 +769,219 @@ def _git_status(w):
     return _git_revision(w, *_git_listing(w))
 
 
-# A large listing validates only the visible paths and carries no write revision.
-def git_changes_page(w, after, snapshot):
+def _git_changes_watch_roots(observed):
+    candidates = {Path(observed[0]).resolve()}
+    for entry in observed[1]:
+        path = Path(entry[1])
+        target = path if path.is_dir() else path.parent
+        candidates.add(target.resolve())
+    for name in ("GIT_INDEX_FILE", "GIT_WORK_TREE"):
+        if os.environ.get(name):
+            path = Path(os.environ[name])
+            if path.drive.startswith("\\\\"):
+                return None
+            path = path if path.is_absolute() else Path(observed[0]) / path
+            target = path if name == "GIT_WORK_TREE" else path.parent
+            candidates.add(target.resolve())
+    existing = sorted((p for p in candidates if p.is_dir()), key=lambda p: (len(p.parts), str(p)))
+    kept = []
+    for candidate in existing:
+        if any(candidate.is_relative_to(parent) for parent in kept):
+            continue
+        kept.append(candidate)
+    return tuple(str(p) for p in kept) if kept else None
+
+
+def _git_changes_environment():
+    return digest(repr(sorted(
+        (k, v) for k, v in os.environ.items()
+        if k.upper().startswith("GIT_") or k.upper() in {"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PATH", "HARNESS_GIT"}
+    )).encode())
+
+
+def _git_changes_observe(w, previous_cursors=None, *, default_index=False):
+    from .directory_changes import change_events
+    try:
+        observed = git_observation.identity(w)
+        if observed is None:
+            return None, None
+        roots = _git_changes_watch_roots(observed)
+        if not roots:
+            return None, None
+        cursors = []
+        deltas = {}
+        for watch_root in roots:
+            prev_cursor = previous_cursors.get(watch_root) if previous_cursors else None
+            cursor, events = change_events(watch_root, prev_cursor)
+            if cursor is None:
+                return None, None
+            cursors.append((watch_root, cursor))
+            deltas[watch_root] = events
+        environment = _git_changes_environment()
+        index_env = None if default_index else os.environ.get("GIT_INDEX_FILE")
+        if index_env:
+            index_path = Path(index_env)
+            if not index_path.is_absolute():
+                index_path = Path(observed[0]) / index_path
+        else:
+            head_entry = next((entry for entry in observed[1] if Path(entry[1]).name == "HEAD"), None)
+            index_path = (Path(head_entry[1]).parent / "index") if head_entry else None
+        index_stamp = git_observation.stamp(index_path) if index_path is not None else None
+        return (observed, tuple(cursors), environment, index_stamp), deltas
+    except (OSError, ValueError):
+        return None, None
+
+
+def _git_changes_token(w):
+    return _git_changes_observe(w)[0]
+
+
+def _git_changes_token_compatible(before_token, after_token, deltas):
+    if before_token is None or after_token is None:
+        return False
+    if before_token == after_token:
+        return True
+    if (before_token[0] != after_token[0]
+            or before_token[2] != after_token[2]
+            or before_token[3] != after_token[3]
+            or len(before_token[1]) != len(after_token[1])):
+        return False
+    for (r1, c1), (r2, c2) in zip(before_token[1], after_token[1]):
+        if r1 != r2 or c1[0] != c2[0]:
+            return False
+        if c1[1] == c2[1]:
+            continue
+        events = deltas.get(r2) if deltas is not None else None
+        if events is None:
+            return False
+        # NTFS may defer directory LastWriteTime notifications until Git enumerates
+        # an existing directory; any file event or add/remove/rename rejects caching.
+        for rel_name, action in events:
+            if action != 3:
+                return False
+            try:
+                info = os.lstat(io_path(Path(r2) / rel_name))
+            except OSError:
+                return False
+            if not stat.S_ISDIR(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                return False
+    return True
+
+
+def _git_changes_config_matches(config_stamp, config_paths):
+    try:
+        return git_observation.config_identity(config_paths) == config_stamp
+    except (OSError, ValueError):
+        return False
+
+
+def _git_changes_entry_current(w, entry):
+    before_token = entry["token"]
+    after_token, deltas = _git_changes_observe(w, dict(before_token[1]))
+    return (_git_changes_token_compatible(before_token, after_token, deltas)
+            and _git_changes_config_matches(*entry["config"]))
+
+
+def _git_changes_identity(listing, raw):
+    return digest(json.dumps([listing.get("branch"), listing.get("head")]).encode() + raw)
+
+
+def _git_changes_listing(w):
+    """Reuse a listing only while both filesystem and Git config observations hold."""
+    cache_key = str(resolve_path(w["path"]))
+    before_token, _ = _git_changes_observe(w)
+    cached = None
+    if before_token is not None:
+        with _git_changes_lock:
+            cached = _git_changes_cache.get(cache_key)
+        if (cached is not None and cached["token"] == before_token
+                and _git_changes_config_matches(*cached["config"])):
+            with _git_changes_lock:
+                if _git_changes_cache.get(cache_key) is cached:
+                    _git_changes_cache.move_to_end(cache_key)
+                    return cached["listing"], cached["raw"], cached["identity"], cached
+
+    config = None
+    if before_token is None:
+        listing, raw = _git_listing(w)
+    else:
+        # The status preflight already establishes and certifies Git config origins,
+        # includes and global excludes. Capture the same dependency set it used.
+        with git_observation.operation() as operation:
+            listing, raw = _git_listing(w)
+            observed_config = operation["filters"].get(before_token[0])
+        if observed_config is not None:
+            config = observed_config[:2]
+
+    identity = _git_changes_identity(listing, raw)
+    if config is None or not listing["available"]:
+        return listing, raw, identity, None
+    after_token, deltas = _git_changes_observe(w, dict(before_token[1]))
+    if (not _git_changes_token_compatible(before_token, after_token, deltas)
+            or not _git_changes_config_matches(*config)):
+        return listing, raw, identity, None
+
+    entry = dict(token=after_token, config=config, listing=listing, raw=raw, identity=identity)
+    with _git_changes_lock:
+        _git_changes_cache[cache_key] = entry
+        _git_changes_cache.move_to_end(cache_key)
+        while len(_git_changes_cache) > _GIT_CHANGES_CACHE_MAX:
+            _git_changes_cache.popitem(last=False)
+    return listing, raw, identity, entry
+
+
+def _invalidate_git_changes_cache(w):
+    try:
+        key = str(resolve_path(w["path"]))
+    except OSError:
+        return
+    with _git_changes_lock:
+        _git_changes_cache.pop(key, None)
+
+
+def _git_write_snapshot(entry):
+    # Bind the write preparation to the listing and observed disk state. Only
+    # the full content revision can authorize a write.
+    return digest(repr((entry["identity"], entry["token"], entry["config"][0])).encode())
+
+
+def git_changes_revision(w, expected_snapshot):
     deadline = time.monotonic() + GIT_CHANGE_REVISION_SECONDS
-    listing, raw = _git_listing(w)
+    listing, raw, _, entry = _git_changes_listing(w)
+    if not expected_snapshot or entry is None or _git_write_snapshot(entry) != expected_snapshot:
+        raise Problem("revision_conflict", "代码版本已变化，请刷新并重新审阅", 409)
+    status = _git_revision(w, listing, raw, deadline=deadline)
+    if not _git_changes_entry_current(w, entry):
+        raise Problem("revision_conflict", "代码版本已变化，请刷新并重新审阅", 409)
+    if not status["revision"]:
+        raise Problem("revision_unavailable", "未能在时限内核对完整 Git 版本，未执行写入", 409)
+    return dict(status, files=[])
+
+
+# Reading a page only validates the visible paths on a certified listing.
+def git_changes_page(w, after, snapshot, *, defer_revision=False):
+    deadline = time.monotonic() + GIT_CHANGE_REVISION_SECONDS
+    root = resolve_path(w["path"])
+    if defer_revision:
+        listing, raw, identity, entry = _git_changes_listing(w)
+    else:
+        listing, raw = _git_listing(w)
+        identity, entry = _git_changes_identity(listing, raw), None
     rows = listing["files"]
-    identity = digest(json.dumps([listing.get("branch"), listing.get("head")]).encode() + raw)
     if after > len(rows) or ((after or snapshot) and snapshot != identity):
         raise Problem("git_changes_changed", "变更列表已变化，请从开头刷新", 409)
-    # Preserve exact edit revisions when the complete result fits the existing transport.
+    write_snapshot = _git_write_snapshot(entry) if entry is not None else None
     status = listing
-    if (len(raw) <= GIT_CHANGE_REVISION_MAX_BYTES
+    # Keep the existing exact revision path for older clients and checkouts
+    # where the directory and Git config cannot certify a deferred write.
+    if (write_snapshot is None and listing["available"]
+            and len(raw) <= GIT_CHANGE_REVISION_MAX_BYTES
             and len(json.dumps(listing, ensure_ascii=False).encode("utf-8")) <= GIT_CHANGE_REVISION_MAX_BYTES):
         status = _git_revision(w, listing, raw, deadline=deadline)
     if status["revision"] and len(rows) <= GIT_CHANGE_PAGE_SIZE and len(raw) <= GIT_CHANGE_PAGE_BYTES:
         return dict(git=status, changeCount=len(status["files"]), nextOffset=None, snapshot=identity)
-    root = resolve_path(w["path"])
     files = []
     size = 0
     offset = after
@@ -791,8 +992,11 @@ def git_changes_page(w, after, snapshot):
                 break
             files.append(row)
         offset += 1
-    return dict(git=dict(status, files=files), changeCount=len(rows),
+    page = dict(git=dict(status, files=files), changeCount=len(rows),
                 nextOffset=offset if offset < len(rows) else None, snapshot=identity)
+    if write_snapshot is not None:
+        page["writeSnapshot"] = write_snapshot
+    return page
 
 
 def current_revision(w):
@@ -848,6 +1052,7 @@ def check_revision(w, expected):
     actual = s['revision'] or 'non-git'
     if not expected or expected != actual:
         raise Problem("revision_conflict", "代码版本已变化，请刷新并重新审阅", 409)
+    return s
 
 
 # 根据文件和暂存侧选择 Git 差异，保留观察到的截断边界。
@@ -2057,54 +2262,6 @@ def _create_thread(w, title, kind, sv, *, binding=None):
 _ATLAS_PAGE_CHARS = 256 * 1024
 
 
-def _conversation_atlas_route(method, tail, query, conversation_id):
-    if method != "GET" or tail not in (["atlas"], ["atlas-source"]):
-        raise Problem("not_found", "没有这个项目图谱接口", 404)
-    from . import native_atlas
-
-    common = {"resourceId", "scopeRevision"}
-    source = tail == ["atlas-source"]
-    required = common | ({"revision", "frameId", "symbolId"} if source else {"scope"})
-    optional = set() if source else {"runId", "offset", "pageRevision"}
-    if (not required <= query.keys() <= required | optional
-            or any(len(values) != 1 or not values[0] for values in query.values())):
-        raise Problem("atlas_arguments", "项目图谱请求缺少参数、参数重复或包含未知字段")
-    args = {key: values[0] for key, values in query.items()}
-    identity = (conversation_id, args["resourceId"], args["scopeRevision"])
-
-    if source:
-        location = native_atlas.source(*identity, args["revision"], args["frameId"], args["symbolId"])
-        return 200, location
-
-    scope, run_id = args["scope"], args.get("runId")
-    if scope not in {"workspace", "run", "task"} or (scope == "run") != bool(run_id):
-        raise Problem("atlas_scope", "请选择工作区、本轮或任务图谱，本轮图谱需要运行标识")
-    offset_text, previous = args.get("offset"), args.get("pageRevision")
-    if (offset_text is None) != (previous is None):
-        raise Problem("atlas_cursor", "请使用同一图谱版本返回的续读位置")
-    offset = 0
-    if offset_text is not None:
-        if (not re.fullmatch(r"[1-9][0-9]{0,11}", offset_text)
-                or not re.fullmatch(r"[0-9a-f]{64}", previous)):
-            raise Problem("atlas_cursor", "图谱续读位置无效")
-        offset = int(offset_text)
-
-    atlas = native_atlas.view(*identity, scope=scope, run_id=run_id)
-    serialized = json.dumps(atlas, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    version_scope = json.dumps((*identity, scope, run_id), ensure_ascii=False, separators=(",", ":"))
-    page_revision = digest((version_scope + "\n" + serialized).encode("utf-8"))
-    # Recheck permission after constructing the page and before publishing any cached contents.
-    native_atlas.authority(*identity)
-    if previous is not None and previous != page_revision:
-        raise Problem("atlas_changed", "续读期间图谱已更新，请重新打开此图谱", 409)
-    if offset >= len(serialized):
-        raise Problem("atlas_cursor", "图谱续读位置已超出当前图谱")
-    end = offset + _ATLAS_PAGE_CHARS
-    return 200, dict(pageRevision=page_revision, offset=offset,
-                     nextOffset=end if end < len(serialized) else None,
-                     chunk=serialized[offset:end])
-
-
 def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, managed_child=False, fork_origin=None):
     """Projectless public view; private execution directories never grant resources."""
     if len(parts) < 2 or parts[1] != "threads":
@@ -2149,8 +2306,43 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         from . import projects
 
         question = projects.conversation(parts[2])
-        if parts[3] in {"atlas", "atlas-source"}:
-            return _conversation_atlas_route(method, parts[3:], q, question["id"])
+        if method == "GET" and parts[3:] == ["atlas-preview"]:
+            from . import native_atlas_preview
+
+            return 200, native_atlas_preview.get(question["id"], q, page_chars=_ATLAS_PAGE_CHARS)
+        if method == "POST" and parts[3:] in (["atlas-preview", "publish"], ["atlas-preview", "annotation"]):
+            from . import native_atlas_preview
+
+            return 200, native_atlas_preview.update(question["id"], parts[4], b)
+        if method == "POST" and parts[3:] == ["atlas-preview", "baseline"]:
+            from . import atlas_annotations, native_atlas
+
+            if not isinstance(b, dict) or set(b) - {"resourceId", "scopeRevision", "title", "_request_id"}:
+                raise Problem("atlas_arguments", "图谱基线请求包含未知字段")
+            auth = native_atlas.authority(question["id"], b.get("resourceId"), b.get("scopeRevision"))
+            return 200, atlas_annotations.pin_baseline(auth, b.get("title"))
+        if parts[3:] == ["atlas-preview", "sidecar"] and method in ("GET", "POST"):
+            from . import atlas_sidecar, native_atlas, native_atlas_preview
+
+            params = native_atlas_preview._query_args(q) if method == "GET" else b
+            allowed = {"resourceId", "scopeRevision"} | ({"action", "target", "_request_id"} if method == "POST" else set())
+            if not isinstance(params, dict) or set(params) - allowed:
+                raise Problem("atlas_arguments", "图谱副核心请求包含未知字段")
+            auth = native_atlas.authority(question["id"], params.get("resourceId"), params.get("scopeRevision"))
+            if method == "GET":
+                return 200, atlas_sidecar.status(auth)
+            action = params.get("action")
+            if action == "annotate":
+                try:
+                    return 200, atlas_sidecar.maybe_schedule(auth, mode="targeted", target=params.get("target"), force=True)
+                except ValueError as error:
+                    raise Problem("atlas_arguments", str(error)) from error
+            if "target" not in params:
+                if action == "refresh":
+                    return 200, atlas_sidecar.maybe_schedule(auth, force=True)
+                if action == "cancel":
+                    return 200, atlas_sidecar.cancel(auth)
+            raise Problem("atlas_arguments", "请选择刷新、停止或补充图谱白话")
         if parts[3:] == ["fork"]:
             from . import shared_conversations as shared
             return shared.route(parts[2], method, q, sv)
@@ -2473,6 +2665,8 @@ def _workspace_git_route(w, method, get, b):
     if method == "GET":
         if get("view") == "head":
             return 200, git_head(w)
+        if get("view") == "revision":
+            return 200, git_changes_revision(w, get("snapshot"))
         if get("view") == "changes":
             try:
                 after = int(get("after", "0"))
@@ -2480,10 +2674,10 @@ def _workspace_git_route(w, method, get, b):
                 after = -1
             if after < 0:
                 raise Problem("invalid_page", "变更列表位置无效")
-            return 200, git_changes_page(w, after, get("snapshot"))
+            return 200, git_changes_page(w, after, get("snapshot"), defer_revision=get("deferRevision") == "1")
         return 200, git_status(w)
     with FileLock(home() / (w["id"] + ".git.lock")):
-        check_revision(w, b.get("expectedRevision"))
+        verified = check_revision(w, b.get("expectedRevision"))
         cmd = b["action"]
         paths = b.get("paths") or []
         for p in paths:
@@ -2598,19 +2792,20 @@ def _workspace_git_route(w, method, get, b):
 
             change_registry(finish)
         elif cmd == "commit":
-            if git_status(w)["protected"]:
+            if verified["protected"]:
                 raise Problem("protected_branch", "请在功能分支提交", 403)
             if not str(b.get("message", "")).strip():
                 raise Problem("invalid_command", "提交说明不能为空")
             git(w, ["commit", "-m", b["message"]])
         elif cmd == "push":
-            if git_status(w)["protected"]:
+            if verified["protected"]:
                 raise Problem("protected_branch", "禁止直接推送保护分支", 403)
             if b.get("confirm") is not True:
                 raise Problem("confirmation", "请确认目标远端", 400)
             git(w, ["push", "-u", "origin", "HEAD"])
         else:
             raise Problem("invalid_command", "不支持的 Git 操作")
+        _invalidate_git_changes_cache(w)
         return 200, git_status(w)
 
 
@@ -2999,11 +3194,11 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
             if active_id and any((r.get('worker',{}).get('wakeClaim') or {}).get('runId')==active_id for r in listing(thread['id'])):
                 return 200,dict(session=thread['id'],pid=proc.pid,alreadyRunning=True)
         mode = b.get("mode") or ("steer" if conversation else None)
-        if (readonly and not conversation) or mode not in {"steer", "queued"}:
+        if (readonly and not conversation) or mode not in {"steer", "interrupt_now", "queued"}:
             raise Problem(
-                "active_run", "运行中请使用旁问，或选择步边界调整/排队补充", 409
+                "active_run", "运行中请使用旁问，或选择立即打断重审/步边界调整/排队补充", 409
             )
-        kind = "interrupt" if mode == "steer" else "say"
+        kind = "interrupt" if mode in {"steer", "interrupt_now"} else "say"
         request = {
             "text": text,
             "crew": b.get("crew", "l0"),
@@ -3016,10 +3211,18 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
         if kind == "interrupt" and proc is not None:
             from . import control
 
-            control.request_stop(d, why="工作台用户调整要求", after_turn=True)
+            interrupt_now = mode == "interrupt_now"
+            control.request_stop(
+                d,
+                why="工作台用户立即插话重审" if interrupt_now else "工作台用户调整要求",
+                after_turn=True,
+                interrupt_model=interrupt_now,
+            )
         return 200, operations.followup_receipt(request, {
             "queued": True,
-            "note": "已持久保存；将在执行步边界调整"
+            "note": "已持久保存；正在立即打断当前思考并重新审视任务"
+            if mode == "interrupt_now" and proc is not None
+            else "已持久保存；将在执行步边界调整"
             if kind == "interrupt" and proc is not None
             else "已持久排队，前面的运行结束后继续",
         })
@@ -3329,6 +3532,10 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         from . import project_workroom
 
         return project_workroom.route(method, parts[1:], q, b)
+    if parts[:2] == ["atlas", "shared-projects"]:
+        from . import atlas_shared
+
+        return atlas_shared.route(method, parts[2:], q, b, sv, page_chars=_ATLAS_PAGE_CHARS)
     if action == "github-workroom":
         from . import github_workroom
 

@@ -2,7 +2,7 @@
 // A renderer reload or hidden window never claims to restart a PTY or debugger.
 // 主要引用方包括 `main.js`。
 
-const { app, Tray, Menu, nativeImage } = require("electron");
+const { app, Tray, Menu, nativeImage, nativeTheme } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const zoomPercentages = [80, 90, 100, 110, 120, 130, 140, 150];
@@ -18,7 +18,16 @@ module.exports = function lifecycle({
   const preference = path.join(app.getPath("userData"), "window-close.json");
   const languageFile = path.join(app.getPath("userData"), "display-language.json");
   const zoomFile = path.join(app.getPath("userData"), "interface-zoom.json");
+  const chromeThemeFile = path.join(app.getPath("userData"), "chrome-theme.json");
   const languageOptions = ["system", "zh-CN", "en"];
+  const chromeThemeOptions = ["light", "dark", "contrast"];
+  let savedChromeTheme = null;
+  try {
+    const saved = JSON.parse(fs.readFileSync(chromeThemeFile, "utf8"));
+    if (chromeThemeOptions.includes(saved)) savedChromeTheme = saved;
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("Could not read chrome theme:", error.message);
+  }
   let language = "system";
   try {
     const saved = JSON.parse(fs.readFileSync(languageFile, "utf8"));
@@ -73,6 +82,16 @@ module.exports = function lifecycle({
     }
     return { percent: zoom, percentages: zoomPercentages, defaultPercent: defaultZoom };
   }
+  function chromeTheme(value) {
+    if (value !== undefined && !chromeThemeOptions.includes(value)) throw Error("Invalid chrome theme");
+    if (value !== undefined && value !== savedChromeTheme) {
+      fs.mkdirSync(path.dirname(chromeThemeFile), { recursive: true });
+      fs.writeFileSync(chromeThemeFile + ".tmp", JSON.stringify(value));
+      fs.renameSync(chromeThemeFile + ".tmp", chromeThemeFile);
+      savedChromeTheme = value;
+    }
+    return savedChromeTheme || (nativeTheme.shouldUseDarkColors ? "dark" : "light");
+  }
   let trayLocale;
   function updateTray(locale) {
     const en = locale === "en";
@@ -105,6 +124,7 @@ module.exports = function lifecycle({
   return {
     displayLanguage,
     interfaceZoom,
+    chromeTheme,
     closeBehavior,
     show,
     // 拦截普通关闭并按偏好后台驻留或退出；应用正在退出和隔离测试走原生关闭。

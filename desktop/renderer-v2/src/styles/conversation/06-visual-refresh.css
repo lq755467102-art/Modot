@@ -1,0 +1,350 @@
+/* ── 双通道运行状态（2026-10-28 用户：「本我和自我哪一个真实在跑、跑了多久，
+   还是没有明显的动态指标」）
+   两条各占一行尾：自我（橘红）/ 本我（紫）。
+   在跑 = 活动点呼吸 + 秒表每秒跳；完成 = 绿点 + 总耗时；未跑 = 灰点灰字。 ── */
+:where(.legacy-conversation):is(.duobox), :where(.legacy-conversation) :is(.duobox){margin-left:auto;display:inline-flex;gap:12px;align-items:center}
+:where(.legacy-conversation):is(.duo), :where(.legacy-conversation) :is(.duo){display:inline-flex;align-items:center;gap:5px;
+  font-size:var(--text-xs);color:var(--dim);white-space:nowrap}
+:where(.legacy-conversation):is(.duo b), :where(.legacy-conversation) :is(.duo b){font-weight:500}
+:where(.legacy-conversation):is(.duo .dudot), :where(.legacy-conversation) :is(.duo .dudot){width:7px;height:7px;border-radius:var(--radius-full);background:var(--accent-solid);flex:0 0 auto}
+:where(.legacy-conversation):is(.duo .dumodel), :where(.legacy-conversation) :is(.duo .dumodel){color:var(--faint);font-size:var(--text-sm);max-width:150px;
+  overflow:hidden;text-overflow:ellipsis}
+:where(.legacy-conversation):is(.duo .dustate), :where(.legacy-conversation) :is(.duo .dustate){font-variant-numeric:tabular-nums}
+:where(.legacy-conversation):is(.duo.live .dudot), :where(.legacy-conversation) :is(.duo.live .dudot){background:var(--accent);animation:breathe 1.4s ease-in-out infinite}
+:where(.legacy-conversation):is(.duo.live .dustate), :where(.legacy-conversation) :is(.duo.live .dustate){color:var(--accent-ink)}
+:where(.legacy-conversation):is(.duo.done .dudot), :where(.legacy-conversation) :is(.duo.done .dudot){background:var(--green)}
+:where(.legacy-conversation):is(.duo.benni.live .dudot), :where(.legacy-conversation) :is(.duo.benni.live .dudot){background:var(--benni)}
+:where(.legacy-conversation):is(.duo.benni.live .dustate), :where(.legacy-conversation) :is(.duo.benni.live .dustate){color:var(--benni)}
+@media (prefers-reduced-motion:reduce){:where(.legacy-conversation):is(.duo.live .dudot), :where(.legacy-conversation) :is(.duo.live .dudot){animation:none}}
+/* ═══════════════════════════════════════════════════════════════
+   字号变量化覆盖层（2026-10-28 生成）
+   上面的原规则**一字未动**（验收按原文查它们，约束"字号不能小"是对的）。
+   这一层只负责让「字号可调」对**所有**文字生效，而不只是正文 ——
+   用户实测"字号调整的范围只有很小一部分"。
+   共 226 条，由 tools/_fs_layer.py 生成，改动请改生成器别改这里。
+   ═══════════════════════════════════════════════════════════════ */
+:where(.legacy-conversation):is(.brand), :where(.legacy-conversation) :is(.brand){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.pill), :where(.legacy-conversation) :is(.pill){font-size:var(--text-xs)}
+/* 换模型横幅（2026-10-26）。它**不进**「过程」那一块折起来 ——
+     换模型不是一次工具调用，是"你看到的答案换了个人写的"，必须一直看得见。 */
+:where(.legacy-conversation):is(.mswitch), :where(.legacy-conversation) :is(.mswitch){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mswitch .mkind), :where(.legacy-conversation) :is(.mswitch .mkind){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.mswitch .mwhy), :where(.legacy-conversation) :is(.mswitch .mwhy){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.subcard .sh), :where(.legacy-conversation) :is(.subcard .sh){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.subcard .stag), :where(.legacy-conversation) :is(.subcard .stag){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.subcard .stime), :where(.legacy-conversation) :is(.subcard .stime){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.subcard .sbtn), :where(.legacy-conversation) :is(.subcard .sbtn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.subcard .swhy), :where(.legacy-conversation) :is(.subcard .swhy){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.subcard .sres), :where(.legacy-conversation) :is(.subcard .sres){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.subcard .sline), :where(.legacy-conversation) :is(.subcard .sline){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.subcard .steerin), :where(.legacy-conversation) :is(.subcard .steerin){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.subcard .steernote), :where(.legacy-conversation) :is(.subcard .steernote){font-size:var(--text-2xs)}
+/* 习惯开关（2026-10-26）：组一行、每条一个勾。 */
+:where(.legacy-conversation):is(.hbgroup), :where(.legacy-conversation) :is(.hbgroup){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbleaf), :where(.legacy-conversation) :is(.hbleaf){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbnote), :where(.legacy-conversation) :is(.hbnote){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.hbren), :where(.legacy-conversation) :is(.hbren){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbtn), :where(.legacy-conversation) :is(.hbtn){font-size:var(--text-2xs)}
+/* ★ 习惯区自己的按钮用**独立 class**（2026-10-26）：复用 `.tadd` 会被树那边的
+     「＋ 加一个节点」批量绑定顺手覆盖成 `_askNode(undefined)` —— 点上去毫无反应。 */
+:where(.legacy-conversation):is(.hbbtn), :where(.legacy-conversation) :is(.hbbtn){font-size:var(--text-xs)}
+/* 档位行 + 节点勾（2026-10-26）。 */
+:where(.legacy-conversation):is(.moderow), :where(.legacy-conversation) :is(.moderow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.modebtn), :where(.legacy-conversation) :is(.modebtn){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.modebtn .up), :where(.legacy-conversation) :is(.modebtn .up){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.rleaf), :where(.legacy-conversation) :is(.rleaf){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.rleaf.fixed), :where(.legacy-conversation) :is(.rleaf.fixed){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.propose .pt), :where(.legacy-conversation) :is(.propose .pt){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.propose .pb), :where(.legacy-conversation) :is(.propose .pb){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.propose .pm), :where(.legacy-conversation) :is(.propose .pm){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.pedit), :where(.legacy-conversation) :is(.pedit){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.railhint), :where(.legacy-conversation) :is(.railhint){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.nphead), :where(.legacy-conversation) :is(.nphead){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.railpin), :where(.legacy-conversation) :is(.railpin){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.npbody), :where(.legacy-conversation) :is(.npbody){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.nt), :where(.legacy-conversation) :is(.nt){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.cap), :where(.legacy-conversation) :is(.cap){font-size:var(--text-2xs)}
+/* 左栏底部的"这个会话做了什么"：默认收起，展开后自己滚 */
+:where(.legacy-conversation):is(.sidedrawer), :where(.legacy-conversation) :is(.sidedrawer){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(button.tiny), :where(.legacy-conversation) :is(button.tiny){font-size:var(--text-xs)}
+/* 菜单项：图标 + 文字。左栏里所有"动作"都长这样，包括新建 */
+:where(.legacy-conversation):is(.sitem), :where(.legacy-conversation) :is(.sitem){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.sitem kbd), :where(.legacy-conversation) :is(.sitem kbd){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.ssearch input), :where(.legacy-conversation) :is(.ssearch input){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.pjhead), :where(.legacy-conversation) :is(.pjhead){font-size:var(--text-xs)}
+/* 「查看更多 (n)」 */
+:where(.legacy-conversation):is(.smore), :where(.legacy-conversation) :is(.smore){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(dialog input), :where(.legacy-conversation) :is(dialog input){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cfgttl), :where(.legacy-conversation) :is(.cfgttl){font-size:var(--fs,14px)}
+:where(.legacy-conversation):is(.cfgnote), :where(.legacy-conversation) :is(.cfgnote){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cfgnote code), :where(.legacy-conversation) :is(.cfgnote code){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.cfgsub), :where(.legacy-conversation) :is(.cfgsub){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(#cfgdialog label), :where(.legacy-conversation) :is(#cfgdialog label){font-size:var(--text-xs)}
+/* ── 技能分页（2026-10-26）──
+     它和执行流占同一个位置，开哪个显示哪个。做法是给 body 加 .skillmode，
+     用 CSS 决定"谁让位"，而不是把元素搬来搬去 —— 搬 DOM 会丢滚动位置和事件绑定。 */
+:where(.legacy-conversation):is(.sitem .snum), :where(.legacy-conversation) :is(.sitem .snum){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sphead b), :where(.legacy-conversation) :is(.sphead b){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.sptab), :where(.legacy-conversation) :is(.sptab){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.sptab .snum), :where(.legacy-conversation) :is(.sptab .snum){font-size:var(--text-2xs)}
+/* 外部工具那一张卡：传输方式单独一个标记，因为"它跑在哪"决定了
+     排查时该看进程还是该看网络 */
+:where(.legacy-conversation):is(.mcp-tr), :where(.legacy-conversation) :is(.mcp-tr){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.tk), :where(.legacy-conversation) :is(.tk){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tk .tkname), :where(.legacy-conversation) :is(.tk .tkname){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tk .tkd), :where(.legacy-conversation) :is(.tk .tkd){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tk .tkflag), :where(.legacy-conversation) :is(.tk .tkflag){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sphint), :where(.legacy-conversation) :is(.sphint){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.skempty), :where(.legacy-conversation) :is(.skempty){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.sk-name), :where(.legacy-conversation) :is(.sk-name){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.sk-lv), :where(.legacy-conversation) :is(.sk-lv){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sk-desc), :where(.legacy-conversation) :is(.sk-desc){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.sk-meta), :where(.legacy-conversation) :is(.sk-meta){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sk-body), :where(.legacy-conversation) :is(.sk-body){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.spfoot), :where(.legacy-conversation) :is(.spfoot){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sess .ntx), :where(.legacy-conversation) :is(.sess .ntx){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.sess .mt), :where(.legacy-conversation) :is(.sess .mt){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.sess .more), :where(.legacy-conversation) :is(.sess .more){font-size:var(--fs,14px)}
+:where(.legacy-conversation):is(.sess .more), :where(.legacy-conversation) :is(.sess .more){font-size:var(--fs,14px)}
+:where(.legacy-conversation):is(.sessmenu button), :where(.legacy-conversation) :is(.sessmenu button){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.feed), :where(.legacy-conversation) :is(.feed){font-size:var(--text-sm)}
+/* 头像：位置已经说明谁说的，头像只是让两边更像对话 */
+:where(.legacy-conversation):is(.av), :where(.legacy-conversation) :is(.av){font-size:var(--text-2xs)}
+/* ★ nowrap：时间戳被挤成竖排完全是宽度不够时逐字换行造成的，
+     而它本来就该是一行 —— 宁可省略，不要叠成一列。 */
+:where(.legacy-conversation):is(.ts), :where(.legacy-conversation) :is(.ts){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.reasoning), :where(.legacy-conversation) :is(.reasoning){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.rhead), :where(.legacy-conversation) :is(.rhead){font-size:var(--text-md)}
+:where(.legacy-conversation):is(.rtext), :where(.legacy-conversation) :is(.rtext){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.rwho), :where(.legacy-conversation) :is(.rwho){font-size:var(--text-2xs)}
+/* 收起状态下用来区分"这是哪一轮的思考"的一句话。淡、窄、不抢标题 */
+:where(.legacy-conversation):is(.rhint), :where(.legacy-conversation) :is(.rhint){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.thinkgroup>summary), :where(.legacy-conversation) :is(.thinkgroup>summary){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.rbody), :where(.legacy-conversation) :is(.rbody){font-size:var(--text-sm)}
+/* ★ 摘要字号从 15 降到 13（2026-10-27）：原来它和正文一样大（15px/26px），
+     于是一轮里"11 条工具流水"和"自我说的那句话"在视觉上是同一个层级 ——
+     用户的原话是「自我的输出直接没了，替代的是一堆流程，显得画面特别脏」。
+     过程是索引，不是正文：小一档、灰一档，主次才立得住。 */
+:where(.legacy-conversation):is(.prochead), :where(.legacy-conversation) :is(.prochead){font-size:var(--text-sm)}
+/* 折叠体内每一步：一行，等宽小字，失败那行标红 */
+:where(.legacy-conversation):is(.procrow), :where(.legacy-conversation) :is(.procrow){font-size:var(--text-xs)}
+/* 叙述行：它自己说"接下来要干什么"。
+     ★ 为什么用正文字体、比工具行大一号：工具行是**动作**（等宽、小字、次要），
+       叙述是**意图**（人先读它才知道那串动作为什么发生）。
+       两者字号一样的话，扫起来是"一行行小字"，看不出哪句在讲目的。 */
+:where(.legacy-conversation):is(.procrow.narr), :where(.legacy-conversation) :is(.procrow.narr){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.procrow .pms), :where(.legacy-conversation) :is(.procrow .pms){font-size:var(--text-2xs)}
+/* 改动规模：绿加红减（和 git / GitHub 一致 —— 这里是代码 diff，不是股票涨跌） */
+:where(.legacy-conversation):is(.procrow .pdiff), :where(.legacy-conversation) :is(.procrow .pdiff){font-size:var(--text-2xs)}
+/* diff 全文：等宽、保留空白、长行横滚不折行 ——
+     折行的 diff 会把「改动的位置」弄丢，而那正是要看的东西 */
+:where(.legacy-conversation):is(.procrow pre.diffpre,.procrow pre.diffload), :where(.legacy-conversation) :is(.procrow pre.diffpre,.procrow pre.diffload){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.procrow pre), :where(.legacy-conversation) :is(.procrow pre){font-size:var(--text-2xs)}
+/* 本我跑的时候那句"本我在读这一轮的流水"就在这一类里 ——
+     11.5px/#9a9a95 太淡，人说"提示文字太小、颜色太淡"。 */
+:where(.legacy-conversation):is(.line), :where(.legacy-conversation) :is(.line){font-size:var(--text-xs)}
+/* 结论：唯一保留一点底的 —— 它和过程要分开，不然人会以为结论也是过程的一部分 */
+/* 「这一轮做了什么」改成一行 token —— 原来那三条列表是路径碎片 */
+:where(.legacy-conversation):is(.summary), :where(.legacy-conversation) :is(.summary){font-size:var(--text-xs)}
+/* 结束状态：一行小字，只靠颜色分好坏（不要色块） */
+/* 14→6：它本来就紧跟在时间戳后面，14px 让它读起来像"另一件事"，
+     而它俩是同一段元信息（什么时候、多久、怎么结束的）。 */
+:where(.legacy-conversation):is(.endline), :where(.legacy-conversation) :is(.endline){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.askhead), :where(.legacy-conversation) :is(.askhead){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.askq), :where(.legacy-conversation) :is(.askq){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.askin), :where(.legacy-conversation) :is(.askin){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.askgo), :where(.legacy-conversation) :is(.askgo){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.askhint), :where(.legacy-conversation) :is(.askhint){font-size:var(--text-xs)}
+/* 旁注：小一号、灰、只有一条左边线。它不是结论，是"另一个人在旁边小声说" */
+/* 容器铺满右边，但文字限宽 —— 旁注一行 25 字就够长了 */
+/* 一条批注 = 一行标签 + 一句话。不留"依据"那一行 —— 那是复核的活。 */
+/* ★ 只有**一种**批注：左边线暖褐、字 12.5px。
+     原来有两套颜色（黄=过程中、紫=收尾），用户问了两次"紫色是哪个环节的产物"——
+     同一类东西用两种颜色，就是在逼人猜。来源写在头标里（本我 · 过程中 / 本我 · 复核）。 */
+:where(.legacy-conversation):is(.benninote), :where(.legacy-conversation) :is(.benninote){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.bnhead), :where(.legacy-conversation) :is(.bnhead){font-size:var(--text-2xs)}
+/* 用户：「本我思考中的提示文字也太小，颜色太淡了」——
+     11.5px / #8f8f88 在浅底上几乎看不见。 */
+:where(.legacy-conversation):is(.bennihead), :where(.legacy-conversation) :is(.bennihead){font-size:var(--text-xs)}
+/* ★ `bennisub` 原来**没有任何样式**（2026-10-27 看截图才发现）：
+     于是"读了一遍"和"它不能判赢，只能说…"直接粘成一句
+     「读了一遍它不能判赢」，读起来像同一句话的两个半截。
+     它属于"抬头里的说明"，该轻一档、并且隔开。 */
+:where(.legacy-conversation):is(.bennisub), :where(.legacy-conversation) :is(.bennisub){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.bnk), :where(.legacy-conversation) :is(.bnk){font-size:var(--text-2xs)}
+/* 本我在跑时那行的秒表（tickBenni 每秒钟往里写） */
+:where(.legacy-conversation):is(.bsec), :where(.legacy-conversation) :is(.bsec){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mname), :where(.legacy-conversation) :is(.mname){font-size:var(--text-xs)}
+/* 正文被截断的说明：**不能长得像正文**，否则人以为模型就这么说的 */
+:where(.legacy-conversation):is(.truncnote), :where(.legacy-conversation) :is(.truncnote){font-size:var(--text-xs)}
+/* 正在进行的思考：实时草稿。llm 事件要整轮结束才写，这块让人边想边看 */
+:where(.legacy-conversation):is(.thinking), :where(.legacy-conversation) :is(.thinking){font-size:var(--text-xs)}
+/* 「×4」：同类动作合并后的次数徽标（WorkBuddy 是一组并一行） */
+:where(.legacy-conversation):is(.pcount), :where(.legacy-conversation) :is(.pcount){font-size:var(--text-2xs)}
+/* 回到底部：往上翻历史之后，别逼人手动拖回去 */
+/* ★ bottom 从 118 抬到 172（2026-10-25）：118 正好压在输入框上方那一排控件上，
+       而「空闲 / 暂停」在最右端 —— 两个一重叠，状态就被这个悬浮按钮盖掉一半。
+       实测坐标：状态 pill x=1151 宽 41，按钮 right:34 宽约 80 ⇒ 落在 1166~1246，
+       正好盖住它右边那截。抬到控件行上方就不会打架。 */
+:where(.legacy-conversation):is(.tobottom), :where(.legacy-conversation) :is(.tobottom){font-size:var(--text-xs)}
+/* ★ 谁在说话（2026-10-25）：用户「正文里面直接没有本我自我的分别了，还是得在
+     输出栏里面文字分类一下的」「像图里面完全没有过渡」。
+     ★ 为什么不是画一条线：用户说过「这些边界的线条本身也是一些噪点」。
+       所以用**一个词 + 极淡的底**做标签，过渡靠留白，不靠框。 */
+:where(.legacy-conversation):is(.spk), :where(.legacy-conversation) :is(.spk){font-size:var(--text-2xs)}
+/* Markdown 渲染后的排版 —— 数值全部来自 WorkBuddy 的 .cb-markdown：
+       p/ul/ol 用 padding-bottom:12px 拉开，margin:0（不是 margin-bottom）
+       标题统一 13px / 600，下边距 4px（它不分级调字号）
+       blockquote 是 all:unset —— 引用**没有**左边线和灰底
+       表格 1px 描边、border-collapse:separate
+       代码块底 #f2f2f2、max-height 200px 自滚
+     */
+/* ★ 正文字号行高：14px / 21px（= 1.5）。
+     原来是 22px（1.57），再加上被 `.msg .body` 覆盖成 1.75（24.5px），
+     整段话看着"一行一行很空" —— 用户原话「say 里面行距太高了」。
+     段距也从 12px 收到 9px：段与段之间靠"空一点"就够了，
+     空太多每一段都像另起一件事，读起来是碎的。 */
+:where(.legacy-conversation):is(.md), :where(.legacy-conversation) :is(.md){font-size:var(--text-md)}
+/* ★ 标题要**比正文醒**才叫标题。WorkBuddy 是 13px/600（靠加粗区分），
+     但我们的正文已经 14.5px，13px 的标题反而更小 —— 用户：「正文的格式也该严格对齐
+     workbuddy 这种标题类文本字号和醒目处理」。⇒ 加粗 + 比正文大 + 上面留白。
+     段与段之间靠 margin 拉开，行内仍保持 22px（同段行距不变）。 */
+:where(.legacy-conversation):is(.md h1), :where(.legacy-conversation) :is(.md h1){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.md h2), :where(.legacy-conversation) :is(.md h2){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.md h3,.md h4), :where(.legacy-conversation) :is(.md h3,.md h4){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.md code), :where(.legacy-conversation) :is(.md code){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.md table), :where(.legacy-conversation) :is(.md table){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.md th), :where(.legacy-conversation) :is(.md th){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.codebox pre), :where(.legacy-conversation) :is(.codebox pre){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.copybtn), :where(.legacy-conversation) :is(.copybtn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.cthead), :where(.legacy-conversation) :is(.cthead){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.ctrow), :where(.legacy-conversation) :is(.ctrow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.ctcheck), :where(.legacy-conversation) :is(.ctcheck){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.dshead), :where(.legacy-conversation) :is(.dshead){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.dslayer), :where(.legacy-conversation) :is(.dslayer){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.dsrule), :where(.legacy-conversation) :is(.dsrule){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.dswhy), :where(.legacy-conversation) :is(.dswhy){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.dscmd), :where(.legacy-conversation) :is(.dscmd){font-size:var(--text-2xs)}
+/* 状态栏：模型 / 累计 token / 门禁 —— Codex 底部也有一条 */
+:where(.legacy-conversation):is(.statusbar), :where(.legacy-conversation) :is(.statusbar){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.empty), :where(.legacy-conversation) :is(.empty){font-size:var(--text-xs)}
+/* 运行日志抽屉：默认收起。启动信息不是错误，但也不该占着执行流 */
+:where(.legacy-conversation):is(.logwrap), :where(.legacy-conversation) :is(.logwrap){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.logwrap summary), :where(.legacy-conversation) :is(.logwrap summary){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.logwrap pre), :where(.legacy-conversation) :is(.logwrap pre){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.big), :where(.legacy-conversation) :is(.big){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.mini), :where(.legacy-conversation) :is(.mini){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.li), :where(.legacy-conversation) :is(.li){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cmditem), :where(.legacy-conversation) :is(.cmditem){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cmdname), :where(.legacy-conversation) :is(.cmdname){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cmdargs), :where(.legacy-conversation) :is(.cmdargs){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.chip), :where(.legacy-conversation) :is(.chip){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.chip .cx), :where(.legacy-conversation) :is(.chip .cx){font-size:var(--fs,14px)}
+:where(.legacy-conversation):is(.attachnote), :where(.legacy-conversation) :is(.attachnote){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.plus), :where(.legacy-conversation) :is(.plus){font-size:var(--text-md)}
+:where(.legacy-conversation):is(.mset), :where(.legacy-conversation) :is(.mset){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mfield), :where(.legacy-conversation) :is(.mfield){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mfield select), :where(.legacy-conversation) :is(.mfield select){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mswap), :where(.legacy-conversation) :is(.mswap){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.mtiny), :where(.legacy-conversation) :is(.mtiny){font-size:var(--text-xs)}
+/* ★ 上下文用量按钮（2026-10-27）：和「记忆容量」同一行、同样式 ——
+     它回答的是同一个问题（"这一句按什么预算跑"），只是给的是**答案**不是选项。
+     百分比直接写在按钮上：藏在面板里的数字，只有出事那天才会有人点开看。 */
+:where(.legacy-conversation):is(.cbtn), :where(.legacy-conversation) :is(.cbtn){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cfgprobe button), :where(.legacy-conversation) :is(.cfgprobe button){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.ctxbig b), :where(.legacy-conversation) :is(.ctxbig b){font-size:var(--text-2xl)}
+:where(.legacy-conversation):is(.ctxbig span), :where(.legacy-conversation) :is(.ctxbig span){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.ctxrow), :where(.legacy-conversation) :is(.ctxrow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.ctxsub), :where(.legacy-conversation) :is(.ctxsub){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.ctxvl), :where(.legacy-conversation) :is(.ctxvl){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.limit-t), :where(.legacy-conversation) :is(.limit-t){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.limit-note), :where(.legacy-conversation) :is(.limit-note){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.mwarn), :where(.legacy-conversation) :is(.mwarn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.prow), :where(.legacy-conversation) :is(.prow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.prow .pm), :where(.legacy-conversation) :is(.prow .pm){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.prow .pk), :where(.legacy-conversation) :is(.prow .pk){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.prow .pbtn), :where(.legacy-conversation) :is(.prow .pbtn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.cfield), :where(.legacy-conversation) :is(.cfield){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cfield select), :where(.legacy-conversation) :is(.cfield select){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.chint), :where(.legacy-conversation) :is(.chint){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(#task), :where(.legacy-conversation) :is(#task){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.hint), :where(.legacy-conversation) :is(.hint){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.askfold), :where(.legacy-conversation) :is(.askfold){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.askqs), :where(.legacy-conversation) :is(.askqs){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.askopts button), :where(.legacy-conversation) :is(.askopts button){font-size:var(--text-xs)}
+/* "或者自己输入" 这行只在有候选时才显示 */
+:where(.legacy-conversation):is(.askorcust), :where(.legacy-conversation) :is(.askorcust){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(#askin), :where(.legacy-conversation) :is(#askin){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.asknote), :where(.legacy-conversation) :is(.asknote){font-size:var(--text-xs)}
+/* "在等你回话" 的条：它替代了原来那行"结束：needs_human · N 轮" */
+:where(.legacy-conversation):is(.waitbar), :where(.legacy-conversation) :is(.waitbar){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.waitbar .reopen), :where(.legacy-conversation) :is(.waitbar .reopen){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.blktag), :where(.legacy-conversation) :is(.blktag){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.blkwhy), :where(.legacy-conversation) :is(.blkwhy){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.blkdetail), :where(.legacy-conversation) :is(.blkdetail){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.blkmore > summary), :where(.legacy-conversation) :is(.blkmore > summary){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.gbtn), :where(.legacy-conversation) :is(.gbtn){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.gnote), :where(.legacy-conversation) :is(.gnote){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.blkok), :where(.legacy-conversation) :is(.blkok){font-size:var(--text-xs)}
+/* 启动/请求失败的红条。★ 必须有：原来的失败是静默的，
+     用户看到的就是"输入发不出去"，而真实原因（找不到 Python / 服务没起）一个字都没显示 */
+:where(.legacy-conversation):is(.boot), :where(.legacy-conversation) :is(.boot){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.dtab), :where(.legacy-conversation) :is(.dtab){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.dclose), :where(.legacy-conversation) :is(.dclose){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.sctitle), :where(.legacy-conversation) :is(.sctitle){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.srow), :where(.legacy-conversation) :is(.srow){font-size:var(--text-xs)}
+/* 许可卡里那一小截灰字（"只这一次" / "剩 N 分钟"）：和主文字同一行，
+     但不能抢读数 —— 它是修饰，不是内容 */
+:where(.legacy-conversation):is(.scdim), :where(.legacy-conversation) :is(.scdim){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.srow code), :where(.legacy-conversation) :is(.srow code){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.sempty), :where(.legacy-conversation) :is(.sempty){font-size:var(--text-xs)}
+/* 记忆树 */
+:where(.legacy-conversation):is(.tsum), :where(.legacy-conversation) :is(.tsum){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tnode>summary), :where(.legacy-conversation) :is(.tnode>summary){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tmeta), :where(.legacy-conversation) :is(.tmeta){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.tleaf), :where(.legacy-conversation) :is(.tleaf){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tleaf .tlc), :where(.legacy-conversation) :is(.tleaf .tlc){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.mtier), :where(.legacy-conversation) :is(.mtier){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.fxrow), :where(.legacy-conversation) :is(.fxrow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.fxform textarea), :where(.legacy-conversation) :is(.fxform textarea){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbbtn.fx), :where(.legacy-conversation) :is(.hbbtn.fx){font-size:var(--text-2xs)}
+/* 提案的两种落点（2026-10-26）：习惯跨项目、规则只这个项目。
+     不标出来的话，"采纳"按下去人不知道它会影响到别的仓库。 */
+:where(.legacy-conversation):is(.pkind), :where(.legacy-conversation) :is(.pkind){font-size:var(--text-2xs)}
+/* 旧格式会话（2026-10-26）：小一号、灰一点，不抢标题但一眼看得见 */
+:where(.legacy-conversation):is(.sess .lgc), :where(.legacy-conversation) :is(.sess .lgc){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.tadd), :where(.legacy-conversation) :is(.tadd){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tform input), :where(.legacy-conversation) :is(.tform input){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.tform button), :where(.legacy-conversation) :is(.tform button){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.ptop), :where(.legacy-conversation) :is(.ptop){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.pverdict), :where(.legacy-conversation) :is(.pverdict){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.pwhy), :where(.legacy-conversation) :is(.pwhy){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.pclaim), :where(.legacy-conversation) :is(.pclaim){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.legacy-conversation), :where(.legacy-conversation) :is(.legacy-conversation){font-size:var(--fs,14px)}
+:where(.legacy-conversation):is(.prochead), :where(.legacy-conversation) :is(.prochead){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(#in,textarea), :where(.legacy-conversation) :is(#in,textarea){font-size:var(--fs,14px)}
+/* ── 空态：新用户第一眼（2026-10-27）。
+   原来只有一行 12.5px 的灰字，第一次打开像"页面没加载出来"。
+   文案一个字没改，只给它一个像样的位置与层级。 ── */
+:where(.legacy-conversation):is(.empty), :where(.legacy-conversation) :is(.empty){font-size:var(--text-sm)}
+:where(.legacy-conversation):is(.cfield), :where(.legacy-conversation) :is(.cfield){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.cfield select), :where(.legacy-conversation) :is(.cfield select){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.reasoning .rhead), :where(.legacy-conversation) :is(.reasoning .rhead){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.reasoning .rbody), :where(.legacy-conversation) :is(.reasoning .rbody){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.memov .mon), :where(.legacy-conversation) :is(.memov .mon){font-size:var(--text-xl)}
+:where(.legacy-conversation):is(.memov .mon small), :where(.legacy-conversation) :is(.memov .mon small){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.memov .mol), :where(.legacy-conversation) :is(.memov .mol){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.memnote), :where(.legacy-conversation) :is(.memnote){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.hbname), :where(.legacy-conversation) :is(.hbname){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbgroup .tlc), :where(.legacy-conversation) :is(.hbgroup .tlc){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.hbgroup .hbbtn), :where(.legacy-conversation) :is(.hbgroup .hbbtn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.hbleaf .tlt), :where(.legacy-conversation) :is(.hbleaf .tlt){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.hbleaf .tlc), :where(.legacy-conversation) :is(.hbleaf .tlc){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.hbleaf .hbtn), :where(.legacy-conversation) :is(.hbleaf .hbtn){font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.legacy-conversation[data-density="compact"] .memov .mon), :where(.legacy-conversation) :is(.legacy-conversation[data-density="compact"] .memov .mon){font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.lookpop .lrow), :where(.legacy-conversation) :is(.lookpop .lrow){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.lookpop .lopt), :where(.legacy-conversation) :is(.lookpop .lopt){font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.duo), :where(.legacy-conversation) :is(.duo){font-size:var(--text-xs)}
+/* 暗色下几处**写死深色**的文字（用户截图里几乎看不见的三处） */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg.user .body), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg.user .body){color:var(--accent-text)}
+/* 你的气泡：深橘底要配亮字 */

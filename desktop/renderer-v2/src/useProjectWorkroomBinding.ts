@@ -3,13 +3,15 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, loadJSON, saveJSON } from "./client";
 import type { ConversationScope, Project, WorkroomContext, WorkroomOpened } from "./generated";
-import type { WorkroomFileRequest } from "./WorkroomChangeLink";
+import type { WorkroomFileTarget } from "./WorkroomChangeLink";
+
+export type WorkroomBindingRequest = Pick<WorkroomFileTarget, "conversationId" | "resourceId" | "scopeRevision" | "kind">;
 
 export function useProjectWorkroomBinding(
   conversationId: string,
   visible: boolean,
-  fileRequest: WorkroomFileRequest | undefined,
-  onClearFileRequest: () => void,
+  bindingRequest: WorkroomBindingRequest | undefined,
+  onClearBindingRequest: () => void,
 ) {
   const queryClient = useQueryClient();
   const [selection, setSelection] = useState(() => loadJSON<string>("workroom-selection", "follow"));
@@ -19,14 +21,14 @@ export function useProjectWorkroomBinding(
   const [retry, setRetry] = useState(0);
   useEffect(() => { saveJSON("workroom-selection", selection); }, [selection]);
 
-  const source: Record<string, string> = fileRequest ? { conversationId: fileRequest.conversationId }
+  const source: Record<string, string> = bindingRequest ? { conversationId: bindingRequest.conversationId }
     : selection === "follow" ? (conversationId ? { conversationId } : {}) : { projectId: selection };
   const sourceKey = JSON.stringify(source);
   const projects = useQuery<{ projects: Project[] }>({
     queryKey: ["workroom-projects"], queryFn: () => api("/api/v2/projects"), enabled: visible,
   });
   const view = useQuery<WorkroomContext>({
-    queryKey: ["workroom-context", sourceKey, fileRequest?.scopeRevision],
+    queryKey: ["workroom-context", sourceKey, bindingRequest?.scopeRevision],
     queryFn: () => api("/api/v2/workroom?" + new URLSearchParams(source).toString()),
     enabled: visible, refetchInterval: visible ? 2500 : false,
   });
@@ -48,10 +50,10 @@ export function useProjectWorkroomBinding(
   }, [visible, liveChat?.conversationId, liveChat?.scopeRevision, queryClient]);
 
   const rootPreferenceKey = sourceKey + ":" + JSON.stringify(context?.importLocation ?? null);
-  const fileScopeMatches = !fileRequest?.scopeRevision || fileRequest.scopeRevision === context?.scopeRevision;
-  const selectedRoot = fileRequest
-    ? (fileScopeMatches && context?.conversationId === fileRequest.conversationId
-        ? context.roots.find(root => root.resourceId === fileRequest.resourceId) : undefined)
+  const requestScopeMatches = !bindingRequest?.scopeRevision || bindingRequest.scopeRevision === context?.scopeRevision;
+  const selectedRoot = bindingRequest
+    ? (requestScopeMatches && context?.conversationId === bindingRequest.conversationId
+        ? context.roots.find(root => root.resourceId === bindingRequest.resourceId) : undefined)
     : context?.roots.find(root => root.originResourceId === roots[rootPreferenceKey]) ||
       context?.roots.find(root => root.resourceId === context.importLocation?.resourceId) ||
       context?.roots.find(root => root.originResourceId === roots[context.project?.id || ""]) || context?.roots[0];
@@ -60,7 +62,7 @@ export function useProjectWorkroomBinding(
   const root = chatRoot ?? selectedRoot;
   const bindingContext = chatRoot ? liveChat : context;
   const bindingSource = chatRoot ? chatSource : source;
-  const locationUnavailable = !!fileRequest && !!context && !root;
+  const locationUnavailable = !!bindingRequest && !!context && !root;
   const key = JSON.stringify(bindingSource) + ":" + (bindingContext?.scopeRevision || "") + ":" + (root?.resourceId || "");
   useEffect(() => {
     let live = true;
@@ -75,15 +77,15 @@ export function useProjectWorkroomBinding(
     opened.value.resourceId === root?.resourceId && bindingContext ? { opened: opened.value, context: bindingContext } : undefined;
 
   function selectProject(value: string) {
-    onClearFileRequest();
+    onClearBindingRequest();
     setError("");
     setSelection(value);
   }
 
   function selectRoot(id: string) {
-    if (fileRequest) {
+    if (bindingRequest) {
       setSelection("follow");
-      onClearFileRequest();
+      onClearBindingRequest();
     }
     const value = { ...roots, [rootPreferenceKey]: id };
     setRoots(value);
@@ -91,7 +93,7 @@ export function useProjectWorkroomBinding(
   }
 
   function followConversation() {
-    onClearFileRequest();
+    onClearBindingRequest();
     setSelection("follow");
   }
 

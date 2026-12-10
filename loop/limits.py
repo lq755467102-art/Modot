@@ -25,31 +25,50 @@ import urllib.request
 _CACHE: dict[str, int | None] = {}
 
 # 各家给窗口用的字段名（都见过，不收白不收）
-_FIELDS = ("context_window", "context_length", "max_context_tokens",
-           "max_input_tokens", "max_model_len")
+_TOTAL_FIELDS = ("context_window", "context_length", "max_context_length",
+                 "max_context_tokens", "max_model_len")
 
 
-def _pick(item: dict) -> int | None:
-    for f in _FIELDS:
-        v = item.get(f)
-        if isinstance(v, (int, float)) and v > 0:
-            return int(v)
-    # 有些网关把它塞在嵌套里：{"limits": {"context": 128000}}
-    lim = item.get("limits") or item.get("capabilities") or {}
-    if isinstance(lim, dict):
-        for f in _FIELDS + ("context", "window", "max_tokens"):
-            v = lim.get(f)
-            if isinstance(v, (int, float)) and v > 0:
-                return int(v)
+def _positive_int(v) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    n = int(v)
+    return n if 0 < n <= 2**53 - 1 else None
+
+
+def _pick(item: dict, *, allow_input_hint: bool = True) -> int | None:
+    fields = _TOTAL_FIELDS + ("max_input_tokens",) if allow_input_hint else _TOTAL_FIELDS
+    for f in fields:
+        n = _positive_int(item.get(f))
+        if n is not None:
+            return n
+    # 有些网关把它塞在嵌套里：{"limits": {"context": 128000}} 或 {"top_provider": {"context_length": ...}}
+    nested_fields = fields + ("context", "window")
+    if allow_input_hint:
+        nested_fields += ("max_tokens",)
+    for container in ("top_provider", "limits", "capabilities"):
+        lim = item.get(container)
+        if isinstance(lim, dict):
+            for f in nested_fields:
+                n = _positive_int(lim.get(f))
+                if n is not None:
+                    return n
     return None
 
 
+def _matches_model(item: dict, model: str) -> bool:
+    if str(item.get("id") or item.get("name") or "") == str(model):
+        return True
+    aliases = item.get("aliases")
+    return isinstance(aliases, list) and model in aliases
+
+
 def probe_window(base_url: str, api_key: str, model: str,
-                 timeout: float = 20.0) -> int | None:
+                 timeout: float = 20.0, *, allow_input_hint: bool = True) -> int | None:
     """问接口：这个模型的上下文窗口到底多大。拿不到返回 None，永不抛。"""
     if not (base_url and model) or not timeout:
         return None
-    key = "%s|%s" % (base_url.rstrip("/"), model)
+    key = "%s|%s|%s" % (base_url.rstrip("/"), model, allow_input_hint)
     if key in _CACHE:
         return _CACHE[key]
     got: int | None = None
@@ -67,8 +86,8 @@ def probe_window(base_url: str, api_key: str, model: str,
         for it in items:
             if not isinstance(it, dict):
                 continue
-            if str(it.get("id") or it.get("name") or "") == str(model):
-                got = _pick(it)
+            if _matches_model(it, model):
+                got = _pick(it, allow_input_hint=allow_input_hint)
                 break
     except Exception:
         got = None
@@ -97,11 +116,16 @@ def probe_output_max(base_url: str, api_key: str, model: str,
         if isinstance(items, dict):
             items = list(items.values())
         for it in items:
-            if isinstance(it, dict) and str(it.get("id") or it.get("name") or "") == str(model):
-                for f in ("max_output_tokens", "max_completion_tokens", "output_tokens"):
-                    v = it.get(f)
-                    if isinstance(v, (int, float)) and v > 0:
-                        got = int(v)
+            if isinstance(it, dict) and _matches_model(it, model):
+                for source in (it, it.get("top_provider"), it.get("limits")):
+                    if not isinstance(source, dict):
+                        continue
+                    for f in ("max_output_tokens", "max_completion_tokens", "outputTokenLimit", "output_tokens"):
+                        n = _positive_int(source.get(f))
+                        if n is not None:
+                            got = n
+                            break
+                    if got is not None:
                         break
                 break
     except Exception:

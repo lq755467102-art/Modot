@@ -94,8 +94,11 @@ class Recovery:
             if self.deadline is None:
                 self.deadline = now + getattr(self.provider, 'recovery_seconds', 60)
             if self.transient_retries >= max(0, self.provider.retries) + network:
-                self.emit('exhausted', errorKind=error.kind, httpStatus=error.status, partial=partial)
-                raise ProviderError('上游暂不可用，自动重连未成功；进度已保留（%s）' % error.kind,
+                detail = getattr(error, 'upstream_detail', '') or ''
+                extra = {'detail': detail} if detail else {}
+                self.emit('exhausted', errorKind=error.kind, httpStatus=error.status, partial=partial, **extra)
+                suffix = f"（{error.kind}：{detail}）" if detail else f"（{error.kind}）"
+                raise ProviderError('上游暂不可用，自动重连未成功；进度已保留' + suffix,
                                     kind='recovery_exhausted', can_fallback=False) from error
         # Use a bounded exponent even for a long offline wait.
         attempt = self.network_retries if wait_online else self.transient_retries
@@ -103,8 +106,10 @@ class Recovery:
                     getattr(error, 'retry_after', 0))
         if self.deadline is not None:
             delay = min(delay, max(0, self.deadline-now))
+        detail = getattr(error, 'upstream_detail', '') or ''
+        extra = {'detail': detail} if detail else {}
         self.emit('waiting', errorKind=error.kind, httpStatus=error.status,
-                  retryAfterSeconds=round(delay, 2), partial=partial)
+                  retryAfterSeconds=round(delay, 2), partial=partial, **extra)
         end = time.monotonic() + delay
         # 退避也持续响应停止和总恢复期限；等完退避不意味着一定还能发下一次请求。
         while True:

@@ -31,7 +31,7 @@ function Branch(props:BranchProps) {
     return <li key={file.path}><button type="button" className="file-row" title={file.path}
       aria-current={!file.directory&&props.active===file.path?'page':undefined} aria-expanded={file.directory?open:undefined}
       onClick={()=>file.directory?props.toggle(file.path):props.onFile(file.path)}>
-      {file.directory?<><span className="tree-chevron" aria-hidden="true">{open?'⌄':'›'}</span><UiIcon name={open?'folder-open':'folder'}/></>:<FileTypeIcon path={file.path}/>}
+      {file.directory?<><span className="tree-chevron" aria-hidden="true"><UiIcon name={open?'chevron-down':'chevron-right'} size="sm"/></span><UiIcon name={open?'folder-open':'folder'} size="md"/></>:<FileTypeIcon path={file.path}/>}
       <span className="tree-name">{file.name}</span>{props.dirty.has(file.path)&&<i className="workroom-dirty-dot" aria-label={t("未保存")}/>}
     </button>{file.directory&&open&&<Directory {...props} path={file.path}/>}</li>;
   })}</ul>;

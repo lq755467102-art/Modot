@@ -11,7 +11,6 @@ const { Driver, wait, sleep } = require("./electron_cdp.cjs");
 const source = path.resolve(__dirname, "..");
 const threads = "/api/v2/conversations/threads";
 const names = { a: "Atlas 甲 · 实测", b: "Atlas 乙 · 无 Git", c: "Atlas 丙 · 纯 Rust" };
-const symbols = { a: "calc.py#atlas_add_alpha", b: "other.py#atlas_beta_only" };
 const selector = "test_atlas_math.AtlasTests.test_add";
 const marker = "ATLAS_NATIVE_CHECK_COMPLETE";
 const stepTitle = "核对加法实际通过";
@@ -64,7 +63,7 @@ function installGuard(file) {
     const route = String(args?.path ?? "");
     const result = await callback(event, args);
     const item = { path: route, status: result?.status };
-    if (/\/atlas(?:-source)?(?:\?|$)/.test(route)) report.atlasRequests.push(item);
+    if (/\/atlas-preview(?:\?|$)/.test(route)) report.atlasRequests.push(item);
     if (/\/evidence\//.test(route)) report.evidenceRequests.push(item);
     if (report.atlasRequests.length || report.evidenceRequests.length) save();
     return result;
@@ -116,8 +115,9 @@ function localProvider(python) {
                                   function:{name, arguments:JSON.stringify(args)}}]}, "tool_calls");
       };
       assert.ok(resource, "No fixture conversation owns the Provider call");
-      if (received.length === 0 && !tools.includes("record_atlas_observation"))
+      if (received.length === 0 && !tools.includes("atlas_annotation_plan"))
         return tool("use_tool_group", {group:"workspace"});
+      assert.ok(!tools.includes("record_atlas_observation"), "The retired Atlas writer must not be in the model packet");
       if (!received.includes("inspect_code"))
         return tool("inspect_code", {resource_id:resource, relative_path:"calc.py"});
       if (!received.includes("write_project_file")) {
@@ -125,16 +125,10 @@ function localProvider(python) {
         return tool("write_project_file", {resource_id:resource, relative_path:"calc.py",
                                          text:corrected, expected_revision:last.revision});
       }
-      if (!received.includes("record_atlas_observation")) {
-        assert.notEqual(last?.ok, false, "The code write must succeed: " + JSON.stringify(last));
-        return tool("record_atlas_observation", {resource_id:resource, step:{
-          id:"atlas-native-ui-check", title:stepTitle, location:"calc.py", symbols:[symbols.a],
-          riskTags:["read_only"], check:{framework:"unittest", selector},
-        }});
-      }
       if (!received.includes("run_project_check")) {
-        assert.ok(last?.ok, "The plan tool must accept the staged symbol");
+        assert.notEqual(last?.ok, false, "The code write must succeed: " + JSON.stringify(last));
         return tool("run_project_check", {resource_id:resource, purpose:"acceptance", await_result:true,
+                                         scope_reason:stepTitle,
                                          argv:[python, "-B", "-m", "unittest", "-v", selector]});
       }
       assert.ok(received.length < 20, "Fixture received unexpected repeated final-answer requests");
@@ -167,7 +161,6 @@ function setupFiles(out, git) {
   runGit("init", "-b", "master");
   runGit("-c", "user.name=Atlas Fixture", "-c", "user.email=atlas@fixture.invalid", "add", ".");
   runGit("-c", "user.name=Atlas Fixture", "-c", "user.email=atlas@fixture.invalid", "commit", "-m", "baseline");
-  runGit("switch", "-c", "agent/atlas-native-ui");
   fs.writeFileSync(path.join(roots.b, "other.py"), "def atlas_beta_only():\n    return 2\n");
   fs.writeFileSync(path.join(roots.c, "main.rs"), "fn main() { println!(\"Only Rust here\"); }\n");
   return {roots, target};
@@ -193,6 +186,7 @@ async function run() {
       MODOT_ATLAS_GUARD:guard,
       HARNESS_DATA:path.join(out, "data"),
       HARNESS_INDEX_DIR:path.join(out, "index"),
+      MODOT_ATLAS_SHARED_CACHE:path.join(out, "shared-cache"),
       HARNESS_TEST_ROOT:out,
       HARNESS_PYTHON:python,
       HARNESS_GIT:git,
@@ -205,7 +199,7 @@ async function run() {
   const js = expression => driver.evaluate(expression);
   const node = selector => "document.querySelector(" + q(selector) + ")";
   const host = node("[data-workroom-atlas]");
-  const viewer = node("[data-workroom-atlas-viewer]");
+  const viewer = node("[data-modot-atlas-preview]");
   const atlas = selector => viewer + "?.shadowRoot?.querySelector(" + q(selector) + ")";
   const button = "[data-workroom-atlas-open]";
   const input = node("#agent-composer");
@@ -235,23 +229,6 @@ async function run() {
     try { report.cases.push({name, passed:true, detail:await operation()}); }
     catch (error) { report.cases.push({name, passed:false, error:error.message}); throw error; }
   }
-  async function measureInspectorTabs() {
-    const tabs = atlas("#atlas-inspector-tabs");
-    await expect(visible(tabs), "Inspect measurable tabs in the embedded Workroom");
-    return js("(()=>{const bar=" + tabs + ";const box=r=>({left:r.left,top:r.top,right:r.right,bottom:r.bottom});" +
-      "const buttons=Array.from(bar.querySelectorAll('[data-inspector-tab]'),button=>{" +
-      "const walker=document.createTreeWalker(button,NodeFilter.SHOW_TEXT);const items=[];" +
-      "let text;while((text=walker.nextNode())){if(!text.textContent.trim()||!text.parentElement.checkVisibility())continue;" +
-      "const range=document.createRange();range.selectNodeContents(text);for(const rect of range.getClientRects())" +
-      "if(rect.width>0&&rect.height>0)items.push({text:text.textContent.trim(),...box(rect)});}" +
-      "return {kind:button.dataset.inspectorTab,bounds:box(button.getBoundingClientRect()),items};});" +
-      "const boxes=buttons.flatMap(button=>button.items);const overlaps=[];" +
-      "for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){" +
-      "const a=boxes[i],b=boxes[j];if(Math.min(a.right,b.right)-Math.max(a.left,b.left)>1&&" +
-      "Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1)overlaps.push([a.text,b.text]);}" +
-      "return {width:bar.getBoundingClientRect().width,buttons,overlaps};})()");
-  }
-
   async function capture(name) {
     const image = await driver.page.call("Page.captureScreenshot", {format:"png",captureBeyondViewport:false});
     fs.writeFileSync(path.join(out, name + ".png"), Buffer.from(image.data, "base64"));
@@ -289,165 +266,129 @@ async function run() {
     await js("(()=>{const control=" + toggle + ";if(control.getAttribute('aria-pressed')!=='true')control.click()})()");
     await expect(visible(host), "Wait for the Workroom Atlas to mount");
   }
-  async function allSymbols() {
-    const control = atlas('[data-graph-mode="all"]');
-    await click(control, "Show all symbols in the measured graph");
+  async function graphOverview(item) {
+    const scope = await api("/api/v2/workroom?conversationId=" + item.thread.id);
+    const query = new URLSearchParams({resourceId:item.resource.id,scopeRevision:scope.scopeRevision,section:"overview"});
+    const page = await api(item.endpoint + "/atlas-preview?" + query);
+    assert.equal(page.nextOffset, null, "Small fixture must fit one page");
+    return JSON.parse(page.chunk);
   }
-  async function hasSymbol(id) {
-    return js(visible(atlas("[data-symbol-id=" + q(id) + "]")));
-  }
-  async function waitSymbol(id) {
-    await expect(visible(atlas("[data-symbol-id=" + q(id) + "]")), "Render the real symbol " + id);
-  }
-  async function activeAtlasText() {
-    return js("Array.from(" + viewer + "?.shadowRoot?.querySelectorAll('main,aside,[role=status],[role=alert]') ?? [])" +
-              ".map(e=>e.innerText).join(' ') + ' ' + (" + host + "?.textContent ?? '')");
+
+  async function searchSymbol(name) {
+    const search = atlas("[data-atlas-search]");
+    await expect(visible(search), "Show graph search");
+    await js("(()=>{const input=" + search + ";input.blur();input.focus();input.value=" + q(name) +
+      ";input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+    const row = "Array.from((" + viewer + ")?.shadowRoot?.querySelectorAll('[data-atlas-search-result]') ?? [])" +
+      ".find(element=>element.querySelector('.av-search-name')?.textContent===" + q(name) + ")";
+    await expect(visible(row), "Find symbol " + name);
+    return row;
   }
 
   try {
     await driver.start();
+    await driver.page.call("Emulation.setFocusEmulationEnabled", {enabled:true});
     await driver.page.call("Emulation.setDeviceMetricsOverride", {width:1440,height:950,deviceScaleFactor:1,mobile:false});
     await js("window.workbench.displayLanguage('zh-CN')");
     const [a, b, c] = await Promise.all(["a", "b", "c"].map(seed));
     provider.setResource(a.resource.id);
     await driver.page.call("Page.reload");
     await showChat(a);
-
     await check("Actual L0 repairs fixture and runs one named acceptance check", async () => {
-      await api(a.endpoint + "/send", {text:"修正 calc.py 的加法，用指定的 unittest 单项验证，并记录一条图谱业务步骤。"});
+      await api(a.endpoint + "/send", {text:"修正 calc.py 的加法，并用指定的 unittest 单项验证。"});
       await expect("(" + node("#feed") + "?.textContent.includes(" + q(marker) + ") || " +
         node("#feed") + "?.textContent.includes('1 处改动已写回项目'))", "Wait for the local fixture turn", 75000);
       await wait(async () => !(await api(threads)).threads.find(item => item.id === a.thread.id)?.runtime?.active, 90000);
       assert.deepEqual(provider.problems, []);
       assert.equal(fs.readFileSync(target, "utf8"), corrected);
-      const viewScope = await api("/api/v2/workroom?conversationId=" + a.thread.id);
-      assert.ok(viewScope.scopeRevision);
-      const query = new URLSearchParams({resourceId:a.resource.id,scopeRevision:viewScope.scopeRevision,
-                                         scope:"workspace"});
-      const page = await api(a.endpoint + "/atlas?" + query);
-      assert.equal(page.nextOffset, null, "Fixture should fit one page");
-      const view = JSON.parse(page.chunk);
-      const step = view.frames[0].document.behaviorPlane.steps.find(step => step.title === stepTitle);
-      assert.equal(step?.status, "verified", JSON.stringify(view.frames[0].document.behaviorPlane));
-      assert.equal(step.receipt.provenance, "run_receipt");
-      return {stepId:step.id, receipt:step.receipt.evidenceRef, sourceWritten:true};
+      assert.ok(provider.received.includes("run_project_check"));
+      return {sourceWritten:true, providerCheckCalled:true};
     });
 
     const draftA = "甲会话未发送草稿";
     const draftB = "乙会话独立草稿";
     await driver.type(draftA);
     await expect(input + "?.value===" + q(draftA), "Save unsent chat draft A");
-    await check("A → B → A isolates graph symbols and restores both chat drafts", async () => {
+    await check("A → B → A opens each worktree symbol and keeps both drafts", async () => {
       await showAtlas();
-      await allSymbols();
-      await waitSymbol(symbols.a);
-      assert.ok(!(await hasSymbol(symbols.b)));
+      const alpha = await searchSymbol("atlas_add_alpha");
+      assert.match(await js("(" + alpha + ").textContent"), /calc\.py:3/);
       await showChat(b);
       await expect(input + "?.value===''", "New conversation starts with no inherited draft");
       await driver.type(draftB);
       await showAtlas();
-      await allSymbols();
-      await waitSymbol(symbols.b);
-      assert.ok(!(await hasSymbol(symbols.a)));
+      const beta = await searchSymbol("atlas_beta_only");
+      assert.match(await js("(" + beta + ").textContent"), /other\.py:1/);
       await showChat(a);
       await expect(input + "?.value===" + q(draftA), "Restore draft A");
       await showAtlas();
-      await allSymbols();
-      await waitSymbol(symbols.a);
-      assert.ok(!(await hasSymbol(symbols.b)));
+      await searchSymbol("atlas_add_alpha");
       await showChat(b);
       await expect(input + "?.value===" + q(draftB), "Restore draft B");
       await showChat(a);
-      await showAtlas();
-      await allSymbols();
-      await waitSymbol(symbols.a);
       return [a.thread.id,b.thread.id,a.thread.id];
     });
 
     await check("An actual graph symbol opens the exact file and line", async () => {
-      report.inspectorTabs = await measureInspectorTabs();
-      assert.deepEqual(report.inspectorTabs.buttons.map(button=>button.kind), ["detail","knowledge","alerts"]);
-      assert.deepEqual(report.inspectorTabs.overlaps, [], "Inspector labels and counts must not overlap");
-      await capture("verified-workroom-atlas");
-      await click(atlas("[data-symbol-id=" + q(symbols.a) + "]"), "Select measured alpha symbol");
-      if (!(await js(visible(node(".workroom-text-editor .cm-content"))))) {
-        await click(atlas('[data-atlas-action="source"]'), "Open source from the inspector");
-      }
-      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_add_alpha') && " +
-        node(".workroom-cursor") + "?.textContent.includes('行 3')", "Open calc.py and jump to line 3");
+      await showAtlas();
+      await click(await searchSymbol("atlas_add_alpha"), "Open the measured symbol");
+      await click(atlas('[data-atlas-code-tab="source"]'), "Show the measured symbol's source");
+      await click(atlas("[data-atlas-preview-open-source]"), "Open the symbol in the workroom");
+      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_add_alpha') && (" + cm +
+        ")?.state.doc.lineAt((" + cm + ").state.selection.main.head).number===3", "Open calc.py and jump to line 3");
+      await capture("atlas-workroom-source");
       return {file:"calc.py", line:3};
     });
 
-    await check("A business step opens its original check evidence and task diff", async () => {
+    await check("The new graph directly opens the check evidence preserved for this run", async () => {
       await showAtlas();
-      const step = atlas('[data-step-id="atlas-native-ui-check"]');
-      await click(step, "Select the business step verified by the local check");
-      await click(atlas('[data-atlas-action="receipt"]'), "Open its actual check receipt");
-      await expect(visible(node(".evidence-inspector")), "Open the existing evidence inspector");
-      const receipt = node(".evidence-inspector");
-      await expect(receipt + "?.textContent.includes(" + q("test_add (" + selector + ") ... ok") + ") && " +
-                   receipt + "?.textContent.includes('Ran 1 test')", "Read the original controlled unittest log");
+      await click(node("[data-atlas-preview-checks]"), "List check receipts in the canvas");
+      const run = node("[data-atlas-preview-check-run]");
+      await expect(visible(run), "The completed task is present");
+      const evidenceButton = node("[data-atlas-preview-check-receipt]");
+      await click(evidenceButton, "Open the original check receipt");
+      const evidence = node(".evidence-inspector");
+      await expect(visible(evidence) + " && " + evidence + "?.textContent.includes(" +
+        q("test_add (" + selector + ") ... ok") + ") && " + evidence +
+        "?.textContent.includes('Ran 1 test')", "Read the actual unittest receipt");
       await capture("atlas-check-receipt");
-      await click(node(".evidence-inspector header button"), "Close the receipt inspector");
-      await showAtlas();
-      const range = node("[data-atlas-scope]");
-      await expect(visible(range), "Task scope selector");
-      await js("(()=>{const e=" + range + ";e.value='task';e.dispatchEvent(new Event('change',{bubbles:true}));})()");
-      await allSymbols();
-      const coverage = node('[data-atlas-coverage="explicit-targets"]');
-      await expect(visible(coverage) + " && " + coverage + "?.textContent.includes('完整工程基线不可用')",
-                   "A staged write shows exact partial coverage");
-      await click(step, "Select the corresponding task step");
-      await click(atlas("[data-focus-symbol=" + q(symbols.a) + "]"), "Select a changed symbol in its step detail");
-      await click(atlas('[data-atlas-action="diff"]'), "Open the retained task diff");
-      await expect(visible(node(".code-review-drawer")), "Open the existing cumulative change review");
-      const review = node(".code-review-drawer");
-      await expect(review + "?.textContent.includes('calc.py') && " + review + "?.textContent.includes('return a - b')" +
-                   " && " + review + "?.textContent.includes('return a + b')", "Open both retained versions of calc.py");
-      await capture("atlas-task-diff");
-      await click(node('.workroom-atlas-return,.code-review-drawer [aria-label="收起代码审查"]'), "Return to the graph");
-      return {check:selector,diff:"calc.py"};
+      return {check:selector, runId:await js(run + "?.getAttribute('data-atlas-preview-check-run')")};
     });
 
-    await check("The recent-run timeline selects that conversation's retained version", async () => {
+    await check("The canvas fits its host, supports both themes and opens the actual master diff", async () => {
+      await showChat(a);
       await showAtlas();
-      const timeline = node("[data-atlas-history-run]");
-      await click(timeline, "Open the completed run from the native history strip");
-      await expect(node("[data-atlas-scope]") + "?.value==='run' && " + timeline + "?.getAttribute('aria-pressed')==='true'",
-                   "Recent run owns the visible graph");
-      await expect(atlas("#atlas-timeline") + "?.textContent.includes('本次运行')", "Show the versioned run frame");
-      const selected = await js(timeline + ".getAttribute('data-atlas-history-run')");
-      assert.match(selected, /^[a-f0-9]{32}$/);
-      return {runId:selected};
+      const shell = atlas(".av-shell");
+      await expect(visible(shell) + " && Math.abs(" + shell + ".getBoundingClientRect().height - " +
+        viewer + ".getBoundingClientRect().height) < 2", "Keep the canvas inside its host");
+      const initialTheme = await js(shell + "?.dataset.theme");
+      assert.ok(["light", "dark"].includes(initialTheme));
+      const alternateTheme = initialTheme === "dark" ? "light" : "dark";
+      await driver.page.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-color-scheme",value:alternateTheme}]});
+      await expect("document.documentElement.dataset.theme===" + q(alternateTheme) +
+        " && " + shell + "?.dataset.theme===" + q(alternateTheme), "Follow the alternate application theme");
+      await driver.page.call("Emulation.setEmulatedMedia", {features:[]});
+      await click(atlas("[data-atlas-scope-btn]"), "Open the Atlas scope menu");
+      await click(atlas('[data-atlas-scope-option="master"]'), "Compare the actual checkout against master");
+      await expect(atlas(".av-scope-label") + "?.textContent.toLowerCase().includes('master')", "Load the master view");
+      await click(await searchSymbol("atlas_add_alpha"), "Inspect the changed function");
+      await click(atlas('[data-atlas-code-tab="symbolDiff"]'), "Show its versioned diff");
+      await expect(atlas(".av-inspector") + "?.textContent.includes('return a + b') && " +
+        atlas(".av-inspector") + "?.textContent.includes('return a - b')", "Show both sides of the recorded change");
+      await click(atlas("[data-atlas-scope-btn]"), "Return to the scope menu");
+      await click(atlas('[data-atlas-scope-option="working"]'), "Return to the working tree");
+      await expect(atlas(".av-scope-label") + "?.textContent.includes('工作区')", "Restore the working view");
+      return {themes:["light","dark"], compared:"master"};
     });
 
-    await check("Saving a changed code version flips the real verification to stale", async () => {
-      await showAtlas();
-      const scope = node("[data-atlas-scope]");
-      await js("(()=>{const e=" + scope + ";e.value='workspace';e.dispatchEvent(new Event('change',{bubbles:true}));})()");
-      await allSymbols();
-      await click(atlas("[data-symbol-id=" + q(symbols.a) + "]"), "Return to the live source for editing");
-      await expect(visible(node(".workroom-text-editor .cm-content")), "Live workroom editor is visible");
-      await js("(()=>{const editor=" + cm + ";const sourceText=editor.state.doc.toString();" +
-        "const at=sourceText.indexOf('return a + b');editor.dispatch({changes:{from:at,to:at+'return a + b'.length," +
-        "insert:'return a + b + 0'}})})()");
-      await click(node(".workroom-save"), "Save edit via workroom toolbar");
-      await wait(() => fs.readFileSync(target, "utf8").includes("return a + b + 0"), 20000);
-      await showAtlas();
-      const step = atlas('[data-step-id="atlas-native-ui-check"]');
-      await expect(step + "?.getAttribute('data-alert-level')==='stale' || " +
-                   step + "?.textContent.includes('待复验')", "Render the stale badge for the changed snapshot");
-      await capture("stale-workroom-atlas");
-      return {previous:"verified", current:"stale"};
-    });
-
-    await check("Folders without Git and projects without supported source show the right notices", async () => {
-      await showChat(b); await showAtlas(); await allSymbols(); await waitSymbol(symbols.b);
-      await wait(async () => (await activeAtlasText()).includes("首次打开图谱"), 10000);
-      await showChat(c); await showAtlas();
-      await wait(async () => (await activeAtlasText()).includes("没有可分析的 Python、TypeScript 或 JavaScript 源码"), 10000);
-      assert.ok(!(await hasSymbol(symbols.a)));
-      assert.ok(!(await hasSymbol(symbols.b)));
+    await check("Folders without Git and folders without supported sources return the right overview", async () => {
+      await showChat(b);
+      const bGraph = await graphOverview(b);
+      assert.equal(bGraph.hasGit, false);
+      assert.deepEqual(bGraph.overview.files.map(file => file.path), ["other.py"]);
+      await showChat(c);
+      const cGraph = await graphOverview(c);
+      assert.deepEqual(cGraph.overview.files, []);
       return {noGit:true, unsupported:true};
     });
 

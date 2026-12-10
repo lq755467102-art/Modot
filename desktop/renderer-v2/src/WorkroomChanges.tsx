@@ -15,6 +15,8 @@ interface WorkroomChangesProps {
   };
   staged: boolean;
   commitMessage: string;
+  canWrite: boolean;
+  prepareRevision: () => Promise<string>;
   hasPreviousPage: boolean;
   onSelectFile: (path: string) => void;
   onNextPage: (after: number, snapshot: string) => void;
@@ -26,7 +28,7 @@ interface WorkroomChangesProps {
 }
 
 export function WorkroomChanges({
-  workspaceId, git, changes, staged, commitMessage, hasPreviousPage,
+  workspaceId, git, changes, staged, commitMessage, canWrite, prepareRevision, hasPreviousPage,
   onSelectFile, onNextPage, onRefresh, onStagedChange, onCommitMessageChange, onGitAction, onError,
 }: WorkroomChangesProps) {
   const { t } = useUiLanguage();
@@ -55,7 +57,7 @@ export function WorkroomChanges({
               <button onClick={() => onSelectFile(f.path)}>
                 <b>{f.status}</b> {f.path}
               </button>
-              {git.revision && <><button
+              {canWrite && <><button
                 title="暂存此文件"
                 onClick={() => onGitAction("stage", [f.path])}
               >
@@ -71,7 +73,7 @@ export function WorkroomChanges({
           ))}
           {hasPreviousPage && <button onClick={onRefresh}>{t("从开头刷新")}</button>}
           {changes.data?.nextOffset != null && <button onClick={() => onNextPage(changes.data!.nextOffset!, changes.data!.snapshot)}>{t("下一批变更")}</button>}
-          {git.revision ? <>
+          {canWrite ? <>
             <input
               aria-label="提交说明"
               placeholder="提交说明"
@@ -99,6 +101,7 @@ export function WorkroomChanges({
               key={workspaceId}
               workspaceId={workspaceId}
               git={git}
+              prepareRevision={prepareRevision}
               onError={onError}
             />
             <button

@@ -1,11 +1,18 @@
-/* The app shell and the conversation dock use the same desktop font stack. */
+/* Unified desktop typography — Inter Variable (Latin/numerals) + Noto Sans SC Variable (CJK). */
 :root {
-  --harness-ui-font: -apple-system-body, ui-sans-serif, -apple-system, system-ui, "Segoe UI", "Helvetica", "Apple Color Emoji", "Arial", sans-serif, "Segoe UI Emoji", "Segoe UI Symbol";
-  font-size: 14px;
+  --harness-ui-font: var(--font-sans);
+  font-size: var(--text-md);
 }
 body, .legacy-conversation, .application-shell {
-  font-family: var(--harness-ui-font);
+  font-family: var(--font-sans);
   font-synthesis: none;
+  font-feature-settings: "cv11", "ss01";
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
 }
-body { font-size: 14px; }
+body { font-size: var(--text-md); }
 button, input, select, textarea { font-family: inherit; }
+code, pre, kbd, samp {
+  font-family: var(--font-mono);
+  font-feature-settings: normal;
+}

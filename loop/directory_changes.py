@@ -52,15 +52,19 @@ def changes(path, cursor=None):
     return _observe(path, cursor, source_only=False)
 
 
+def change_events(path, cursor=None):
+    return _observe(path, cursor, source_only=False, with_actions=True)
+
+
 def source_generation(path, *, projection=None):
     """Observe source changes, optionally within a verified ordinary-folder view."""
     return _observe(path, None, source_only=True, projection=projection)[0]
 
 
-def _observe(path, cursor, *, source_only, projection=None):
+def _observe(path, cursor, *, source_only, projection=None, with_actions=False):
     if os.name != 'nt' or Path(path).drive.startswith('\\\\'):
         return None, None
-    return _owner.submit(_changes, path, cursor, source_only, projection).result()
+    return _owner.submit(_changes, path, cursor, source_only, projection, with_actions).result()
 
 
 def _visible_change(entries, since, previous, excluded):
@@ -99,7 +103,7 @@ def _projected_generation(w, scope, excluded):
     return w['serial'], version
 
 
-def _changes(path, cursor, source_only, projection):
+def _changes(path, cursor, source_only, projection, with_actions=False):
     global _serial
     k = _kernel()
     root = Path(path).resolve(strict=True)
@@ -159,6 +163,8 @@ def _changes(path, cursor, source_only, projection):
         return (w['serial'], w['source_sequence']), None
     current = (w['serial'], w['sequence'])
     valid = cursor and cursor[0] == w['serial'] and w['floor'] <= cursor[1] <= w['sequence']
+    if with_actions:
+        return current, (tuple((name, action) for sequence, name, action in w['entries'] if sequence > cursor[1]) if valid else None)
     return current, ({name for sequence, name, _ in w['entries'] if sequence > cursor[1]} if valid else None)
 
 

@@ -134,7 +134,8 @@ def config_paths(raw, exe, ws):
     """Include every observed origin and include target, including inactive/missing includes."""
     home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home())
     prefix = Path(exe).resolve().parent.parent
-    paths = {home / ".gitconfig", Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git/config",
+    xdg_git = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    paths = {home / ".gitconfig", xdg_git / "config", xdg_git / "ignore",
              Path('/etc/gitconfig'), prefix / "etc/gitconfig", prefix / "mingw64/etc/gitconfig",
              Path(os.environ.get("PROGRAMDATA", "C:/ProgramData")) / "Git/config"}
     for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):

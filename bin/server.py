@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -220,6 +221,37 @@ POLICY_CN = {"readonly": "只读", "workspace": "工作目录内", "trusted": "�
 # 每个被这个服务启动的会话 → Popen。**只用来判断"还在不在跑"和"要不要回收"**，
 # 不存任务内容、不存进度 —— 那些都在文件里。
 PROCS: dict[str, subprocess.Popen] = {}
+_ATLAS_WRITEBACK_JOBS: set[tuple[str, int]] = set()
+_ATLAS_WRITEBACK_LOCK = threading.Lock()
+
+
+def _schedule_atlas_writeback(directory, process):
+    run = RT.read(directory)
+    if run.get("pid") != process.pid or run.get("phase") != "finished" or not run.get("run_id"):
+        return
+    job = directory.name, process.pid
+    with _ATLAS_WRITEBACK_LOCK:
+        if job in _ATLAS_WRITEBACK_JOBS:
+            return
+        _ATLAS_WRITEBACK_JOBS.add(job)
+
+    def dispatch():
+        try:
+            from loop.native_atlas import sidecar_after_writeback
+
+            sidecar_after_writeback(directory, run["run_id"])
+        except Exception as error:
+            logging.getLogger(__name__).warning("Atlas writeback dispatch failed (%s)", type(error).__name__)
+        finally:
+            with _ATLAS_WRITEBACK_LOCK:
+                _ATLAS_WRITEBACK_JOBS.discard(job)
+
+    try:
+        threading.Thread(target=dispatch, daemon=True, name="atlas-writeback").start()
+    except RuntimeError as error:
+        with _ATLAS_WRITEBACK_LOCK:
+            _ATLAS_WRITEBACK_JOBS.discard(job)
+        logging.getLogger(__name__).warning("Atlas writeback dispatch failed (%s)", type(error).__name__)
 
 
 class WorkbenchHTTPServer(ThreadingHTTPServer):
@@ -244,6 +276,7 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             for ident, process in list(PROCS.items()):
                 if process.poll() is not None:
                     agent_gateway.retire(ident, pid=process.pid)
+                    _schedule_atlas_writeback(RUNS / ident, process)
                     del PROCS[ident]
                     conversation_record.schedule(RUNS / ident)
         finally:
@@ -1074,6 +1107,8 @@ def _spawn_conversation(d, args, policy, launch_intent):
     from loop import agent_gateway
     from loop.process_log import spawn
 
+    if (previous := PROCS.get(d.name)) is not None and previous.poll() is not None:
+        _schedule_atlas_writeback(d, previous)
     grant = agent_gateway.environment(d.name)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     env.update(grant)
@@ -2623,6 +2658,9 @@ def main(argv=None) -> int:
         print("✗ 端口 %d 已经被别的进程占着 —— 先关掉它，或换个 --port。"
               % a.port, file=sys.stderr)
         return 2
+
+    # 首次开图会并发读取图谱和副核心状态。先在主线程加载两者共用的运行时。
+    from loop import atlas_sidecar  # noqa: F401
 
     POLICY = a.policy or _load_policy() or "workspace"
     # ★ 打包形态第一次启动：把模板/记忆树/配置从程序目录拷到数据目录（只拷缺的）。

@@ -550,7 +550,7 @@ def run(task: str, provider, registry, verify, *,
         system: str = "", max_turns: int = 0, max_same: int = 2,
         allow_danger: bool = False, trace_path: Path | None = None,
         session=None, should_stop=None, resume_msgs=None,
-        on_turn=None, parallel_tools: bool = True, should_stop_step=None,
+        on_turn=None, parallel_tools: bool = True, should_stop_step=None, should_stop_model=None,
         tool_timeout: float | None = None, on_delta=None, on_flush=None, policy=None,
         watch=None, peer=None, inbox=None,
         compact_at: int = 0, compact_cfg: dict | None = None,
@@ -743,8 +743,18 @@ def run(task: str, provider, registry, verify, *,
                 session.save(projectWriteback=writeback_rows, projectWritebackRunId=_run_id,
                              projectWritebackBoundary=dict(status=st, turns=turns, why=why))
                 rec('project_writeback', results=writeback_rows)
+        atlas_rows = []
+        if project_owner:
+            from .atlas_annotations import settle_run_turns
+
+            try:
+                atlas_rows = settle_run_turns(session, _run_id, writeback_rows or [])
+            except (OSError, RuntimeError, ValueError) as error:
+                rec('atlas_turn_settlement', state='failed', cause=type(error).__name__)
         if writeback_rows:
             receipt = project_delivery.receipt_message(writeback_rows)
+            if atlas_rows:
+                receipt += '\n[atlas-turns]\n' + json.dumps(atlas_rows, ensure_ascii=False)
             if recovered_answer is None:
                 final, extra = project_delivery.close_answer(provider, task, final, writeback_rows, receipt,
                     can_request=st == 'success' and turns < _limit,
@@ -762,7 +772,13 @@ def run(task: str, provider, registry, verify, *,
                 last_verify = dict(last_verify or {}, ok=False, writeback='incomplete', reason=reason)
                 if st == 'success':
                     st, why = 'error', reason
-        if review_final or writeback_rows or buffered_final:
+        if atlas_rows and recovered_answer is None:
+            atlas_text = '\n'.join(
+                f'图谱已记录「{row["title"]}」。' if row['state'] == 'recorded'
+                else f'图谱未记录「{row["title"]}」。{row["reason"]}' for row in atlas_rows
+            )
+            final = '\n\n'.join(part for part in (final, atlas_text) if part)
+        if review_final or writeback_rows or buffered_final or atlas_rows:
             def say(text, **fields):
                 if writeback_rows:
                     fields['projectWritebackRunId'] = _run_id
@@ -971,9 +987,10 @@ def run(task: str, provider, registry, verify, *,
     #   并发天然隔离 —— 线程池里的每个 worker 只认自己这一次调用。
     from . import tools as _TOOLS
 
-    # 轮次边界与执行步内部是两种停止语义。默认仍完全相同；只有步边界插话
-    # 会分别传值，避免插话把当前模型调用或工具切断。
+    # 轮次边界、模型调用与工具执行是三种停止语义：默认完全相同；
+    # 步边界插话不截断工具与模型；「立即打断重审」可立即截断模型思考/流式，但仍不截断正在执行的工具。
     _stop_step = should_stop_step if should_stop_step is not None else should_stop
+    _stop_model = should_stop_model if should_stop_model is not None else _stop_step
     import threading as _threading
     _tool_cancel = _threading.Event()
     closed_verification = None
@@ -987,7 +1004,7 @@ def run(task: str, provider, registry, verify, *,
         return bool(role_coordinator and role_coordinator.handoff_due(repairing=repairing, lead=lead))
 
     def stop_model():
-        return bool((_stop_step and _stop_step()) or handoff_due() or review and review.timed_out())
+        return bool((_stop_model and _stop_model()) or handoff_due() or review and review.timed_out())
 
     def wait_for_background(turn):
         from . import corrections

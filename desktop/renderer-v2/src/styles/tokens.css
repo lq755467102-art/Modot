@@ -1,0 +1,420 @@
+/* Modot Design System — P0 Foundation Tokens
+ * 3-tier token architecture: Primitives -> Semantic -> Component/Legacy Aliases
+ * Palette: Mauve neutrals + Vibrant Orange accent (#FF7A1A) + Deep Crimson danger (#C2253F)
+ *          + Icon Mint live/success (#14A37F) + Icon Violet info (#7C5CF0)
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Tier 1: Primitives (Light) ─────────────────────────────────────────── */
+  --mauve-1: #fcfbfd;
+  --mauve-2: #f6f5f9;
+  --mauve-3: #efedf4;
+  --mauve-4: #e7e4ee;
+  --mauve-6: #d4cfdf;
+  --mauve-7: #c3bdd0;
+  --mauve-8: #a7a0b6;
+  --mauve-9: #867f96;
+  --mauve-11: #5b5568;
+  --mauve-12: #1c1a22;
+
+  /* Vibrant Orange accent (zero collision with Deep Crimson danger) */
+  --orange-3: #fff2e8;
+  --orange-4: #ffe4cf;
+  --orange-6: #ffbf8f;
+  --orange-9: #ff7a1a;
+  --orange-10: #e8660c;
+  --orange-11: #c24e00;
+
+  /* Icon Mint (success / live / running) */
+  --mint-3: #e7f8f3;
+  --mint-6: #9be0cc;
+  --mint-9: #14a37f;
+  --mint-11: #0c7459;
+
+  /* Deep Crimson (danger / destructive — distinct from vibrant orange) */
+  --crimson-3: #fdecef;
+  --crimson-6: #f2b4bf;
+  --crimson-9: #c2253f;
+  --crimson-11: #9e1b32;
+
+  /* Golden Amber (warning / attention) */
+  --amber-3: #fef8e6;
+  --amber-6: #efd588;
+  --amber-9: #b88200;
+  --amber-11: #8a6100;
+
+  /* Icon Lavender Violet (info / secondary brand) */
+  --violet-3: #f3f0fe;
+  --violet-6: #cfc2fc;
+  --violet-9: #7c5cf0;
+  --violet-11: #5b3fd0;
+
+  /* Typography */
+  --font-sans: "Inter Variable", "Noto Sans SC Variable", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "Sarasa Mono SC", Consolas, ui-monospace, monospace;
+
+  /* Type scale (7 strict tiers) */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --code-size: var(--app-code-size, 12px);
+
+  /* Spacing (4px grid) */
+  --space-0_5: 2px;
+  --space-1: 4px;
+  --space-1_5: 6px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Border radius (5 core tiers + 0) */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 999px;
+
+  /* Elevation shadows (hue-tinted, two-layer) */
+  --shadow-xs: 0 1px 2px rgb(28 26 34 / 0.05);
+  --shadow-sm: 0 1px 3px rgb(28 26 34 / 0.07), 0 1px 2px rgb(28 26 34 / 0.04);
+  --shadow-md: 0 4px 14px rgb(28 26 34 / 0.08), 0 2px 4px rgb(28 26 34 / 0.04);
+  --shadow-lg: 0 14px 36px rgb(28 26 34 / 0.13), 0 4px 12px rgb(28 26 34 / 0.06);
+
+  /* Motion */
+  --dur-instant: 80ms;
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 240ms;
+  --dur-deliberate: 320ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --ease-exit: cubic-bezier(0.3, 0, 0.8, 0.15);
+  --ease-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+
+  /* Z-index scale */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-dropdown: 100;
+  --z-overlay: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+  --z-tooltip: 500;
+
+  /* Density defaults (comfortable) */
+  --control-h-sm: 24px;
+  --control-h-md: 28px;
+  --control-h-lg: 32px;
+  --row-pad-y: 6px;
+  --card-pad: 14px;
+
+  /* ── Tier 2: Semantic Tokens (Light) ────────────────────────────────────── */
+  --bg-canvas: var(--mauve-1);
+  --bg-sidebar: var(--mauve-2);
+  --bg-rail: var(--mauve-3);
+  --bg-surface: #ffffff;
+  --bg-surface-raised: #ffffff;
+  --bg-hover: var(--mauve-3);
+  --bg-active: var(--mauve-4);
+  --bg-selected: var(--orange-3);
+  --bg-selected-hover: var(--orange-4);
+  --bg-code: var(--mauve-2);
+  --bg-backdrop: rgb(28 26 34 / 0.36);
+
+  --fg-default: var(--mauve-12);
+  --fg-secondary: var(--mauve-11);
+  --fg-muted: var(--mauve-11);
+  --fg-subtle: var(--mauve-9);
+  --fg-on-accent: #ffffff;
+
+  --border-hairline: color-mix(in srgb, var(--mauve-12) 9%, transparent);
+  --border-control: var(--mauve-7);
+  --border-strong: var(--mauve-8);
+
+  --accent: var(--orange-9);
+  --accent-solid: var(--orange-10);
+  --accent-hover: var(--orange-10);
+  --accent-subtle: var(--orange-3);
+  --accent-subtle-hover: var(--orange-4);
+  --accent-border: var(--orange-6);
+  --accent-text: var(--orange-11);
+  --focus-ring: color-mix(in srgb, var(--orange-9) 45%, transparent);
+
+  --success: var(--mint-9);
+  --success-subtle: var(--mint-3);
+  --success-text: var(--mint-11);
+  --success-border: var(--mint-6);
+
+  --danger: var(--crimson-9);
+  --danger-subtle: var(--crimson-3);
+  --danger-text: var(--crimson-11);
+  --danger-border: var(--crimson-6);
+
+  --warning: var(--amber-9);
+  --warning-subtle: var(--amber-3);
+  --warning-text: var(--amber-11);
+  --warning-border: var(--amber-6);
+
+  --info: var(--violet-9);
+  --info-subtle: var(--violet-3);
+  --info-text: var(--violet-11);
+  --info-border: var(--violet-6);
+
+  /* Category chart palette (storage / visualization) */
+  --cat-1: var(--orange-9);
+  --cat-2: var(--violet-9);
+  --cat-3: var(--mint-9);
+  --cat-4: var(--amber-9);
+  --cat-5: var(--crimson-9);
+  --cat-6: var(--mauve-9);
+
+  /* ── Tier 3: Component & Legacy Compatibility Aliases ───────────────────── */
+  --app-bg: var(--bg-canvas);
+  --app-sidebar: var(--bg-sidebar);
+  --app-panel: var(--bg-surface);
+  --app-hover: var(--bg-hover);
+  --app-selected: var(--bg-selected);
+  --app-line: var(--border-control);
+  --app-divider: var(--border-hairline);
+  --app-ink: var(--fg-default);
+  --app-muted: var(--fg-muted);
+  --app-accent: var(--accent-text);
+  --app-accent-solid: var(--accent-solid);
+  --app-danger: var(--danger-text);
+  --app-success: var(--success-text);
+  --app-warning: var(--warning-text);
+  --app-code-bg: var(--bg-code);
+  --app-scroll-thumb: var(--mauve-8);
+  --app-scroll-track: transparent;
+
+  --app-control-radius: var(--radius-md);
+  --app-card-radius: var(--radius-lg);
+  --app-popover-radius: var(--radius-xl);
+  --app-pill-radius: var(--radius-full);
+
+  --motion-hover: var(--dur-fast);
+  --motion-enter: var(--dur-base);
+  --motion-layout: var(--dur-deliberate);
+
+  /* Legacy helper aliases mapped cleanly to semantic tokens */
+  --dark-page: var(--bg-canvas);
+  --dark-panel: var(--bg-surface);
+  --dark-raised: var(--bg-sidebar);
+  --dark-hover: var(--bg-hover);
+  --dark-selected: var(--bg-selected);
+  --dark-highlight: var(--bg-selected-hover);
+  --dark-text: var(--fg-default);
+  --dark-muted: var(--fg-muted);
+  --dark-line: var(--border-control);
+  --dark-line-strong: var(--border-strong);
+  --dark-accent: var(--accent-text);
+  --dark-warning-bg: var(--warning-subtle);
+  --dark-warning: var(--warning-text);
+  --dark-danger: var(--danger-text);
+
+  /* Legacy shadow & radius aliases */
+  --sh-1: var(--shadow-xs);
+  --sh-2: var(--shadow-md);
+  --sh-3: var(--shadow-lg);
+  --r-s: var(--radius-sm);
+  --r-m: var(--radius-md);
+  --r-l: var(--radius-lg);
+  --ease: var(--ease-standard);
+
+  /* Native form controls inherit vibrant orange */
+  accent-color: var(--accent);
+}
+
+/* ── Dark Theme (Deep Midnight Mauve — echoing Modot icon base) ───────────── */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --mauve-1: #111117;
+  --mauve-2: #16161f;
+  --mauve-3: #1d1d28;
+  --mauve-4: #242432;
+  --mauve-6: #333246;
+  --mauve-7: #424159;
+  --mauve-8: #585673;
+  --mauve-9: #767491;
+  --mauve-11: #b4b1c7;
+  --mauve-12: #eeedf5;
+
+  --orange-3: #2d1c12;
+  --orange-4: #3c2416;
+  --orange-6: #7a421d;
+  --orange-9: #ff7a1a;
+  --orange-10: #ff8f3d;
+  --orange-11: #ff9c52;
+
+  --mint-3: #112a24;
+  --mint-6: #1e5446;
+  --mint-9: #4be3bd;
+  --mint-11: #6ef0cf;
+
+  --crimson-3: #31151d;
+  --crimson-6: #692837;
+  --crimson-9: #e54d66;
+  --crimson-11: #ff8fa0;
+
+  --amber-3: #2b230d;
+  --amber-6: #5c4916;
+  --amber-9: #eab308;
+  --amber-11: #fcd34d;
+
+  --violet-3: #201a38;
+  --violet-6: #433478;
+  --violet-9: #a78bfa;
+  --violet-11: #c4b5fd;
+
+  --bg-canvas: var(--mauve-1);
+  --bg-sidebar: var(--mauve-2);
+  --bg-rail: #0d0d13;
+  --bg-surface: var(--mauve-3);
+  --bg-surface-raised: var(--mauve-4);
+  --bg-hover: var(--mauve-4);
+  --bg-active: var(--mauve-6);
+  --bg-selected: var(--orange-3);
+  --bg-selected-hover: var(--orange-4);
+  --bg-code: var(--mauve-2);
+  --bg-backdrop: rgb(8 8 14 / 0.62);
+
+  --fg-default: var(--mauve-12);
+  --fg-secondary: var(--mauve-11);
+  --fg-muted: var(--mauve-11);
+  --fg-subtle: var(--mauve-9);
+  --fg-on-accent: #ffffff;
+
+  --border-hairline: color-mix(in srgb, var(--mauve-12) 9%, transparent);
+  --border-control: var(--mauve-7);
+  --border-strong: var(--mauve-8);
+
+  --accent: var(--orange-9);
+  --accent-solid: var(--orange-9);
+  --accent-hover: var(--orange-10);
+  --accent-subtle: var(--orange-3);
+  --accent-subtle-hover: var(--orange-4);
+  --accent-border: var(--orange-6);
+  --accent-text: var(--orange-11);
+  --focus-ring: color-mix(in srgb, var(--orange-9) 55%, transparent);
+
+  /* Dark elevation combines subtle shadow with top-edge inner highlight */
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --shadow-sm: 0 2px 6px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --shadow-md: 0 6px 20px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.07);
+  --shadow-lg: 0 18px 46px rgb(0 0 0 / 0.64), inset 0 1px 0 rgb(255 255 255 / 0.08);
+
+  --app-scroll-thumb: var(--mauve-7);
+}
+
+/* ── High Contrast Theme (WCAG AAA derived from semantic layer) ───────────── */
+:root[data-theme="contrast"] {
+  color-scheme: dark;
+
+  --mauve-1: #000000;
+  --mauve-2: #0a0a0e;
+  --mauve-3: #14141a;
+  --mauve-4: #24242e;
+  --mauve-6: #8e8ea3;
+  --mauve-7: #b4b4c9;
+  --mauve-8: #ffffff;
+  --mauve-9: #dcdce8;
+  --mauve-11: #f0f0f8;
+  --mauve-12: #ffffff;
+
+  --orange-3: #3d1d00;
+  --orange-4: #542800;
+  --orange-6: #ffaa5e;
+  --orange-9: #ff8f3d;
+  --orange-10: #ffaa5e;
+  --orange-11: #ffc085;
+
+  --mint-3: #112a24;
+  --mint-6: #6ef0cf;
+  --mint-9: #6ef0cf;
+  --mint-11: #6ef0cf;
+
+  --crimson-3: #31151d;
+  --crimson-6: #ff8fa0;
+  --crimson-9: #ff8fa0;
+  --crimson-11: #ff8fa0;
+
+  --amber-3: #2b230d;
+  --amber-6: #fcd34d;
+  --amber-9: #fcd34d;
+  --amber-11: #fcd34d;
+
+  --violet-3: #201a38;
+  --violet-6: #c4b5fd;
+  --violet-9: #c4b5fd;
+  --violet-11: #c4b5fd;
+
+  --bg-canvas: #000000;
+  --bg-sidebar: var(--mauve-2);
+  --bg-rail: #000000;
+  --bg-surface: var(--mauve-3);
+  --bg-surface-raised: var(--mauve-4);
+  --bg-hover: var(--mauve-4);
+  --bg-active: var(--mauve-4);
+  --bg-selected: var(--orange-3);
+  --bg-selected-hover: var(--orange-4);
+  --bg-code: var(--mauve-2);
+  --bg-backdrop: rgb(0 0 0 / 0.8);
+
+  --fg-default: #ffffff;
+  --fg-secondary: var(--mauve-11);
+  --fg-muted: var(--mauve-11);
+  --fg-subtle: var(--mauve-9);
+  --fg-on-accent: #000000;
+
+  --border-hairline: var(--mauve-6);
+  --border-control: var(--mauve-7);
+  --border-strong: #ffffff;
+
+  --accent: var(--orange-9);
+  --accent-solid: var(--orange-9);
+  --accent-hover: var(--orange-10);
+  --accent-subtle: var(--orange-3);
+  --accent-subtle-hover: var(--orange-4);
+  --accent-border: var(--orange-6);
+  --accent-text: var(--orange-11);
+  --focus-ring: var(--orange-11);
+
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+
+  --app-scroll-thumb: #ffffff;
+  --app-scroll-track: #000000;
+}
+
+/* ── Density Toggle (Compact Mode) ────────────────────────────────────────── */
+:root[data-density="compact"] {
+  --control-h-sm: 22px;
+  --control-h-md: 24px;
+  --control-h-lg: 28px;
+  --row-pad-y: 4px;
+  --card-pad: 10px;
+}
+
+/* ── Global Reduced Motion Safeguard ──────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0ms;
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+    --dur-slow: 0ms;
+    --dur-deliberate: 0ms;
+  }
+}

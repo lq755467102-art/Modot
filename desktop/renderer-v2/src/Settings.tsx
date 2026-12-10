@@ -18,6 +18,7 @@ import {PermissionReview} from './PermissionReview';
 import type {ExecutionConfig, VisionCorePreset} from "./generated";
 import {LocalStorageSettings} from "./LocalStorageSettings";
 import {UiIcon} from "./UiIcon";
+import {ModelBrandIcon} from "./ModelBrandIcon";
 import {WorkFolderSettings} from './NewFolderProject';
 import {InterfaceZoomControl,type InterfaceZoom} from './InterfaceZoom';
 
@@ -43,6 +44,7 @@ const options = [
   ["general","close-window","关闭窗口时","退出 后台 托盘 保留"],
   ["general","work-folders","工作总目录","文件夹 项目 会话 路径 保存 工作文件"],
   ["appearance","theme","主题","深色 浅色 颜色 跟随系统 高对比度 dark light"],
+  ["appearance","density","紧凑密度","密度 紧凑 舒适 间距 compact density"],
   ["appearance","zoom","界面缩放","比例 120% 放大 缩小 scale"],
   ["appearance","font","界面字号","字体 大小 font"],
   ["appearance","code","代码字号","终端 差异 字体 font"],
@@ -347,12 +349,16 @@ export function Settings({
       <p className="settings-intro">{t("统一调整对话、设置、代码审查和终端的外观。")}</p>
       <div className="settings-card">
         <label className="settings-line" data-setting-item="theme" data-highlight={highlight("theme")}>{t("主题")}<select aria-label={t("主题")} value={preferences.theme} onChange={e=>onChange({...preferences,theme:e.target.value as Preferences["theme"]})}><option value="light">{t("浅色")}</option><option value="dark">{t("深色")}</option><option value="system">{t("跟随系统")}</option><option value="contrast">{t("高对比度")}</option></select></label>
+        <label className="settings-line simple-switch" data-setting-item="density" data-highlight={highlight("density")}>
+          <span className="settings-line-copy"><strong>{t("紧凑密度")}</strong><small>{t("缩小控件与列表行距，在同屏显示更多信息。")}</small></span>
+          <input type="checkbox" role="switch" aria-label={t("紧凑密度")} checked={preferences.compact} onChange={e=>onChange({...preferences,compact:e.target.checked})}/>
+        </label>
         <InterfaceZoomControl zoom={zoom} className="settings-line" settingItem="zoom" highlighted={highlight("zoom")}/>
         <label className="settings-line" data-setting-item="font" data-highlight={highlight("font")}>{t("界面字号")}<span><input type="range" aria-label={t("字号")} min={11} max={22} step={1} value={preferences.fontSize} onChange={e=>onChange({...preferences,fontSize:Number(e.target.value)})}/><output>{preferences.fontSize} px</output></span></label>
         <label className="settings-line" data-setting-item="code" data-highlight={highlight("code")}>{t("代码字号")}<span><input type="range" aria-label={t("代码字号")} min={11} max={22} step={1} value={preferences.codeSize??12} onChange={e=>onChange({...preferences,codeSize:Number(e.target.value)})}/><output>{preferences.codeSize??12} px</output></span></label>
         <div className="settings-line"><code className="settings-code-sample">+ return round(total, 2)</code>
           <button disabled={zoom.pending!==undefined} onClick={()=>{
-            onChange({...preferences,theme:"system",fontSize:14,codeSize:12});
+            onChange({...preferences,theme:"system",fontSize:14,codeSize:12,compact:false});
             if(zoom.setting && zoom.setting.percent!==zoom.setting.defaultPercent) zoom.change(zoom.setting.defaultPercent);
           }}>{t("恢复默认外观")}</button>
         </div>
@@ -428,7 +434,7 @@ export function Settings({
         <datalist id="settings-model-list">{availableModels.map(m=><option key={m} value={m}/>)}</datalist>
         <details><summary>{t("已保存连接")}</summary>
           <button onClick={()=>{if(confirm(t('导入本机已有模型配置？')))write({act:'import_env'});}}>{t("导入已有环境配置")}</button>
-          {(state.data?.profiles||[]).map((p:any)=><div className="saved-model" key={p.id}><strong>{p.name}</strong><small>{p.model}</small><div>
+          {(state.data?.profiles||[]).map((p:any)=><div className="saved-model" key={p.id}><div className="saved-model-head"><ModelBrandIcon model={p.model} name={p.name} baseUrl={p.base_url} providerName={p.provider_name} size="lg"/><div><strong>{p.name}</strong><small>{p.model}</small></div></div><div>
             <button onClick={()=>editProfile(p)}>{t("编辑档案")}</button><button onClick={()=>{if(editProfile(p))void write({act:'probe',id:p.id});}}>{t("读取该端点模型列表")}</button>
             <button onClick={()=>{if(confirm(t('删除此连接？')))write({act:'del',id:p.id});}}>{t("删除档案")}</button></div></div>)}
           <button onClick={()=>state.refetch()}>{t("刷新模型配置")}</button>

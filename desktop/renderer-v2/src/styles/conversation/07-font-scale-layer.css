@@ -1,0 +1,295 @@
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .bennilist,
+.legacy-conversation[data-theme="dark"] .bnsec,
+.legacy-conversation[data-theme="dark"] .bennisub,
+.legacy-conversation[data-theme="dark"] .benniblock,
+.legacy-conversation[data-theme="dark"] .bennihead), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .bennilist,
+.legacy-conversation[data-theme="dark"] .bnsec,
+.legacy-conversation[data-theme="dark"] .bennisub,
+.legacy-conversation[data-theme="dark"] .benniblock,
+.legacy-conversation[data-theme="dark"] .bennihead){color:var(--ink-2)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .bennihead), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .bennihead){color:var(--benni)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg .body code), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg .body code){color:var(--fg-default)}
+/* ── 正在做什么（2026-10-28）：一条**不用点开**就能看见的当前动作。
+   过程卡是折叠的、思考块只写"思考中"，所以"它在读哪个文件、跑哪条命令"
+   得有自己固定的一行。动词加粗主色、对象等宽、意图附在最后。 ── */
+:where(.legacy-conversation):is(.doing), :where(.legacy-conversation) :is(.doing){display:flex;align-items:center;gap:8px;margin:8px 0;padding:8px 12px;
+  background:var(--accent-soft);border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);font-size:var(--text-sm);color:var(--ink-2)}
+:where(.legacy-conversation):is(.doing[hidden]), :where(.legacy-conversation) :is(.doing[hidden]){display:none}
+:where(.legacy-conversation):is(.doing .dudot), :where(.legacy-conversation) :is(.doing .dudot){width:7px;height:7px;border-radius:var(--radius-full);background:var(--accent);
+  flex:0 0 auto;animation:breathe 1.4s ease-in-out infinite}
+:where(.legacy-conversation):is(.doing .doverb), :where(.legacy-conversation) :is(.doing .doverb){font-weight:600;color:var(--accent-ink)}
+:where(.legacy-conversation):is(.doing .doobj), :where(.legacy-conversation) :is(.doing .doobj){font-family:var(--font-mono);font-size:var(--text-sm);color:var(--dim);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:46%}
+:where(.legacy-conversation):is(.doing .dowhy), :where(.legacy-conversation) :is(.doing .dowhy){margin-left:auto;color:var(--faint);font-size:var(--text-xs);max-width:44%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (prefers-reduced-motion:reduce){:where(.legacy-conversation):is(.doing .dudot), :where(.legacy-conversation) :is(.doing .dudot){animation:none}}
+/* 思考流与动作行在暗色下也**以白为基准**（用户 2026-10-28）：
+   这些是"它在想什么、在做什么"的正文，不是辅助说明，不能用灰。 */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .rbody,
+.legacy-conversation[data-theme="dark"] .thinkmini,
+.legacy-conversation[data-theme="dark"] .procrow,
+.legacy-conversation[data-theme="dark"] .procrow .pobj,
+.legacy-conversation[data-theme="dark"] .reasoning .rhead), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .rbody,
+.legacy-conversation[data-theme="dark"] .thinkmini,
+.legacy-conversation[data-theme="dark"] .procrow,
+.legacy-conversation[data-theme="dark"] .procrow .pobj,
+.legacy-conversation[data-theme="dark"] .reasoning .rhead){color:var(--ink-2)}
+/* ── 任务委托页（2026-10-29）── */
+:where(.legacy-conversation):is(.jobpage), :where(.legacy-conversation) :is(.jobpage){flex:1;display:flex;min-height:0;overflow:hidden}
+:where(.legacy-conversation):is(.jobpage[hidden]), :where(.legacy-conversation) :is(.jobpage[hidden]){display:none}
+:where(.legacy-conversation):is(.jlist), :where(.legacy-conversation) :is(.jlist){width:290px;flex:0 0 auto;border-right:1px solid var(--line-soft);
+  overflow:auto;padding:10px;background:var(--panel-2)}
+:where(.legacy-conversation):is(.jmain), :where(.legacy-conversation) :is(.jmain){flex:1;overflow:auto;padding:16px 20px;min-width:0}
+:where(.legacy-conversation):is(.jtabs), :where(.legacy-conversation) :is(.jtabs){display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}
+:where(.legacy-conversation):is(.jtab), :where(.legacy-conversation) :is(.jtab){border:1px solid var(--line-soft);background:var(--panel);color:var(--dim);
+  border-radius:var(--radius-full);padding:2px 10px;font-size:var(--text-xs);cursor:pointer}
+:where(.legacy-conversation):is(.jtab.on), :where(.legacy-conversation) :is(.jtab.on){background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent)}
+:where(.legacy-conversation):is(.jrow), :where(.legacy-conversation) :is(.jrow){padding:9px 10px;border-radius:var(--radius-md);cursor:pointer;border:1px solid transparent}
+:where(.legacy-conversation):is(.jrow:hover), :where(.legacy-conversation) :is(.jrow:hover){background:var(--panel)}
+:where(.legacy-conversation):is(.jrow.on), :where(.legacy-conversation) :is(.jrow.on){background:var(--accent-soft);border-color:var(--line)}
+:where(.legacy-conversation):is(.jtask), :where(.legacy-conversation) :is(.jtask){font-size:var(--text-sm);color:var(--ink-2);line-height:1.5;
+  overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+:where(.legacy-conversation):is(.jmeta), :where(.legacy-conversation) :is(.jmeta){display:flex;gap:8px;align-items:center;margin-top:4px;
+  font-size:var(--text-2xs);color:var(--faint)}
+:where(.legacy-conversation):is(.jcrew), :where(.legacy-conversation) :is(.jcrew){background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius-sm);padding:0 4px}
+:where(.legacy-conversation):is(.jvd.ok), :where(.legacy-conversation) :is(.jvd.ok){color:var(--green)}
+:where(.legacy-conversation):is(.jvd.no), :where(.legacy-conversation) :is(.jvd.no){color:var(--red)}
+:where(.legacy-conversation):is(.jvd.wait), :where(.legacy-conversation) :is(.jvd.wait){color:var(--amber)}
+:where(.legacy-conversation):is(.jhead), :where(.legacy-conversation) :is(.jhead){display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+:where(.legacy-conversation):is(.jpill), :where(.legacy-conversation) :is(.jpill){background:var(--panel-2);border:1px solid var(--line-soft);border-radius:var(--radius-full);
+  padding:1px 9px;font-size:var(--text-xs);color:var(--dim)}
+/* 观察哨争用：它是"提示"不是"判决"，所以只描边 + 换字色，不填底色 ——
+   填了红底会和 verdict 的「没过」抢注意力，而这两件事的分量不一样。 */
+:where(.legacy-conversation):is(.jpill.jwarn), :where(.legacy-conversation) :is(.jpill.jwarn){border-color:var(--red);color:var(--red);background:transparent}
+:where(.legacy-conversation):is(.jcard), :where(.legacy-conversation) :is(.jcard){background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius-md);
+  padding:10px 13px;margin:10px 0;box-shadow:var(--shadow-xs)}
+:where(.legacy-conversation):is(.jcard.verdict.ok), :where(.legacy-conversation) :is(.jcard.verdict.ok){border-left:3px solid var(--green)}
+:where(.legacy-conversation):is(.jcard.verdict.no), :where(.legacy-conversation) :is(.jcard.verdict.no){border-left:3px solid var(--red)}
+:where(.legacy-conversation):is(.jcard.verdict.wait), :where(.legacy-conversation) :is(.jcard.verdict.wait){border-left:3px solid var(--amber)}
+:where(.legacy-conversation):is(.jvh), :where(.legacy-conversation) :is(.jvh){font-weight:650;font-size:var(--text-lg)}
+:where(.legacy-conversation):is(.jvtime), :where(.legacy-conversation) :is(.jvtime){margin-left:10px;font-weight:400;font-size:var(--text-xs);color:var(--faint)}
+:where(.legacy-conversation):is(.jvreason), :where(.legacy-conversation) :is(.jvreason){margin-top:5px;color:var(--ink-2);line-height:1.7}
+:where(.legacy-conversation):is(.jvstop), :where(.legacy-conversation) :is(.jvstop){margin-top:6px;font-size:var(--text-xs);color:var(--dim)}
+:where(.legacy-conversation):is(.jcard.stop), :where(.legacy-conversation) :is(.jcard.stop){border-left:3px solid var(--amber);color:var(--ink-2)}
+:where(.legacy-conversation):is(.jcard.stop b,.jcard.notice b), :where(.legacy-conversation) :is(.jcard.stop b,.jcard.notice b){margin-right:8px;color:var(--dim)}
+:where(.legacy-conversation):is(.jcard.notice), :where(.legacy-conversation) :is(.jcard.notice){border-left:3px solid var(--amber)}
+:where(.legacy-conversation):is(.jtable), :where(.legacy-conversation) :is(.jtable){width:100%;border-collapse:collapse;font-size:var(--text-xs);margin-top:12px}
+:where(.legacy-conversation):is(.jtable th), :where(.legacy-conversation) :is(.jtable th){text-align:left;color:var(--faint);font-weight:500;padding:5px 8px;
+  border-bottom:1px solid var(--line-soft)}
+:where(.legacy-conversation):is(.jtable td), :where(.legacy-conversation) :is(.jtable td){padding:5px 8px;border-bottom:1px solid var(--line-soft);color:var(--ink-2)}
+:where(.legacy-conversation):is(.jtable tr[data-rn]), :where(.legacy-conversation) :is(.jtable tr[data-rn]){cursor:pointer}
+:where(.legacy-conversation):is(.jtable tr[data-rn]:hover td), :where(.legacy-conversation) :is(.jtable tr[data-rn]:hover td){background:var(--panel-2)}
+:where(.legacy-conversation):is(.jtable tr.jplan td), :where(.legacy-conversation) :is(.jtable tr.jplan td){color:var(--dim);font-size:var(--text-xs);
+  border-bottom:1px solid var(--line-soft)}
+:where(.legacy-conversation):is(.jhint), :where(.legacy-conversation) :is(.jhint){color:var(--faint);font-size:var(--text-xs);margin:8px 0}
+:where(.legacy-conversation):is(.jbtns), :where(.legacy-conversation) :is(.jbtns){display:flex;gap:8px;margin-top:8px}
+:where(.legacy-conversation):is(.judge textarea), :where(.legacy-conversation) :is(.judge textarea){width:100%;background:var(--panel-2);border:1px solid var(--line);
+  border-radius:var(--radius-sm);padding:7px 9px;color:var(--ink);font:inherit;margin-top:8px}
+:where(.legacy-conversation):is(.jbad), :where(.legacy-conversation) :is(.jbad){color:var(--red)}
+:where(.legacy-conversation):is(.jempty), :where(.legacy-conversation) :is(.jempty){color:var(--faint);padding:30px 0;text-align:center}
+:where(.legacy-conversation):is(.jline), :where(.legacy-conversation) :is(.jline){margin:5px 0;line-height:1.7;color:var(--ink-2)}
+/* 任务页和技能页一样**独占主区**：输入区、分隔条、执行流标题都藏起来。
+   开着任务页还留一个"开始"按钮和 token 行，看起来像两页叠在一起。 */
+:where(.legacy-conversation):is(.legacy-conversation.jobmode .composer,.legacy-conversation.jobmode .cresize,.legacy-conversation.jobmode #feedcap), :where(.legacy-conversation) :is(.legacy-conversation.jobmode .composer,.legacy-conversation.jobmode .cresize,.legacy-conversation.jobmode #feedcap){display:none}
+/* ── L4 正文流（2026-11-01）──
+   过程放正文，契约/裁定放任务页。这里刻意不用"卡片套卡片"：
+   每一轮是一段正文，不是一条通知。 */
+:where(.legacy-conversation):is(.legacy-conversation.joblive .composer,.legacy-conversation.joblive .cresize,.legacy-conversation.joblive #feedcap), :where(.legacy-conversation) :is(.legacy-conversation.joblive .composer,.legacy-conversation.joblive .cresize,.legacy-conversation.joblive #feedcap){display:none}
+:where(.legacy-conversation):is(.jlive), :where(.legacy-conversation) :is(.jlive){max-width:100%}
+:where(.legacy-conversation):is(.jlivehead), :where(.legacy-conversation) :is(.jlivehead){position:sticky;top:0;z-index:var(--z-sticky);display:flex;align-items:center;gap:10px;
+  padding:7px 0 9px;margin-bottom:4px;background:var(--bg,transparent);
+  border-bottom:1px solid var(--line-soft)}
+:where(.legacy-conversation):is(.jlhmain), :where(.legacy-conversation) :is(.jlhmain){display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:wrap}
+:where(.legacy-conversation):is(.jltag), :where(.legacy-conversation) :is(.jltag){font-size:var(--text-2xs);font-weight:700;letter-spacing:.04em;color:var(--ink)}
+:where(.legacy-conversation):is(.jlid), :where(.legacy-conversation) :is(.jlid){font-size:var(--text-xs);font-weight:600;color:var(--ink-2);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;max-width:310px}
+:where(.legacy-conversation):is(.jlp,.jlm), :where(.legacy-conversation) :is(.jlp,.jlm){font-size:var(--text-xs);color:var(--faint);white-space:nowrap}
+:where(.legacy-conversation):is(.jlnote), :where(.legacy-conversation) :is(.jlnote){margin:10px 0 2px;padding:8px 11px;border-left:2px solid var(--line);
+  color:var(--ink-2);font-size:var(--text-xs);line-height:1.7}
+:where(.legacy-conversation):is(.jlnote .pill), :where(.legacy-conversation) :is(.jlnote .pill){margin-left:8px;vertical-align:1px}
+:where(.legacy-conversation):is(.jlround), :where(.legacy-conversation) :is(.jlround){padding:18px 0 20px;border-bottom:1px solid var(--line-soft)}
+:where(.legacy-conversation):is(.jlround:last-child), :where(.legacy-conversation) :is(.jlround:last-child){border-bottom:0}
+:where(.legacy-conversation):is(.jlrh), :where(.legacy-conversation) :is(.jlrh){display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:var(--text-xs);color:var(--faint)}
+:where(.legacy-conversation):is(.jln), :where(.legacy-conversation) :is(.jln){font-size:var(--text-md);font-weight:650;color:var(--ink)}
+:where(.legacy-conversation):is(.jlv), :where(.legacy-conversation) :is(.jlv){color:var(--ink-2)}
+:where(.legacy-conversation):is(.jlc), :where(.legacy-conversation) :is(.jlc){color:var(--ink-2)}
+:where(.legacy-conversation):is(.jlst), :where(.legacy-conversation) :is(.jlst){margin-left:auto;font-variant-numeric:tabular-nums}
+:where(.legacy-conversation):is(.jlplan), :where(.legacy-conversation) :is(.jlplan){margin:9px 0 12px;font-size:var(--text-xs);color:var(--dim);line-height:1.7}
+:where(.legacy-conversation):is(.jlplan b), :where(.legacy-conversation) :is(.jlplan b){font-weight:600;color:var(--ink-2);margin-right:5px}
+:where(.legacy-conversation):is(.jlwhy), :where(.legacy-conversation) :is(.jlwhy){font-size:var(--text-xs);color:var(--faint);line-height:1.65;margin-top:3px}
+:where(.legacy-conversation):is(.jlout), :where(.legacy-conversation) :is(.jlout){margin-top:4px}
+:where(.legacy-conversation):is(.jlfiles), :where(.legacy-conversation) :is(.jlfiles){margin:12px 0 4px;font-size:var(--text-xs);color:var(--faint);line-height:1.7}
+:where(.legacy-conversation):is(.jlfiles b), :where(.legacy-conversation) :is(.jlfiles b){font-weight:600;color:var(--ink-2);margin-right:5px}
+:where(.legacy-conversation):is(.jlsec), :where(.legacy-conversation) :is(.jlsec){margin-top:10px;border-top:1px dashed var(--line-soft);padding-top:7px}
+:where(.legacy-conversation):is(.jlsec>summary), :where(.legacy-conversation) :is(.jlsec>summary){cursor:pointer;color:var(--dim);font-size:var(--text-xs);line-height:1.8}
+:where(.legacy-conversation):is(.jlsec>summary:hover), :where(.legacy-conversation) :is(.jlsec>summary:hover){color:var(--ink)}
+:where(.legacy-conversation):is(.jltester), :where(.legacy-conversation) :is(.jltester){font-size:var(--text-xs);color:var(--ink-2);padding:6px 0 0}
+:where(.legacy-conversation):is(.jlwork), :where(.legacy-conversation) :is(.jlwork){padding:5px 0 2px}
+:where(.legacy-conversation):is(.jltool), :where(.legacy-conversation) :is(.jltool){display:flex;gap:7px;align-items:baseline;font-size:var(--text-xs);line-height:1.75;
+  color:var(--dim);padding:1px 0;min-width:0}
+:where(.legacy-conversation):is(.jltool.bad), :where(.legacy-conversation) :is(.jltool.bad){color:var(--red)}
+:where(.legacy-conversation):is(.jltk), :where(.legacy-conversation) :is(.jltk){width:12px;flex:0 0 12px;color:var(--faint)}
+:where(.legacy-conversation):is(.jltn), :where(.legacy-conversation) :is(.jltn){flex:0 0 auto;font-family:var(--font-mono);color:var(--ink-2)}
+:where(.legacy-conversation):is(.jltd), :where(.legacy-conversation) :is(.jltd){min-width:0;overflow-wrap:anywhere}
+:where(.legacy-conversation):is(.jlthink), :where(.legacy-conversation) :is(.jlthink){margin:4px 0;color:var(--faint);font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.jlthink>summary), :where(.legacy-conversation) :is(.jlthink>summary){cursor:pointer;line-height:1.8}
+:where(.legacy-conversation):is(.jlthinkbody), :where(.legacy-conversation) :is(.jlthinkbody){white-space:pre-wrap;line-height:1.7;color:var(--dim);padding:3px 0 6px}
+:where(.legacy-conversation):is(.jlmsg), :where(.legacy-conversation) :is(.jlmsg){margin:8px 0;font-size:var(--text-xs);line-height:1.72}
+:where(.legacy-conversation):is(.jlwho), :where(.legacy-conversation) :is(.jlwho){display:block;font-size:var(--text-2xs);color:var(--faint);margin-bottom:2px}
+:where(.legacy-conversation):is(.jlmtext), :where(.legacy-conversation) :is(.jlmtext){white-space:pre-wrap;color:var(--ink-2)}
+:where(.legacy-conversation):is(.jlsay), :where(.legacy-conversation) :is(.jlsay){margin:10px 0;font-size:var(--text-sm);color:var(--ink-2)}
+:where(.legacy-conversation):is(.jlstatus), :where(.legacy-conversation) :is(.jlstatus){font-size:var(--text-xs);color:var(--faint);line-height:1.9;padding:1px 0}
+:where(.legacy-conversation):is(.jlstatus.ok), :where(.legacy-conversation) :is(.jlstatus.ok){color:var(--green)}
+:where(.legacy-conversation):is(.jlstatus.bad), :where(.legacy-conversation) :is(.jlstatus.bad){color:var(--red)}
+:where(.legacy-conversation):is(.jlstate), :where(.legacy-conversation) :is(.jlstate){font-size:var(--text-2xs);color:var(--faint);margin-left:6px}
+:where(.legacy-conversation):is(.jlactive .jlrh), :where(.legacy-conversation) :is(.jlactive .jlrh){color:var(--dim)}
+:where(.legacy-conversation):is(.jlend), :where(.legacy-conversation) :is(.jlend){margin:20px 0 8px;padding:12px 0;border-top:1px solid var(--line);
+  color:var(--ink-2);font-size:var(--text-sm);line-height:1.8}
+:where(.legacy-conversation):is(.jlend .pill), :where(.legacy-conversation) :is(.jlend .pill){margin-left:10px;vertical-align:1px}
+:where(.legacy-conversation):is(.jspacer), :where(.legacy-conversation) :is(.jspacer){flex:1}
+/* ── 三条路线通道卡（2026-10-29）── */
+:where(.legacy-conversation):is(.lanes), :where(.legacy-conversation) :is(.lanes){display:flex;gap:10px;margin:12px 0;flex-wrap:wrap}
+:where(.legacy-conversation):is(.lane), :where(.legacy-conversation) :is(.lane){flex:1;min-width:220px;background:var(--panel);border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);padding:10px 12px;box-shadow:var(--shadow-xs)}
+:where(.legacy-conversation):is(.lane .lnhead), :where(.legacy-conversation) :is(.lane .lnhead){display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+  margin-bottom:5px}
+:where(.legacy-conversation):is(.lane .lnhead b), :where(.legacy-conversation) :is(.lane .lnhead b){font-size:var(--text-sm);font-weight:650}
+:where(.legacy-conversation):is(.lane .lnstatus), :where(.legacy-conversation) :is(.lane .lnstatus){font-size:var(--text-xs);color:var(--dim);white-space:nowrap}
+:where(.legacy-conversation):is(.lane .lnline), :where(.legacy-conversation) :is(.lane .lnline){font-size:var(--text-xs);color:var(--ink-2);line-height:1.6}
+:where(.legacy-conversation):is(.lane .lnwhy), :where(.legacy-conversation) :is(.lane .lnwhy){margin-top:5px;font-size:var(--text-2xs);color:var(--faint);
+  line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;
+  overflow:hidden}
+:where(.legacy-conversation):is(.lane.planner), :where(.legacy-conversation) :is(.lane.planner){border-top:2px solid var(--amber)}
+:where(.legacy-conversation):is(.lane.executor), :where(.legacy-conversation) :is(.lane.executor){border-top:2px solid var(--accent)}
+:where(.legacy-conversation):is(.lane.tester), :where(.legacy-conversation) :is(.lane.tester){border-top:2px solid var(--benni)}
+/* 暗色适配补漏（2026-10-29 对比度扫描实测）：
+   本我旁注的文字、契约卡、记忆树节点、技能数徽章、档按钮、层标签 ——
+   这些颜色写死在亮色里，换主题时不跟着变。 */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .contractblock,
+.legacy-conversation[data-theme="dark"] .tnode,
+.legacy-conversation[data-theme="dark"] .modebtn,
+.legacy-conversation[data-theme="dark"] .mtier,
+.legacy-conversation[data-theme="dark"] .snum,
+.legacy-conversation[data-theme="dark"] .spk), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .contractblock,
+.legacy-conversation[data-theme="dark"] .tnode,
+.legacy-conversation[data-theme="dark"] .modebtn,
+.legacy-conversation[data-theme="dark"] .mtier,
+.legacy-conversation[data-theme="dark"] .snum,
+.legacy-conversation[data-theme="dark"] .spk){background:var(--panel-2);color:var(--ink-2)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .bnbody,
+.legacy-conversation[data-theme="dark"] .bnsec,
+.legacy-conversation[data-theme="dark"] .tname), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .bnbody,
+.legacy-conversation[data-theme="dark"] .bnsec,
+.legacy-conversation[data-theme="dark"] .tname){color:var(--ink-2)}
+/* 记忆树用量条的槽：#ece4d6 在暗色下是一条亮杠 */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .membar), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .membar){background:var(--line)}
+/* 第三条通道：规划（琥珀）。它显示的是"定约定到哪一步"，不是秒表 */
+:where(.legacy-conversation):is(.duo.planner .dudot), :where(.legacy-conversation) :is(.duo.planner .dudot){background:var(--amber)}
+:where(.legacy-conversation):is(.duo.planner .dustate), :where(.legacy-conversation) :is(.duo.planner .dustate){color:var(--dim)}
+/* 契约条目文字在暗色下也要近白（实测 #3d4459 对比只有 1.53） */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .ctclaim,
+.legacy-conversation[data-theme="dark"] .cthead,
+.legacy-conversation[data-theme="dark"] .ctcheck), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .ctclaim,
+.legacy-conversation[data-theme="dark"] .cthead,
+.legacy-conversation[data-theme="dark"] .ctcheck){color:var(--ink-2)}
+/* 暗色下的 markdown 表格（用户截图：单元格里的「B1」几乎看不见）。
+   原来是浅底 + 写死深色字，换主题后表格自己没跟上。 */
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .md table), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .md table){background:transparent}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .md th), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .md th){background:var(--panel-2);color:var(--ink-2);
+  border-color:var(--line)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .md td), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .md td){color:var(--ink-2);border-color:var(--line)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .md strong), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .md strong){color:var(--ink)}
+:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .md table tr:nth-child(even) td), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .md table tr:nth-child(even) td){background:var(--bg-hover)}
+/* ── 显示偏好面板（2026-10-29）：输出和思考长什么样，用户自己选 ── */
+:where(.legacy-conversation):is(.disppanel), :where(.legacy-conversation) :is(.disppanel){position:fixed;z-index:var(--z-dropdown);min-width:280px;max-width:340px;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-md);
+  padding:12px 14px;box-shadow:var(--shadow-lg)}
+:where(.legacy-conversation):is(.disppanel .dptitle), :where(.legacy-conversation) :is(.disppanel .dptitle){font-size:var(--text-xs);font-weight:600;margin-bottom:6px}
+:where(.legacy-conversation):is(.disppanel label), :where(.legacy-conversation) :is(.disppanel label){display:block;font-size:var(--text-xs);color:var(--dim);margin:10px 0 4px}
+:where(.legacy-conversation):is(.disppanel select), :where(.legacy-conversation) :is(.disppanel select){width:100%;padding:4px 6px;font-size:var(--text-xs);
+  border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg)}
+:where(.legacy-conversation):is(.disppanel .dpnote), :where(.legacy-conversation) :is(.disppanel .dpnote){font-size:var(--text-2xs);color:var(--dim);line-height:1.55;margin-top:4px}
+/* ── 角色分色 + 字号 + 留白（2026-10-29 用户：标签分颜色、字体大一点、两边留白）── */
+/* 谁在说，一眼分出来。执行者保持安静（它是主线），规划者和测试者给颜色 */
+:where(.legacy-conversation):is(.turn[data-role="planner"] .mname), :where(.legacy-conversation) :is(.turn[data-role="planner"] .mname){color:var(--accent-text)}
+:where(.legacy-conversation):is(.turn[data-role="planner"] .av), :where(.legacy-conversation) :is(.turn[data-role="planner"] .av){color:var(--accent-text)}
+:where(.legacy-conversation):is(.turn[data-role="reviewer"] .mname), :where(.legacy-conversation) :is(.turn[data-role="reviewer"] .mname){color:var(--benni)}
+:where(.legacy-conversation):is(.turn[data-role="reviewer"] .av), :where(.legacy-conversation) :is(.turn[data-role="reviewer"] .av){color:var(--benni)}
+:where(.legacy-conversation):is(.turn[data-role="executor"] .mname), :where(.legacy-conversation) :is(.turn[data-role="executor"] .mname){color:var(--dim)}
+/* 正文大一点：13px 在长段落里读起来费眼 */
+:where(.legacy-conversation):is(.msg .body), :where(.legacy-conversation) :is(.msg .body){font-size:var(--text-md);line-height:1.8}
+/* 内容区收窄、居中，两边留白。
+   照 WorkBuddy 和其他 agent 的做法：正文不铺满整个窗口，
+   人的视线自然落在中间那一列，而不是被迫扫一整行。 */
+:where(.legacy-conversation):is(#feed), :where(.legacy-conversation) :is(#feed){max-width:880px;width:100%;margin:0 auto;box-sizing:border-box;
+  padding-left:24px;padding-right:24px}
+/* ── 批注列的位置还给正文（2026-10-29 用户：「既然已经不需要批注了，
+   这一块空间是否可以还给正文？」）──
+   原来 `.msg.agent .body` 恒为 calc(100% - 182px)，
+   而批注列空的时候（`.bncol:empty` 会 display:none）那个位置也空着 ——
+   右边永远留一条用不上的白。
+   现在：批注列**空着或者不存在**时，正文占满。 */
+:where(.legacy-conversation):is(.turn:has(.bncol:empty) .msg.agent .body), :where(.legacy-conversation) :is(.turn:has(.bncol:empty) .msg.agent .body){max-width:100%}
+:where(.legacy-conversation):is(.turn:not(:has(.bncol)) .msg.agent .body), :where(.legacy-conversation) :is(.turn:not(:has(.bncol)) .msg.agent .body){max-width:100%}
+/* 用户消息也不需要给批注留位 */
+:where(.legacy-conversation):is(.msg.user), :where(.legacy-conversation) :is(.msg.user){margin-right:0}
+/* L4 运行中插话 + Git 模板（2026-11-03） */
+:where(.legacy-conversation):is(.jlsay), :where(.legacy-conversation) :is(.jlsay){display:flex;gap:8px;align-items:center;margin-top:10px}
+:where(.legacy-conversation):is(.jlsay input), :where(.legacy-conversation) :is(.jlsay input){flex:1;background:var(--panel);border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);padding:7px 10px;color:var(--ink);font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.jlsaynote), :where(.legacy-conversation) :is(.jlsaynote){color:var(--dim);font-size:var(--text-xs)}
+:where(.legacy-conversation):is(#gfdlg), :where(.legacy-conversation) :is(#gfdlg){border:1px solid var(--line-soft);border-radius:var(--radius-md);padding:18px;
+  width:min(720px,92vw);background:var(--panel);color:var(--ink)}
+:where(.legacy-conversation):is(#gfdlg textarea), :where(.legacy-conversation) :is(#gfdlg textarea){width:100%;background:var(--panel-2);border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);color:var(--ink);padding:8px;font-family:var(--font-mono);
+  font-size:var(--text-xs);box-sizing:border-box}
+:where(.legacy-conversation):is(.gfrow), :where(.legacy-conversation) :is(.gfrow){margin:10px 0;display:flex;gap:8px;align-items:center;flex-direction:column;align-items:stretch}
+:where(.legacy-conversation):is(.gfrow:last-child), :where(.legacy-conversation) :is(.gfrow:last-child){flex-direction:row}
+/* ── 二维记忆图：项目规则树 + agent 事实 ── */
+:where(.legacy-conversation):is(.memmap), :where(.legacy-conversation) :is(.memmap){margin:12px 0 16px;padding:0;border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);background:var(--panel)}
+:where(.legacy-conversation):is(.memmap>summary), :where(.legacy-conversation) :is(.memmap>summary){display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  padding:10px 12px;color:var(--ink);font-weight:650;cursor:pointer}
+:where(.legacy-conversation):is(.memmap>summary small), :where(.legacy-conversation) :is(.memmap>summary small){color:var(--dim);font-size:var(--text-2xs);font-weight:400}
+:where(.legacy-conversation):is(.mmap-scroll), :where(.legacy-conversation) :is(.mmap-scroll){overflow-x:auto;padding:8px 12px 14px}
+:where(.legacy-conversation):is(.mmap-root), :where(.legacy-conversation) :is(.mmap-root){position:relative;width:max-content;min-width:180px;margin:0 auto 18px;
+  padding:8px 14px;border:1px solid var(--accent);border-radius:var(--radius-full);
+  background:var(--panel-2);color:var(--ink);text-align:center;font-weight:650}
+:where(.legacy-conversation):is(.mmap-root::after), :where(.legacy-conversation) :is(.mmap-root::after){content:"";position:absolute;top:100%;left:50%;height:18px;border-left:1px solid var(--line)}
+:where(.legacy-conversation):is(.mmap-branches), :where(.legacy-conversation) :is(.mmap-branches){position:relative;display:flex;align-items:stretch;gap:12px;min-width:max-content;padding-top:14px}
+:where(.legacy-conversation):is(.mmap-branches::before), :where(.legacy-conversation) :is(.mmap-branches::before){content:"";position:absolute;left:6%;right:6%;top:0;border-top:1px solid var(--line)}
+:where(.legacy-conversation):is(.mmap-branch), :where(.legacy-conversation) :is(.mmap-branch){position:relative;flex:1 1 150px;min-width:150px;max-width:230px;
+  padding:9px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);
+  background:var(--panel-2)}
+:where(.legacy-conversation):is(.mmap-branch::before), :where(.legacy-conversation) :is(.mmap-branch::before){content:"";position:absolute;left:50%;bottom:100%;height:14px;border-left:1px solid var(--line)}
+:where(.legacy-conversation):is(.mmap-branch.active), :where(.legacy-conversation) :is(.mmap-branch.active){border-color:var(--accent);box-shadow:var(--shadow-sm)}
+:where(.legacy-conversation):is(.mmap-branch.facts), :where(.legacy-conversation) :is(.mmap-branch.facts){border-style:dashed}
+:where(.legacy-conversation):is(.mmap-branchhead), :where(.legacy-conversation) :is(.mmap-branchhead){display:flex;flex-direction:column;gap:3px;padding:0 2px 8px;
+  border-bottom:1px solid var(--line-soft);color:var(--ink)}
+:where(.legacy-conversation):is(.mmap-branchhead small,.mmap-fact small), :where(.legacy-conversation) :is(.mmap-branchhead small,.mmap-fact small){color:var(--dim);font-size:var(--text-2xs)}
+:where(.legacy-conversation):is(.mmap-nodes,.mmap-facts), :where(.legacy-conversation) :is(.mmap-nodes,.mmap-facts){display:flex;flex-direction:column;gap:5px;padding-top:8px}
+:where(.legacy-conversation):is(.mmap-node,.mmap-fact), :where(.legacy-conversation) :is(.mmap-node,.mmap-fact){display:flex;align-items:center;justify-content:space-between;gap:6px;
+  min-width:0;padding:5px 7px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);
+  background:var(--panel);color:var(--ink);font-size:var(--text-xs)}
+:where(.legacy-conversation):is(.mmap-node), :where(.legacy-conversation) :is(.mmap-node){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.mmap-node.on), :where(.legacy-conversation) :is(.mmap-node.on){border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--panel))}
+:where(.legacy-conversation):is(.mmap-node.fixed), :where(.legacy-conversation) :is(.mmap-node.fixed){border-style:dotted;color:var(--dim)}
+:where(.legacy-conversation):is(.mmap-fact), :where(.legacy-conversation) :is(.mmap-fact){flex-wrap:wrap}
+:where(.legacy-conversation):is(.mmap-fact b), :where(.legacy-conversation) :is(.mmap-fact b){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.mmap-fact span), :where(.legacy-conversation) :is(.mmap-fact span){color:var(--dim)}
+:where(.legacy-conversation):is(.mmap-fact small), :where(.legacy-conversation) :is(.mmap-fact small){flex-basis:100%}
+:where(.legacy-conversation):is(.mmap-fact.is-missing,.mmap-empty), :where(.legacy-conversation) :is(.mmap-fact.is-missing,.mmap-empty){color:var(--dim);font-style:italic}
+:where(.legacy-conversation):is(.mmap-empty), :where(.legacy-conversation) :is(.mmap-empty){align-self:center;padding:10px 14px}
+/* Hosted original management panels; the managed conversation stays mounted. */
+:where(.legacy-conversation):is(.legacy-conversation.management-only .app), :where(.legacy-conversation) :is(.legacy-conversation.management-only .app){display:none}
+:where(.legacy-conversation):is(.legacy-conversation.management-only[data-management="skills"] .app), :where(.legacy-conversation) :is(.legacy-conversation.management-only[data-management="skills"] .app){display:flex;height:100vh}
+:where(.legacy-conversation):is(.legacy-conversation.management-only .bar,.legacy-conversation.management-only #railside,.legacy-conversation.management-only #sbar,.legacy-conversation.management-only .composer,.legacy-conversation.management-only #cresize,.legacy-conversation.management-only #feedcap,.legacy-conversation.management-only #feed,.legacy-conversation.management-only .splitter,.legacy-conversation.management-only .shell>.col:first-child), :where(.legacy-conversation) :is(.legacy-conversation.management-only .bar,.legacy-conversation.management-only #railside,.legacy-conversation.management-only #sbar,.legacy-conversation.management-only .composer,.legacy-conversation.management-only #cresize,.legacy-conversation.management-only #feedcap,.legacy-conversation.management-only #feed,.legacy-conversation.management-only .splitter,.legacy-conversation.management-only .shell>.col:first-child){display:none!important}
+:where(.legacy-conversation):is(.legacy-conversation.management-only .shell), :where(.legacy-conversation) :is(.legacy-conversation.management-only .shell){display:block;padding:0;height:100%;min-height:0}
+:where(.legacy-conversation):is(.legacy-conversation.management-only .shell>.col:last-child), :where(.legacy-conversation) :is(.legacy-conversation.management-only .shell>.col:last-child){height:100%}
+:where(.legacy-conversation):is(.legacy-conversation.management-only .skillpage), :where(.legacy-conversation) :is(.legacy-conversation.management-only .skillpage){height:100%;border:0;border-radius:0}
+:where(.legacy-conversation):is(.legacy-conversation.management-only .drawer), :where(.legacy-conversation) :is(.legacy-conversation.management-only .drawer){inset:0;width:100%;height:100%;border:0;border-radius:0;max-height:none}
+:where(.legacy-conversation):is(.legacy-conversation.management-only #spclose,.legacy-conversation.management-only #dclose), :where(.legacy-conversation) :is(.legacy-conversation.management-only #spclose,.legacy-conversation.management-only #dclose){display:none}
+/* Center the root and its actual branches on the same scrollable canvas. */
+:where(.legacy-conversation):is(.mmap-canvas), :where(.legacy-conversation) :is(.mmap-canvas){display:flex;flex-direction:column;align-items:center;width:max-content;min-width:100%}
+:where(.legacy-conversation):is(.mmap-branches), :where(.legacy-conversation) :is(.mmap-branches){width:max-content;min-width:0;margin:0 auto;justify-content:center}

@@ -131,6 +131,29 @@ class AtlasContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, r"codeAnchors\[0\]\.endLine"):
             validate_atlas(graph)
 
+    def test_structure_errors_precede_spans_and_spans_follow_document_order(self):
+        graph = _snapshot()
+        graph["codeGraph"]["nodes"][0]["endLine"] = 2
+        graph["behaviorPlane"]["steps"][0]["codeAnchors"][0]["endLine"] = 2
+        graph["consistencyAlerts"][0]["code"] = False
+        with self.assertRaises(ContractError) as failed:
+            validate_atlas(graph)
+        self.assertEqual(str(failed.exception), "$.consistencyAlerts[0].code must be string")
+
+        graph["consistencyAlerts"][0]["code"] = "orphan_export"
+        with self.assertRaises(ContractError) as failed:
+            validate_atlas(graph)
+        self.assertEqual(str(failed.exception), "$.codeGraph.nodes[0].endLine must be at least startLine")
+
+    def test_one_of_keeps_nested_error_path(self):
+        graph = _snapshot()
+        step = graph["behaviorPlane"]["steps"][0]
+        step["status"] = "planned"
+        with self.assertRaises(ContractError) as failed:
+            validate_atlas(graph)
+        self.assertEqual(str(failed.exception), "$.behaviorPlane.steps[0] does not match exactly one permitted shape")
+        self.assertEqual(str(failed.exception.__cause__), "$.behaviorPlane.steps[0].receipt is not permitted")
+
     def test_planned_verified_failed_and_stale_receipt_invariants(self):
         graph = _snapshot()
         step = graph["behaviorPlane"]["steps"][0]

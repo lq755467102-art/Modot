@@ -54,7 +54,7 @@ export function WorkroomRunPanel({
 
   return <section className={'bottom-panel'+(bottomOpen?'':' is-collapsed')} aria-label={t("运行与输出")}>
     <div className="workroom-run-bar">
-      <button type="button" aria-label={t(bottomOpen?'收起运行区':'展开运行区')} aria-expanded={bottomOpen} onClick={()=>setBottomOpen(!bottomOpen)}><UiIcon name="terminal"/>{t("运行与输出")} <span aria-hidden="true">{bottomOpen?'⌄':'⌃'}</span></button>
+      <button type="button" aria-label={t(bottomOpen?'收起运行区':'展开运行区')} aria-expanded={bottomOpen} onClick={()=>setBottomOpen(!bottomOpen)}><UiIcon name="terminal" size="md"/>{t("运行与输出")} <UiIcon name={bottomOpen?'chevron-down':'chevron-up'} size="sm"/></button>
       <span className={"run-result" + (currentRun?.state === "running" || currentRun?.exitCode ? " run-attention" : "")}
         role="status">{runStatus}</span>
       {bottomOpen&&<button type="button" onClick={()=>{setConfigOpen(!(configOpen&&bottom==='checks'));setBottom('checks');}} aria-expanded={configOpen&&bottom==='checks'}>{t("配置")}</button>}

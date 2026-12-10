@@ -14,7 +14,7 @@ export function WorkroomVersionReview({ workspace, review, onHandoff }: VersionR
   const { t } = useUiLanguage();
   const {
     diff, diffFile, staged, gitAction, reviewText, setReviewText, reviewLine, setReviewLine,
-    reviews, revisionLabel, addReview, resolveReview, canResolve,
+    reviews, revisionLabel, addReview, resolveReview, canResolve, canWriteViewedDiff,
   } = review;
   const displayedDiff = diff.data;
   const viewedRevision = displayedDiff?.revision;
@@ -35,10 +35,10 @@ export function WorkroomVersionReview({ workspace, review, onHandoff }: VersionR
             text={displayedDiff?.text || ""}
             staged={staged}
             truncated={!!displayedDiff?.truncated}
-            onStage={viewedRevision ? stagePatch : undefined}
+            onStage={canWriteViewedDiff ? stagePatch : undefined}
           />
           {displayedDiff?.truncated && <p>差异超过显示上限，请在外部工具查看。</p>}
-          {displayedDiff && viewedRevision && (
+          {displayedDiff && canWriteViewedDiff && (
             <>
               {diffFile && !staged && (
                 <button disabled={displayedDiff.truncated} onClick={() => stagePatch(displayedDiff.text)}>
@@ -47,7 +47,7 @@ export function WorkroomVersionReview({ workspace, review, onHandoff }: VersionR
               )}
               <button disabled={!diffFile} onClick={() => {
                 if (confirm("撤回当前文件的未暂存内容？后端将先备份。"))
-                  void gitAction("revert", [diffFile], { confirm: true });
+                  void gitAction("revert", [diffFile], { confirm: true, expectedRevision: viewedRevision });
               }}>
                 备份并撤回未暂存改动
               </button>
