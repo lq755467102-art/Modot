@@ -282,7 +282,7 @@
 /* 添加项目用的输入框：Electron 里 window.prompt 不可用，所以自己做一个 */
 :where(.legacy-conversation):is(dialog), :where(.legacy-conversation) :is(dialog){border:1px solid var(--line);border-radius:var(--radius-lg);padding:16px 18px;
     box-shadow:var(--shadow-lg);background:var(--panel);min-width:420px}
-:where(.legacy-conversation):is(dialog::backdrop), :where(.legacy-conversation) :is(dialog::backdrop){background:var(--bg-hover)}
+:where(.legacy-conversation):is(dialog::backdrop), :where(.legacy-conversation) :is(dialog::backdrop){background:var(--bg-backdrop);backdrop-filter:blur(2px)}
 :where(.legacy-conversation):is(dialog input), :where(.legacy-conversation) :is(dialog input){width:100%;margin-top:2px;font-family:var(--font-mono);font-size:var(--text-xs)}
 /* 设置面板 */
 :where(.legacy-conversation):is(.cfgwrap), :where(.legacy-conversation) :is(.cfgwrap){min-width:470px}

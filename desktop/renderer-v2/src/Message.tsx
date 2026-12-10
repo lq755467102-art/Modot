@@ -222,16 +222,23 @@ export function Message({
   onEvidence,
   streaming=false,
   fade=false,
+  liveCaret=false,
 }: {
   text: string;
   markdownSuffix?:string;
   streaming?:boolean;
   fade?:boolean;
+  liveCaret?:boolean;
   onEvidence?: (id: string) => void;
 }) {
   const committed = useRef<MarkdownStream>(undefined);
   const committedPaint = useRef<DraftPaint>({source:"",ranges:[],now:0});
-  const live = streaming ? appendMarkdown(committed.current, text, markdownSuffix) : undefined;
+  const wasStreamed = useRef(false);
+  if (streaming) wasStreamed.current = true;
+  // Keep block partition keys intact across streaming -> settled transition so
+  // completed CodeBlocks and text selection never remount or jump.
+  const keepPartitions = streaming || (wasStreamed.current && !!committed.current && text.startsWith(committed.current.source));
+  const live = keepPartitions ? appendMarkdown(committed.current, text, streaming ? markdownSuffix : "") : undefined;
   const paint = recordDraftPaint(committedPaint.current,text,fade,fade?performance.now():0);
   useLayoutEffect(() => {
     committed.current = live;
@@ -242,10 +249,10 @@ export function Message({
   const stableBodies = useMemo(() => stable?.map(part =>
     <MarkdownBody key={part.start} tree={part.tree} streaming={false} evidence={evidence}/>
   ) ?? [], [stable, evidence]);
-  return <EvidenceAction.Provider value={onEvidence}><ProsePaint.Provider value={fade?paint:undefined}><div className="message-reading">
+  return <EvidenceAction.Provider value={onEvidence}><ProsePaint.Provider value={fade?paint:undefined}><div className="message-reading" data-streaming={liveCaret || undefined}>
     {live ? [...stableBodies,
-      <MarkdownBody key={live.tail.start} tree={live.tail.tree} streaming evidence={evidence}
-        fadeOrigin={fade?live.tail.origin:undefined}/>
+      <MarkdownBody key={live.tail.start} tree={live.tail.tree} streaming={streaming} evidence={evidence}
+        fadeOrigin={streaming && fade ? live.tail.origin : undefined}/>
     ] : <MarkdownBody key={0} text={text} streaming={false} evidence={evidence}/>}
   </div></ProsePaint.Provider></EvidenceAction.Provider>;
 }

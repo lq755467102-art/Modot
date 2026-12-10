@@ -653,6 +653,15 @@ def _prepare_cli_stream(a, _sess, prov, _lease):
                 if a.stream:
                     sys.stdout.write("\n  → 调用 %s\n" % text)
                     sys.stdout.flush()
+                _ordered_output.add(None, "")
+                if _sess and text:
+                    try:
+                        _sess.emit("tool_prepare", role="executor",
+                                   turn=int(_cur_turn.get("n") or 0),
+                                   tool=str(text))
+                    except Exception:
+                        pass
+                return
             _ordered_output.add({"reasoning": "think", "text": "say"}.get(kind), text)
         if not getattr(prov, "supports_stream", False):
             print("流式：这个 provider 不支持（%s），这一轮按整轮跑" % prov.name)

@@ -40,6 +40,15 @@ def _paths(data, thread):
     return runs / ident, storage, home / "attachments" / ident
 
 
+def _child_threads(data, parent_id):
+    children = []
+    for cid, child in data["threads"].items():
+        info = child.get("subtaskOf")
+        if isinstance(info, dict) and info.get("parentId") == parent_id:
+            children.append((cid, child))
+    return children
+
+
 def _mark_deletion(ident):
     from . import check_sessions, documents, subtasks
 
@@ -56,13 +65,30 @@ def _mark_deletion(ident):
         has_run = _owned_directory(run)
         _owned_directory(storage)
         _owned_directory(imports)
-        if not thread.get("deletionPending"):
+        # Retry still owns this path after the conversation becomes unreadable.
+        metadata = subtasks.metadata_directory(run.parent / "workbench", ident)
+        _owned_directory(metadata)
+        child_records = []
+        for cid, child in _child_threads(data, ident):
+            c_run, c_storage, c_imports = _paths(data, child)
+            c_has_run = _owned_directory(c_run)
+            _owned_directory(c_storage)
+            _owned_directory(c_imports)
+            child_records.append((cid, child["workspaceId"], c_has_run, (c_run, c_storage, c_imports)))
+        pending_ids = [ident] + [cid for cid, _, _, _ in child_records]
+        if not thread.get("deletionPending") or any(
+            not data["threads"][cid].get("deletionPending") for cid, _, _, _ in child_records
+        ):
             def mark(data):
-                data["threads"][ident]["deletionPending"] = True
+                for target_id in pending_ids:
+                    if target_id in data["threads"]:
+                        data["threads"][target_id]["deletionPending"] = True
 
             def guard_and_mark():
                 if ((has_run and W.RT.status(run)["active"]) or thread.get("activeDelegation")
                         or any(row["state"] in subtasks.ACTIVE for row in subtasks.listing(ident))
+                        or any(c_has_run and W.RT.status(c_paths[0])["active"]
+                               for _, _, c_has_run, c_paths in child_records)
                         or any(job.context["sessionId"] == ident for job in check_sessions.owned_jobs())):
                     raise W.Problem("active_run", "这条会话仍有运行或待处理任务，无法删除", 409)
                 W.change_registry(mark)
@@ -76,7 +102,18 @@ def _mark_deletion(ident):
                 guard_and_mark()
         for rid in thread.get("attachments", {}):
             documents.cancel(ident, rid)
-    return thread["workspaceId"], (run, storage, imports)
+        for cid, _, _, _ in child_records:
+            for rid in data["threads"].get(cid, {}).get("attachments", {}):
+                documents.cancel(cid, rid)
+    all_paths = [run, storage, imports]
+    removed_threads = [ident]
+    removed_workspaces = [thread["workspaceId"]]
+    for cid, c_ws, _, c_paths in child_records:
+        all_paths.extend(c_paths)
+        removed_threads.append(cid)
+        removed_workspaces.append(c_ws)
+    all_paths.append(metadata)
+    return tuple(removed_threads), tuple(removed_workspaces), tuple(all_paths)
 
 
 def delete(ident, body):
@@ -88,7 +125,7 @@ def delete(ident, body):
     if not gate.acquire():
         raise W.Problem("archive_cleanup_pending", "正在删除此会话，请稍后刷新", 409)
     try:
-        workspace_id, paths = _mark_deletion(ident)
+        removed_threads, removed_workspaces, paths = _mark_deletion(ident)
         # The persisted marker makes interrupted cleanup retryable. Do not
         # hold the dispatch lock during recursive disk operations.
         try:
@@ -99,8 +136,10 @@ def delete(ident, body):
             raise W.Problem("archive_cleanup_pending", "仍有会话文件未能删除，请稍后重试", 409) from error
 
         def remove(data):
-            del data["threads"][ident]
-            del data["workspaces"][workspace_id]
+            for tid in removed_threads:
+                data["threads"].pop(tid, None)
+            for wid in removed_workspaces:
+                data["workspaces"].pop(wid, None)
 
         W.change_registry(remove)
     finally:

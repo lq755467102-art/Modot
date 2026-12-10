@@ -2,8 +2,10 @@
 // 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
+import { ArchiveDeleteDialog, deleteArchivedConversation } from "./ArchiveDeleteDialog";
 import type { Conversation, Project } from "./generated";
 import { api, loadJSON, queryString, saveJSON } from "./client";
 import { groupSidebarConversations, sidebarConversationsInScope } from "./conversationSidebarGroups";
@@ -45,6 +47,7 @@ function StatusDot({ state, text }: { state: string; text: string }) {
 
 export function ConversationSidebar({
   threads, selected, onSelect, onStartNewChat, revealedChat, scopeBusy, newChatBlockedReason, seen, onChanged,
+  onConversationDeleted,
   error, onSkills, entries, projects = emptyProjects, removedProjects = emptyProjects,
   onManageProjects, onRemoveProject, onRestoreProject, onCloseDrawer, conversationActive = true,
 }: {
@@ -57,6 +60,7 @@ export function ConversationSidebar({
   newChatBlockedReason: string;
   seen: Record<string, number>;
   onChanged: () => Promise<unknown>;
+  onConversationDeleted?: (id: string) => void;
   error?: string;
   onSkills?: () => void;
   entries?: ReactNode;
@@ -70,6 +74,7 @@ export function ConversationSidebar({
 }) {
   const { t, locale } = useUiLanguage();
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchProject, setSearchProject] = useState<string | null>(null);
@@ -85,6 +90,9 @@ export function ConversationSidebar({
   const [editing, setEditing] = useState<RenameDraft | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [deleteTarget, setDeleteTarget] = useState<Conversation>();
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const pendingForks=useRef(new Set<string>());
   const currentSelection=useRef(selected);
   currentSelection.current=selected;
@@ -363,6 +371,33 @@ export function ConversationSidebar({
     }
   }
 
+  async function confirmDeleteArchived() {
+    const target = deleteTarget;
+    if (!target || deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    setBusy(old => ({ ...old, [target.id]: true }));
+    try {
+      await deleteArchivedConversation(target, queryClient, onConversationDeleted);
+      await onChanged();
+      setErrors(old => ({ ...old, [target.id]: "" }));
+      setDeleteTarget(undefined);
+      const threadTitle = target.title || t("未命名会话");
+      toast({
+        id: `delete-archive:${target.id}`,
+        title: t("已永久删除「{title}」", { title: threadTitle }),
+        tone: "success",
+        durationMs: 3000,
+      });
+    } catch (failure) {
+      setDeleteError(failure instanceof Error ? failure.message : String(failure));
+      await onChanged().catch(() => {});
+    } finally {
+      setDeleteBusy(false);
+      setBusy(old => ({ ...old, [target.id]: false }));
+    }
+  }
+
   async function restoreProject(project: Project) {
     if (restoringProject) return;
     setRestoringProject(project.id);
@@ -409,6 +444,7 @@ export function ConversationSidebar({
     return <li key={thread.id} className="conversation-row" data-conversation-id={thread.id} data-pinned={thread.pinned || undefined}>
       <button type="button" disabled={scopeBusy} aria-current={conversationActive && selected === thread.id ? "page" : undefined} aria-describedby={statusId} onClick={() => onSelect(thread.id)}>
         <span className="sidebar-conversation-title" title={thread.title}>{thread.title}</span>
+        {thread.deletionPending && <span className="sidebar-archive-pending" title={t("删除尚未完成")}>{t("删除未完成")}</span>}
         {thread.scheduledPlanId && <span className="sidebar-schedule-badge" title={t("定时任务")}><UiIcon name="calendar"/>{t("定时任务")}</span>}
         {dot && <StatusDot state={dot.state} text={status}/>}
       </button>
@@ -424,11 +460,40 @@ export function ConversationSidebar({
           </button>
           {!archivedThread&&!thread.readonlyEvidence&&<button type="button" disabled={busy[thread.id]||scopeBusy}
             onClick={e=>void fork(thread,e.currentTarget)}>{t("从此会话分支")}</button>}
-          <button type="button" disabled={busy[thread.id] || !!thread.runtime?.active}
-            onClick={event => void change(thread, { archived: !archivedThread }, event.currentTarget, true)}
-            title="归档保留历史和草稿；运行中不可归档，已有子任务和调试按原生命周期结束">
-            {archivedThread ? t("恢复对话") : t("归档")}
-          </button>
+          {(!archivedThread || !thread.deletionPending) && (
+            <button type="button" disabled={busy[thread.id] || !!thread.runtime?.active}
+              onClick={event => void change(thread, { archived: !archivedThread }, event.currentTarget, true)}
+              title={t("归档保留历史和草稿；运行中不可归档，已有子任务和调试按原生命周期结束")}>
+              {archivedThread ? t("恢复对话") : t("归档")}
+            </button>
+          )}
+          {archivedThread && <>
+            <div className="sidebar-menu-sep" role="separator" />
+            {thread.scheduledPlanId ? (
+              <button
+                type="button"
+                className="sidebar-action-muted"
+                disabled
+                title={t("这条会话是定时计划的运行记录，请前往定时任务管理。")}
+              >
+                {t("由定时计划管理")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="sidebar-action-danger"
+                disabled={busy[thread.id] || !!thread.runtime?.active}
+                title={thread.runtime?.active ? t("这条会话仍有运行或待处理任务，无法删除") : t("永久删除这条已归档会话")}
+                onClick={event => {
+                  closeMenu(event.currentTarget.closest("details"), false);
+                  setDeleteError("");
+                  setDeleteTarget(thread);
+                }}
+              >
+                {thread.deletionPending ? t("重试删除") : t("永久删除…")}
+              </button>
+            )}
+          </>}
         </div>
       </details>}
       {editing?.id === thread.id && <form className="conversation-rename" aria-label={t("重命名会话")}
@@ -611,5 +676,12 @@ export function ConversationSidebar({
     </section>}
     {restoreError && <p role="alert">{restoreError}</p>}
     {error && <p role="alert">{error}</p>}
+    <ArchiveDeleteDialog
+      target={deleteTarget}
+      busy={deleteBusy}
+      error={deleteError}
+      onCancel={() => { if (!deleteBusy) { setDeleteTarget(undefined); setDeleteError(""); } }}
+      onConfirm={() => void confirmDeleteArchived()}
+    />
   </nav>;
 }

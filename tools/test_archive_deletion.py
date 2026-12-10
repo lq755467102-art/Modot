@@ -5,7 +5,8 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from loop import workbench as W
+from loop import subtasks, workbench as W
+from loop.filelock import atomic_json
 from loop.windows_paths import io_path
 from tools.test_conversations import ConversationFixture
 
@@ -79,19 +80,24 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         ident = self.create()
         self.assertEqual(self.archive(ident)[0], 200)
         run = self.sv._resolve_sid(ident)
+        task_id = "a" * 32
+        metadata = subtasks.directory(ident) / (task_id + ".json")
+        atomic_json(metadata, dict(id=task_id, parentId=ident, state="completed"))
         remove = shutil.rmtree
 
-        def deny_workspace_removal(path):
-            if path != io_path(run, tree=True):
+        def deny_subtask_cleanup(path):
+            if path == io_path(metadata.parent, tree=True):
                 raise PermissionError("sharing violation")
             remove(path)
 
-        with patch("shutil.rmtree", side_effect=deny_workspace_removal):
+        with patch("shutil.rmtree", side_effect=deny_subtask_cleanup):
             self.assertEqual(self.delete(ident)[1].get("code"), "archive_cleanup_pending")
         self.assertFalse(run.exists())
+        self.assertTrue(metadata.is_file())
         self.assertTrue(self.call("GET")[1]["threads"][0]["deletionPending"])
         self.assertEqual(self.archive(ident, False)[1].get("code"), "archive_cleanup_pending")
         self.assertEqual(self.delete(ident)[0], 200)
+        self.assertFalse(metadata.parent.exists())
         self.assertEqual(self.call("GET")[1]["threads"], [])
 
     def test_registered_private_directory_must_be_owned(self):
@@ -115,3 +121,35 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(self.archive(ident)[0], 200)
         self.assertEqual(self.delete(ident)[0], 200)
         self.assertFalse(private.exists())
+
+    def test_finished_subtask_children_are_removed_with_parent(self):
+        parent, child, other = self.create(), self.create(), self.create()
+        task_id, other_task_id = "a" * 32, "b" * 32
+        W.change_registry(lambda data: data["threads"][child].update(
+            subtaskOf={"parentId": parent, "taskId": task_id, "runId": "run-1"}
+        ))
+        child_ws = W.registry()["threads"][child]["workspaceId"]
+        child_private = Path(W.workspace(child_ws)["path"])
+        child_run = self.sv._resolve_sid(child)
+        metadata = subtasks.directory(parent) / (task_id + ".json")
+        other_metadata = subtasks.directory(other) / (other_task_id + ".json")
+        row = dict(id=task_id, parentId=parent, parentRunId="run-1", childId=child,
+                   state="running", goal="Finish the archived conversation's task")
+        atomic_json(metadata, row)
+        atomic_json(other_metadata, dict(id=other_task_id, parentId=other, state="running"))
+        other_contents = other_metadata.read_bytes()
+
+        self.assertEqual(self.archive(parent)[0], 200)
+        self.assertEqual(self.delete(parent)[1].get("code"), "active_run")
+        self.assertTrue(metadata.is_file())
+        self.assertTrue(child_run.is_dir())
+
+        atomic_json(metadata, dict(row, state="completed", result={"final": "fixture result"}))
+        self.assertEqual(self.delete(parent), (200, {"ok": True, "deleted": parent}))
+        self.assertFalse(metadata.parent.exists())
+        self.assertEqual(other_metadata.read_bytes(), other_contents)
+        self.assertIn(other, W.registry()["threads"])
+        self.assertNotIn(child, W.registry()["threads"])
+        self.assertNotIn(child_ws, W.registry()["workspaces"])
+        self.assertFalse(child_run.exists())
+        self.assertFalse(child_private.exists())

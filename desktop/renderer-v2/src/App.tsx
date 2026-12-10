@@ -67,12 +67,12 @@ export function App() {
     return <Suspense fallback={null}><DesignGallery onExit={() => { window.location.hash = ""; }} /></Suspense>;
   }
   return <UiLanguageProvider><ToastProvider><ApplicationSettings conversationId={conversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
-    <ApplicationShell conversationId={conversationId} onSelection={setConversationId}/>
+    <ApplicationShell conversationId={conversationId} onSelection={setConversationId} onConversationDeleted={clearDeletedConversation}/>
   </ConversationDockProvider></ApplicationSettings></ToastProvider></UiLanguageProvider>;
 }
 
 // 页面首次访问后保持挂载，切换视图或打开设置时隐藏/禁用交互，保留草稿和局部状态。
-function ApplicationShell({conversationId,onSelection}:{conversationId:string;onSelection:(id:string)=>void}) {
+function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{conversationId:string;onSelection:(id:string)=>void;onConversationDeleted:(id:string)=>void}) {
   const {t} = useUiLanguage();
   const {toast} = useToast();
   const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
@@ -608,7 +608,7 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
           linkPages={sidebarPages} onCloseLinkPage={id=>setSidebarPages(old=>old.filter(page=>page.id!==id))}
           onOpenImageArtifact={openImageArtifact} atlasWatchOwner={atlasWatchOwner} onAtlasActivity={updateAtlasActivity}
           onOpenWeb={(owner,url)=>{if(owner===conversationId)openWebPage({kind:"web",href:url.href,label:url.host,conversationId:owner},"sidebar");}}
-          onHandoffHandled={() => setHandoff(undefined)} selected={conversationId} onSelection={onSelection}
+          onHandoffHandled={() => setHandoff(undefined)} selected={conversationId} onSelection={onSelection} onConversationDeleted={onConversationDeleted}
           onDraftTarget={setDraftTarget} draftWriter={draftWriter} onNewChatBlockedReason={setNewChatBlockedReason} />
       {memoryVisited&&<div className="application-surface" inert={!!settingsPage} data-surface="memory" hidden={surface!=='memory'}><MemoryPage visible={surface==='memory'} conversationId={conversationId} onManageMemory={()=>openCatalog({page:'memory'})}/></div>}
       {extensionsVisited&&<div className="application-surface" inert={!!settingsPage} data-surface="extensions" hidden={surface!=='extensions'}>
@@ -655,9 +655,9 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
       {settingsPage}
       <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
       <ToastHost />
-      {help&&<div className="modal-backdrop"><Dialog className="application-help" label={t(helpPages[help])} onClose={()=>setHelp("")}>
-        <header><h2>{t(helpPages[help])}</h2><button onClick={()=>setHelp("")}>{t("关闭")}</button></header>
-        {help==="shortcuts"?<dl>{(Object.keys(DEFAULT_SHORTCUTS) as ShortcutName[]).map(key=><div key={key}><dt>{t(({files:"打开文件",commands:"打开命令",terminal:"终端",send:"发送",save:"保存",previous:"前个会话",next:"下个会话"} as const)[key])}</dt><dd><kbd>{bound(key,preferences.shortcuts)}</kbd></dd></div>)}</dl>:<p>Modot {desktopPackage.version}</p>}
+      {help&&<div className="modal-backdrop" onClick={()=>setHelp("")}><Dialog className="application-help" label={t(helpPages[help])} onClose={()=>setHelp("")}>
+        <header><h2>{t(helpPages[help])}</h2><button type="button" className="application-help-close" onClick={()=>setHelp("")}>{t("关闭")}</button></header>
+        {help==="shortcuts"?<dl>{(Object.keys(DEFAULT_SHORTCUTS) as ShortcutName[]).map(key=><div key={key}><dt>{t(({files:"打开文件",commands:"打开命令",terminal:"终端",send:"发送",save:"保存",previous:"前个会话",next:"下个会话"} as const)[key])}</dt><dd><kbd>{bound(key,preferences.shortcuts)}</kbd></dd></div>)}</dl>:<p className="application-help-version">Modot {desktopPackage.version}</p>}
       </Dialog></div>}
     </div>
     </ResourceLinks>

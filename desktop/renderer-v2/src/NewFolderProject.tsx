@@ -172,9 +172,14 @@ export function WorkFolderSettings() {
       setBusy(false);
     }
   }
-  return <><div className="settings-line"><strong>{t("工作总目录")}</strong><button disabled={busy} onClick={() => void change()}>{t("更改")}</button></div>
+  return <div className="settings-line-block"><div className="settings-line">
+    <span className="settings-line-copy">
+      <strong>{t("工作总目录")}</strong>
+      <small>{t("新项目和独立会话的工作文件放在这里。更改只影响新建内容。")}</small>
+    </span>
+    <button type="button" disabled={busy} onClick={() => void change()}>{t("更改")}</button>
+  </div>
     <p className="work-folder-location">{data.data?.path || t("正在读取…")}</p>
-    <p>{t("新项目和独立会话的工作文件放在这里。更改只影响新建内容。")}</p>
     {(error || data.error) && <p role="alert">{error || (data.error as Error)?.message}</p>}
-  </>;
+  </div>;
 }

@@ -81,6 +81,11 @@
 }
 .restored-legacy .agent-sidebar-list details:not([open]) > .sidebar-list-actions { display:none; }
 .restored-legacy .sidebar-list-actions > button { min-height:var(--control-h-md);padding-inline:8px;border-radius:var(--radius-sm);font-size:var(--text-xs);text-align:start;color:var(--fg-default); }
+.restored-legacy .sidebar-list-actions > .sidebar-menu-sep { height:1px;margin:var(--space-1) var(--space-1);background:var(--border-hairline); }
+.restored-legacy .sidebar-list-actions > button.sidebar-action-danger { color:var(--danger-text); }
+.restored-legacy .sidebar-list-actions > button.sidebar-action-danger:enabled:hover { background-color:var(--danger-subtle);color:var(--danger-text); }
+.restored-legacy .sidebar-list-actions > button.sidebar-action-muted { color:var(--fg-subtle);cursor:default; }
+.sidebar-archive-pending { flex:none;padding:1px var(--space-1_5);border-radius:var(--radius-full);background:var(--danger-subtle);color:var(--danger-text);font-size:var(--text-2xs);font-weight:500; }
 
 /* Compact sidebar status filter pills */
 .sidebar-filter-strip {

@@ -303,8 +303,11 @@ assert.deepEqual(Array.from(mixedGroups, group=>[group.batch,group.items[0].even
   [[false,undefined],[true,'text'],[false,'pic'],[true,'write']]);
 assert.equal(mixedImages.find(item=>item.event.action_id==='pic').event.imageQueued,true);
 console.log('Projection: action replacement, replay deduplication, stable identity, child isolation and explanation attachment passed.');
-const conversationCss = require('../desktop/renderer-v2/node_modules/postcss').parse(
-  fs.readFileSync(path.join(__dirname, '../desktop/renderer-v2/src/conversation-base.css'), 'utf8'));
+const cssDir = path.join(__dirname, '../desktop/renderer-v2/src');
+const manifestCss = fs.readFileSync(path.join(cssDir, 'conversation-base.css'), 'utf8');
+const bundledCss = manifestCss.replace(/@import\s+["']([^"']+)["'];/g, (_, rel) =>
+  fs.readFileSync(path.join(cssDir, rel), 'utf8'));
+const conversationCss = require('../desktop/renderer-v2/node_modules/postcss').parse(bundledCss);
 const selectors = [];
 conversationCss.walkRules(rule => {
   for (let parent = rule.parent; parent; parent = parent.parent)
@@ -390,3 +393,20 @@ const partialPage = project([
 assert.equal(partialPage[0].text,'页外开头可见部分');
 assert.equal(partialPage[2].text,'尾段');
 console.log('Long replies keep the verified stream at settlement and leave incomplete history marked.');
+
+const duringPrepare = project([
+  {seq:1, act:'agent_thought_chunk', run_id:'prep', role:'executor', turn:1, text:'准备写文件'},
+  {seq:2, act:'tool_prepare', run_id:'prep', role:'executor', turn:1, tool:'write_project_file'},
+]);
+assert.equal(duringPrepare.length, 2);
+assert.equal(duringPrepare[1].event.act, 'tool_prepare');
+assert.equal(duringPrepare[1].event.state, 'running');
+const afterToolStarts = project([
+  {seq:1, act:'agent_thought_chunk', run_id:'prep', role:'executor', turn:1, text:'准备写文件'},
+  {seq:2, act:'tool_prepare', run_id:'prep', role:'executor', turn:1, tool:'write_project_file'},
+  {seq:3, act:'action', run_id:'prep', role:'executor', turn:1, action_id:'a1', tool:'write_project_file', state:'running'},
+]);
+assert.equal(afterToolStarts.length, 1);
+assert.equal(afterToolStarts[0].event.action_id, 'a1');
+assert.equal(afterToolStarts[0].explanation, '准备写文件');
+console.log('Transient tool_prepare displays live while streaming args and vanishes cleanly without breaking thought pairing.');

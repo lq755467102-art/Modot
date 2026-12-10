@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
 import type { DiscussionBackground } from "./generated";
+import { Button, InlineAlert } from "./ui";
 
 // `AgentHome.tsx` 保存尚未提交的讨论草稿。
 // `sourceId` 是来源会话，`projectId` 是选择时的项目快照，`associateProject` 表示是否另行关联。
@@ -32,8 +33,8 @@ export function DiscussionDraftDialog({
   const tooLarge = new TextEncoder().encode(value.background).length > 32768;
   return (
     <section className="discussion-draft">
-      <p>把这段回复带到新会话，继续提问。</p>
-      {value.excerpted && <p role="status">回复较长，已节选带入的文字。</p>}
+      <p>把这段回复作为引用背景带到新会话继续提问（不会复制之前的完整聊天记录）。</p>
+      {value.excerpted && <InlineAlert tone="info" title="回复较长，已节选带入的文字。" />}
       <details>
         <summary>编辑标题和引用内容</summary>
         <label>会话标题
@@ -50,12 +51,20 @@ export function DiscussionDraftDialog({
           关联原项目，资料权限单独选择
         </label>}
       </details>
-      {tooLarge && <p role="alert">引用超过 32 KiB，请在上面缩短内容。</p>}
-      {error && <p role="alert">{error}</p>}
-      <button type="button" className="discussion-create"
-        disabled={busy || !value.background.trim() || tooLarge} onClick={onCreate}>
-        {busy ? "正在创建…" : "新建会话"}
-      </button>
+      {tooLarge && <InlineAlert tone="danger" title="引用超过 32 KiB，请在上面缩短内容。" />}
+      {error && <InlineAlert tone="danger" title={error} />}
+      <div className="discussion-draft-actions">
+        <Button
+          variant="primary"
+          size="md"
+          className="discussion-create"
+          disabled={busy || !value.background.trim() || tooLarge}
+          loading={busy}
+          onClick={onCreate}
+        >
+          {busy ? "正在创建…" : "新建会话"}
+        </Button>
+      </div>
     </section>
   );
 }

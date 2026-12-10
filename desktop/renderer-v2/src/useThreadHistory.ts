@@ -120,7 +120,7 @@ export function useThreadHistory(
       return value;
     },
     refetchInterval: (query) =>
-      !visible ? false : query.state.data?.backlog ? 125 : running || query.state.data?.catchingUp ? document.hidden ? 750 : 250 : 4000,
+      !visible ? false : query.state.data?.backlog ? 100 : running || query.state.data?.catchingUp ? document.hidden ? 750 : 120 : 4000,
   });
   const generation = history.data?.generation;
   const pointer = pointers.get(threadId);
