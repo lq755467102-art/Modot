@@ -36,8 +36,8 @@ const contextCategories = [
 
 // 按会话和当前运行读取请求用量。只有实际记录了多个角色，才提供角色筛选。
 // `AgentHome.tsx` 提供会话与运行 ID、执行设置及保存回调，工作间挂载的也是同一个控件。
-export function LegacyContextButton({id,runId,limit,disabled,onLimitChange,onDetails}:{
-  id:string;runId?:string;limit:number;disabled:boolean;onLimitChange:(value:number)=>Promise<unknown>;onDetails:()=>void;
+export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimitChange,onDetails}:{
+  id:string;runId?:string;limit:number;modelWindow?:number;disabled:boolean;onLimitChange:(value:number)=>Promise<unknown>;onDetails:()=>void;
 }) {
   const {t}=useUiLanguage();
   const [open,setOpen]=useState(false), [value,setValue]=useState(limit);
@@ -137,7 +137,10 @@ export function LegacyContextButton({id,runId,limit,disabled,onLimitChange,onDet
   const options=limits.includes(limit)||limit<minimumContext?limits:[...limits,limit].sort((a,b)=>a-b);
   const maxIndex=options.length-1;
   const index=Math.max(0,options.indexOf(value));
-  const capacityLabel=value>=1000000?compactTokens.format(value):Math.round(value/1024)+"K";
+  const formatCompactCap=(n:number)=>n%(1024*1024)===0?`${n/(1024*1024)}M`:n>=1000000?compactTokens.format(n):n%1024===0?`${n/1024}K`:compactTokens.format(n);
+  const capacityLabel=formatCompactCap(value);
+  const effectiveWindow=modelWindow&&modelWindow>0?modelWindow:undefined;
+  const budgetClamped=value>0&&!!effectiveWindow&&value>effectiveWindow;
   // 鼠标拖动时只更新显示，松手后保存；连续键盘步进仍合并到一次写入。
   const change=(next:number)=>{
     setValue(next);
@@ -167,13 +170,17 @@ export function LegacyContextButton({id,runId,limit,disabled,onLimitChange,onDet
         <small>{windowSize?"占当前窗口的比例":"占本次估算用量的比例"}{raw?" · 仅列本次请求中有用量的来源":" · 旧记录未拆分来源"}{capacity&&!capacity.outputReservationKnown?" · 输出预留未知":""}</small>
       </>}
       <div className="context-limit-control">
-        <label htmlFor={panelId+"-limit"}>{value?t("{capacity} 上下文",{capacity:capacityLabel}):t("自动 · 按模型窗口")}</label>
+        <label htmlFor={panelId+"-limit"}>{value?t("{capacity} 上下文",{capacity:capacityLabel}):effectiveWindow?t("自动 · {capacity}",{capacity:formatCompactCap(effectiveWindow)}):t("自动 · 按模型窗口")}</label>
         <input id={panelId+"-limit"} type="range" aria-label={t("上下文上限")} aria-valuetext={value?`${value} token`:t("自动")}
           title={t("仅作用于下一轮，实际窗口受模型限制")} min={0} max={maxIndex} value={index}
           style={{"--context-limit-progress":`${index/maxIndex*100}%`} as CSSProperties} disabled={disabled||saving}
           onPointerDown={event=>{if(event.isPrimary&&event.button===0)pointer.current=event.pointerId;}}
           onChange={event=>change(options[Number(event.target.value)])}/>
         <div className="context-limit-scale" aria-hidden="true"><span>{t("自动")}</span><span>{compactTokens.format(options[maxIndex])}</span></div>
+        {budgetClamped&&<div className="context-limit-clamped" role="status">
+          <small>{t("当前模型上限为 {capacity}，实际运行将自动收紧",{capacity:formatCompactCap(effectiveWindow)})}</small>
+          <button type="button" className="context-limit-reset" disabled={disabled||saving} onClick={()=>change(0)}>{t("恢复自动")}</button>
+        </div>}
         <small>手动最低128K（131072）；API容量更低时按实际容量。估算只作展示，确认触达上限才压缩。</small>
         {error&&<small role="alert">{error}</small>}
         {id&&<button type="button" className="context-details-link" onClick={()=>{close();onDetails();}}>查看详细记录</button>}

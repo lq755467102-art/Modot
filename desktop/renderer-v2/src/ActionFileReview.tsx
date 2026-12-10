@@ -1,6 +1,7 @@
 // 在动作证据旁列出该动作涉及的文件，并把所选位置交给统一代码审查视图。
 // 主要引用方包括 `ConversationTimeline.tsx` 和 `EvidenceInspector.tsx`。
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { UiIcon } from "./UiIcon";
 import { AuditStatus } from "./AuditRoundSummary";
 import { roleLabel } from "./conversationProjection";
 import { evidenceActionState } from "./toolActivityGroups";
@@ -118,7 +119,7 @@ export function ActionFileReview({action, title, review, conversationId, onDiff,
                   if (closed) next.delete(key); else next.add(key);
                   return next;
                 })}>
-                <span aria-hidden="true">{closed ? "›" : "⌄"} </span>{directory}
+                <UiIcon name={closed ? "chevron-right" : "chevron-down"} size="sm" /> {directory}
               </button>
             </div>
             {!closed && targets.map((target, index) => {

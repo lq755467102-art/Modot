@@ -3,6 +3,7 @@
 // 主要引用方包括 `main.js`。
 
 const { ipcMain, dialog, shell, app } = require("electron");
+const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -54,6 +55,7 @@ module.exports = function install({
   closeBehavior,
   displayLanguage,
   interfaceZoom,
+  chromeTheme: chromeThemeStore,
 }) {
   // 只接受主窗口主 frame 的精确本地入口，防止预览、iframe 或其他窗口借用宿主能力。
   function origin(event) {
@@ -102,17 +104,27 @@ module.exports = function install({
     origin(event);
     return displayLanguage(value);
   });
-  const chromeColors={light:['#f3f1f3','#222024'],dark:['#1c1a1c','#f1eff1'],contrast:['#101010','#ffffff']};
-  let chromeTheme='light';
+  const chromeColors={light:['#f6f5f9','#1c1a22'],dark:['#16161f','#eeedf5'],contrast:['#0a0a0e','#ffffff']};
+  const windowBackgrounds={light:'#fcfbfd',dark:'#111117',contrast:'#000000'};
+  const win11Mica=process.platform==='win32'&&Number(os.release().split('.')[2]||0)>=22000;
+  let chromeTheme=chromeThemeStore?chromeThemeStore():'light';
   function updateChromeOverlay(factor) {
+    const win=getWindow();
+    if(!win||win.isDestroyed())return;
+    // 窗口用界面传来的颜色，prefers-color-scheme 继续反映系统主题。
+    try{win.setBackgroundColor(windowBackgrounds[chromeTheme]);}catch{}
+    if(win11Mica&&typeof win.setBackgroundMaterial==='function'&&!win.webContents.isOffscreen()){
+      try{win.setBackgroundMaterial(chromeTheme==='contrast'?'none':'mica');}catch{}
+    }
     if(process.platform==='darwin')return;
     const [color,symbolColor]=chromeColors[chromeTheme];
-    getWindow().setTitleBarOverlay({color,symbolColor,height:Math.floor(34*factor)});
+    win.setTitleBarOverlay({color,symbolColor,height:Math.floor(34*factor)});
   }
   ipcMain.handle('workbench:chrome-theme',(event,theme)=>{
     origin(event);
     if(typeof theme!=='string'||!Object.hasOwn(chromeColors,theme))throw Error('Invalid chrome theme');
     chromeTheme=theme;
+    if(chromeThemeStore){try{chromeThemeStore(theme);}catch{}}
     updateChromeOverlay(event.sender.getZoomFactor());
     return {theme};
   });
@@ -171,6 +183,7 @@ module.exports = function install({
     // Only the skill archive route carries base64, with the same 30 MiB raw limit as the importer.
     const skillImport = method === "POST" && route === "/api/v2/skills/install";
     const skillProbe = method === "GET" && /^\/api\/v2\/external-tools\/[^/]+\/probe$/.test(route);
+    const atlasRead = method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview$/.test(pathname);
     if (Buffer.byteLength(data) > (skillImport ? 40 * 1024 * 1024 + 4096 : 3 * 1024 * 1024)) {
       if (skillImport) return {status:413, body:{ok:false, error:"技能压缩包超过 30 MiB"}};
       throw Error("Request too large");
@@ -186,7 +199,7 @@ module.exports = function install({
           method,
           timeout: method==='POST' && /\/project-work\/(drafts|rollbacks|outputs)\/[0-9a-f]{32}$/.test(route) ? 0
             : method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
-            ? 15*60*1000 : skillImport || skillProbe ? 60000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname) ? 45000 : 20000,
+            ? 15*60*1000 : skillImport || skillProbe || atlasRead ? 60000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname) ? 45000 : 20000,
           headers: {
             "X-Harness-Token": readToken(),
             "X-Harness-Client-Version": "2",
@@ -214,7 +227,12 @@ module.exports = function install({
         },
       );
       req.on("error", failed);
-      req.on("timeout", () => req.destroy(Error("Backend timed out")));
+      req.on("timeout", () => {
+        if (atlasRead && !isQuitting()) {
+          resolve({ status: 504, body: { ok: false, code: "request_timeout", error: "图谱读取超时，请重试。" } });
+        }
+        req.destroy(Error("Backend timed out"));
+      });
       req.end(method === "POST" ? data : undefined);
     });
   }

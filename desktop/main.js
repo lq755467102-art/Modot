@@ -9,6 +9,7 @@
 require('./stdio-guard.cjs')()
 const { app, BrowserWindow, shell, Menu } = require('electron')
 const { spawn } = require('child_process')
+const os = require('os')
 const path = require('path')
 const fs = require('fs')
 const http = require('http')
@@ -37,16 +38,16 @@ function dataDir() {
 
 // 为 `bin/server.py` 准备运行时环境，已安装版本以自身配置隔离开发环境的模型与凭据。
 function childEnv() {
-  const env = { ...process.env, HARNESS_APP: appDir(), HARNESS_ATLAS_NODE: process.execPath,
-    HARNESS_ATLAS_NODE_MODE: 'electron' }
+  const env = { ...process.env, HARNESS_APP: appDir() }
   if (app.isPackaged) {
     env.HARNESS_DATA = dataDir()
     for (const key of ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "HARNESS_PYTHON", "HARNESS_SANDBOX_PYTHON_ROOT", "HARNESS_COMPILED_CORE",
-      "HARNESS_ATLAS_TYPESCRIPT", "MODOT_ATLAS_NODE", "MODOT_ATLAS_COMPILER"]) delete env[key]
+      "MODOT_ATLAS_NODE", "MODOT_ATLAS_COMPILER"]) delete env[key]
     // Installed profiles own their credentials, including when the developer
     // account on the same machine has configured the CLI or an unpackaged build.
     for (const key of Object.keys(env)) {
-      if (/^HARNESS_(?:(?:PLAN|REVIEW|VISION)_)?(?:BASE_URL|API_KEY|MODEL|REASONING|CTX|MAXTOK|FALLBACK_MODELS)$/i.test(key)
+      if (/^HARNESS_ATLAS_/i.test(key)
+        || /^HARNESS_(?:(?:PLAN|REVIEW|VISION)_)?(?:BASE_URL|API_KEY|MODEL|REASONING|CTX|MAXTOK|FALLBACK_MODELS)$/i.test(key)
         || /^HARNESS_(?:MODELS|CREDS)$/i.test(key)) delete env[key]
     }
     env.HARNESS_MODELS = path.join(env.HARNESS_DATA, 'models.json')
@@ -54,6 +55,8 @@ function childEnv() {
     env.PYTHONNOUSERSITE = "1"
     env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
   }
+  env.HARNESS_ATLAS_NODE = process.execPath
+  env.HARNESS_ATLAS_NODE_MODE = 'electron'
   return env
 }
 const PORT = Number(process.env.HARNESS_PORT || 18791)
@@ -92,7 +95,7 @@ let bootError = ''      // 空 = 正常；否则是**给用户看的一句话**�
 const lifecycle = require('./lifecycle-v2.cjs')({getWindow:()=>win,isQuitting:()=>quitting,quit:()=>app.quit()})
 const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken,root:ROOT,
   packageRoot:app.isPackaged ? appDir() : ROOT, dataRoot:path.dirname(tokenFile()),reconnectBackend,isQuitting:()=>quitting,
-  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom})
+  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
 
 // ★ 这个应用只访问 127.0.0.1，不该走系统代理。
@@ -188,10 +191,16 @@ function probeExisting(done) {
 // 创建加载新版渲染器与隔离预加载脚本的主窗口，关闭设置交给 `lifecycle-v2.cjs`。
 function createWindow() {
   const zoomFactor = lifecycle.interfaceZoom().percent / 100
+  const initialTheme = lifecycle.chromeTheme()
+  const themeChrome = {
+    light: { bg: '#fcfbfd', overlay: '#f6f5f9', symbol: '#1c1a22' },
+    dark: { bg: '#111117', overlay: '#16161f', symbol: '#eeedf5' },
+    contrast: { bg: '#000000', overlay: '#0a0a0e', symbol: '#ffffff' },
+  }[initialTheme] || { bg: '#fcfbfd', overlay: '#f6f5f9', symbol: '#1c1a22' }
   win = new BrowserWindow({
     width: 1260, height: 830,
     minWidth: 700, minHeight: 620,
-    backgroundColor: '#fafafa',
+    backgroundColor: themeChrome.bg,
     title: 'Modot',
     icon: path.join(__dirname, 'icons', 'modot.png'),
     // ★ 边框内化（2026-10-28 用户：「Windows 自带的边框太丑了，能像 Codex 那样内化吗」）。
@@ -200,7 +209,7 @@ function createWindow() {
     // ★ 为什么不用 frame:false + 自绘按钮：那要开一条 IPC 让页面调窗口动作，
     //   而我们刻意保持 sandbox:true、页面里没有 Node —— 不为三个按钮开那个口。
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#fafafa', symbolColor: '#22252a', height: Math.floor(34 * zoomFactor) },
+    titleBarOverlay: { color: themeChrome.overlay, symbolColor: themeChrome.symbol, height: Math.floor(34 * zoomFactor) },
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -220,6 +229,10 @@ function createWindow() {
       backgroundThrottling: false,
     },
   })
+  if (process.platform === 'win32' && Number(os.release().split('.')[2] || 0) >= 22000 &&
+      initialTheme !== 'contrast' && typeof win.setBackgroundMaterial === 'function' && !win.webContents.isOffscreen()) {
+    try { win.setBackgroundMaterial('mica') } catch {}
+  }
   if (lifecycle) lifecycle.attach(win)
   // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
   //   它是系统外观的一部分，留着就等于边框只内化了一半。

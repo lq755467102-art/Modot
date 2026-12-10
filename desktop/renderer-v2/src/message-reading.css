@@ -4,71 +4,118 @@
   @keyframes message-stream-in {from{opacity:.10;}to{opacity:1;}}
 }
 .message-table-scroll { max-width:100%;min-width:0;overflow:auto;overscroll-behavior-y:auto;overscroll-behavior-x:contain;margin-block:4px 14px; }
-.message-reading .message-table-scroll:focus-visible { outline:2px solid var(--link,#3685ec);outline-offset:2px; }
+.message-reading .message-table-scroll:focus-visible { outline:2px solid var(--link,var(--accent));outline-offset:2px; }
 .legacy-conversation .message-reading .message-table-scroll>table,
 .message-reading .message-table-scroll>table { display:table;width:max-content;min-width:100%;max-width:none;margin:0; }
 .message-code-toolbar .message-copy-feedback { flex:0 0 auto;white-space:normal;max-width:8em;overflow-wrap:anywhere; }
+
+/* Tactile inline file & resource pills */
 .message-reading a.message-resource-link:any-link {
-  color:var(--app-accent);
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  max-width:100%;
+  margin-inline:2px;
+  padding:1px 8px 1px 5px;
+  border:1px solid var(--border-hairline);
+  border-radius:var(--radius-sm);
+  background:var(--bg-surface);
+  color:var(--fg-default);
+  font-size:var(--text-xs);
+  font-weight:500;
+  line-height:1.55;
   text-decoration:none;
-  border-bottom:0;
+  vertical-align:baseline;
+  box-shadow:var(--shadow-xs);
+  transition:border-color var(--dur-fast) var(--ease-standard),background-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard);
 }
-:is(.message-reading,.legacy-conversation .message-reading) a.message-resource-link:any-link code {color:inherit;}
+:is(.message-reading,.legacy-conversation .message-reading) a.message-resource-link:any-link code {
+  color:inherit;background:transparent;border:0;padding:0;font-size:inherit;
+}
 .message-reading a.message-resource-link:hover {
-  background-color:color-mix(in srgb,currentColor 10%,transparent);
+  border-color:var(--accent-border);
+  background:var(--accent-subtle);
+  color:var(--accent-text);
+  text-decoration:none;
 }
 .message-reading a.message-resource-link:focus-visible {
-  outline:2px solid currentColor;
+  outline:2px solid var(--accent);
   outline-offset:2px;
-  border-radius:2px;
-}
-/* Reserve space on the first fragment so the marker can't wrap by itself. */
-.message-resource-link:has(> .message-file-icon) {
-  --message-file-icon-width:1.12em;
-  position:relative;
-  padding-inline-start:calc(var(--message-file-icon-width) + .28em);
-}
-.message-resource-link:has(> .message-file-icon:is([data-symbol="JSX"],[data-symbol="TSX"])) {
-  --message-file-icon-width:1.55em;
+  border-radius:var(--radius-sm);
 }
 .message-file-icon {
-  position:absolute;
-  inset-inline-start:0;
-  inset-block-start:.125em;
-  display:grid;
+  display:inline-grid;
   place-items:center;
-  inline-size:var(--message-file-icon-width);
-  block-size:1em;
+  flex:none;
+  min-width:18px;
+  height:16px;
   box-sizing:border-box;
-  padding-inline:.12em;
-  border-radius:.22em;
-  background:currentColor;
+  padding-inline:4px;
+  border-radius:var(--radius-sm);
+  background:var(--bg-hover);
+  color:var(--fg-muted);
+  font-family:var(--font-mono);
+  font-size:var(--text-2xs);
+  font-weight:600;
   line-height:1;
 }
+.message-file-icon[data-language="typescript"],
+.message-file-icon[data-language="typescriptreact"] { background:var(--info-subtle);color:var(--info-text); }
+.message-file-icon[data-language="javascript"],
+.message-file-icon[data-language="javascriptreact"] { background:var(--warning-subtle);color:var(--warning-text); }
+.message-file-icon[data-language="python"] { background:var(--success-subtle);color:var(--success-text); }
+.message-file-icon[data-language="markdown"],
+.message-file-icon[data-language="json"],
+.message-file-icon[data-language="css"],
+.message-file-icon[data-language="scss"] { background:var(--accent-subtle);color:var(--accent-text); }
 .message-file-icon[data-symbol]::before {
   content:attr(data-symbol);
-  color:var(--app-bg);
-  font-size:.64em;
-  font-weight:750;
+  color:inherit;
+  font-size:var(--text-2xs);
+  font-weight:600;
   line-height:1;
 }
-.message-file-icon svg {display:block;width:.86em;height:.86em;color:var(--app-bg);}
+.message-file-icon svg { display:block;width:12px;height:12px;color:inherit; }
 
-.message-artifact {display:inline-block;max-width:100%;}
-.message-artifact[data-picture] {display:block;margin-block:.5em;}
+/* Elevated inline & picture artifact cards */
+.message-artifact {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  max-width:100%;
+  margin:2px 2px;
+  padding:4px 10px;
+  border:1px solid var(--border-hairline);
+  border-radius:var(--radius-md);
+  background:var(--bg-surface);
+  box-shadow:var(--shadow-xs);
+  vertical-align:middle;
+}
+.message-artifact[data-picture] {
+  display:inline-flex;
+  flex-direction:column;
+  align-items:flex-start;
+  margin-block:8px;
+  padding:8px;
+  border-radius:var(--radius-lg);
+}
 .message-artifact-open {
-  display:inline-block;
+  display:inline-flex;
+  flex-direction:column;
+  align-items:flex-start;
   max-width:100%;
   border:0;
   padding:0;
   background:none;
-  color:var(--app-accent);
-  font:inherit;
+  color:var(--accent-text);
+  font-size:var(--text-xs);
+  font-weight:500;
   text-align:start;
   overflow-wrap:anywhere;
+  cursor:pointer;
 }
-.message-artifact-open:hover .message-artifact-label {text-decoration:underline;}
-.message-artifact-open:focus-visible {outline:2px solid currentColor;outline-offset:3px;border-radius:4px;}
+.message-artifact-open:hover .message-artifact-label { text-decoration:underline; }
+.message-artifact-open:focus-visible { outline:2px solid var(--accent);outline-offset:3px;border-radius:var(--radius-sm); }
 .message-artifact img {
   display:block;
   width:auto;
@@ -76,10 +123,10 @@
   max-width:100%;
   max-height:60vh;
   object-fit:contain;
-  border-radius:8px;
-  margin-block-end:.35em;
+  border-radius:var(--radius-md);
+  margin-block-end:6px;
 }
-.message-artifact small {margin-inline-start:.5em;color:var(--app-muted);}
+.message-artifact small { margin-inline-start:4px;color:var(--fg-subtle);font-size:var(--text-2xs); }
 
 .message-flowchart {min-width:0;max-width:100%;margin-block:.65em;}
 .message-reading .message-flowchart-view {

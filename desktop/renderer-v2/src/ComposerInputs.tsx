@@ -45,21 +45,29 @@ function AttachmentTile({conversationId,item,busy,onRemove,onPreview}:{
     observer.observe(tile.current);
     return()=>observer.disconnect();
   },[isImage,seen]);
-  return <div ref={tile} className="message-attachment" data-attachment-id={item.id}>
+  const mimeTone = item.mime.startsWith("video/") ? "accent" : item.mime.startsWith("audio/") ? "warning" : isImage ? "info" : "success";
+  const mimeIcon = item.mime.startsWith("video/") ? "video" : item.mime.startsWith("audio/") ? "audio" : "document";
+  const extension = item.name.includes(".") ? item.name.split(".").pop()?.toUpperCase().slice(0, 6) : "";
+  return <div ref={tile} className="message-attachment" data-attachment-id={item.id} data-kind={isImage ? "image" : "file"}>
     {isImage
       ? <button type="button" className="attachment-thumbnail" title={item.name}
           aria-label={t("预览图片 {name}",{name:item.name})} onClick={()=>onPreview(item)}>
-          {thumbnail.data&&!thumbnail.error?<img src={thumbnail.data.dataUrl} alt=""/>:<UiIcon name="image"/>}
+          {thumbnail.data&&!thumbnail.error?<img src={thumbnail.data.dataUrl} alt=""/>:<UiIcon name="image" size="md"/>}
         </button>
-      : <UiIcon name="document"/>}
-    <span title={item.name}>{item.name}</span>
-    {item.storage==="local_reference"&&<small className="attachment-reference-state"
-      title={needsReselection?t("原文件已移动或发生变化，请重新选择原文件。"):undefined}>
-      {t(needsReselection?"请重新选择原文件":"本地引用")}
-    </small>}
-    {item.copiedFrom&&<small className="attachment-reference-state">{t("会话副本")}</small>}
+      : <span className="attachment-type-badge" data-tone={mimeTone} aria-hidden="true"><UiIcon name={mimeIcon} size="md"/></span>}
+    <div className="attachment-meta">
+      <span className="attachment-name" title={item.name}>{item.name}</span>
+      <div className="attachment-tags">
+        {extension && <small className="attachment-ext">{extension}</small>}
+        {item.storage==="local_reference"&&<small className="attachment-reference-state" data-warn={needsReselection || undefined}
+          title={needsReselection?t("原文件已移动或发生变化，请重新选择原文件。"):undefined}>
+          {t(needsReselection?"请重新选择原文件":"本地引用")}
+        </small>}
+        {item.copiedFrom&&<small className="attachment-reference-state">{t("会话副本")}</small>}
+      </div>
+    </div>
     {onRemove&&<button type="button" className="attachment-remove" disabled={busy}
-      aria-label={t("移除附件 {name}",{name:item.name})} onClick={()=>onRemove(item.id)}><UiIcon name="close"/></button>}
+      aria-label={t("移除附件 {name}",{name:item.name})} onClick={()=>onRemove(item.id)}><UiIcon name="close" size="sm"/></button>}
   </div>;
 }
 

@@ -6,6 +6,7 @@ import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 from unittest.mock import patch
 from loop.provider import OpenAICompatProvider, Msg, ProviderError, Interrupted, FallbackProvider
 
@@ -37,6 +38,7 @@ class RecoveryTests(unittest.TestCase):
         pv=object.__new__(OpenAICompatProvider)
         pv.base_url='http://127.0.0.1:%d'%server.server_port
         pv.model='fixture'
+        pv.api_key='fixture'
         pv._opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         pv.timeout=2;pv.retries=retries;pv.recovery_seconds=2;pv.proxy='offline'
         pv._body=lambda *a,**kw: dict(messages=[dict(role='user',content='fixture')])
@@ -90,6 +92,53 @@ class RecoveryTests(unittest.TestCase):
         pv,seen=self.fixture([(200,b'')])
         with self.assertRaises(ProviderError) as err: pv.chat_stream([],[])
         self.assertEqual(err.exception.kind,'recovery_exhausted');self.assertEqual(len(seen),2)
+
+    def test_upstream_error_masks_the_sent_key_before_writing_recovery_receipts(self):
+        from loop.context_inspection import request_owner
+        from loop.session import Session
+
+        key = "fixture%8/opaque+account"
+        encoded_key = quote(key, safe="")
+        header_token = "fixture-other-opaque-token"
+        structured = json.dumps({"error": {
+            "status": "RESOURCE_EXHAUSTED",
+            "message": f"Quota denied for supplied key {key}. Retry later.",
+        }}).encode()
+        plaintext = f"Quota denied for {encoded_key}. Authorization: Bearer {header_token}; retry later.".encode()
+        authorizations = []
+
+        def reply(body):
+            def send(handler):
+                authorizations.append(handler.headers.get("Authorization") == "Bearer " + key)
+                handler.wfile.write(body)
+            return send
+
+        for method in ("chat", "chat_stream"):
+            with self.subTest(method=method):
+                authorizations.clear()
+                provider, seen = self.fixture([(429, reply(structured)), (429, reply(plaintext))])
+                provider.api_key = key
+                del provider._request  # Use the real request builder and Authorization header.
+                with tempfile.TemporaryDirectory() as directory:
+                    session = Session(directory)
+                    with (request_owner(session, "executor"), patch("loop.context_inspection.capture", return_value=None),
+                          self.assertRaises(ProviderError) as caught):
+                        getattr(provider, method)([Msg("user", "fixture")], [])
+                    events_text = session.events_path.read_text(encoding="utf8")
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(authorizations, [True, True])
+                self.assertEqual(caught.exception.kind, "recovery_exhausted")
+                self.assertEqual(caught.exception.__cause__.status, 429)
+                rows = [json.loads(line) for line in events_text.splitlines()]
+                events = [row for row in rows if row["act"] == "provider_recovery"]
+                self.assertEqual([(row["state"], row["httpStatus"]) for row in events],
+                                 [("waiting", 429), ("exhausted", 429)])
+                self.assertIn("RESOURCE_EXHAUSTED: Quota denied", events[0]["detail"])
+                self.assertIn("Quota denied", events[1]["detail"])
+                self.assertIn("retry later", str(caught.exception))
+                output = events_text + str(caught.exception) + str(caught.exception.__cause__)
+                for secret in (key, encoded_key, header_token):
+                    self.assertNotIn(secret, output)
 
     def test_stop_during_backoff_starts_no_new_request(self):
         pv,seen=self.fixture([(503,b'busy'),(200,OK)])

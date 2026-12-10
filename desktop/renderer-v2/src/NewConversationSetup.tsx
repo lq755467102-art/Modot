@@ -5,8 +5,10 @@ import type { PermissionMode } from "./ComposerPermissions";
 import { useRef, type ReactNode, type RefObject } from "react";
 import type { Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
-import { UiIcon } from "./UiIcon";
+import { UiIcon, type UiIconName } from "./UiIcon";
+import { ModotBrandMark } from "./ModotBrandMark";
 import { PendingMessageBubble, type PendingUserMessage } from "./ConversationTimeline";
+import type { UiMessage } from "./uiMessages";
 import "./new-conversation-setup.css";
 
 export type ConversationSetup = { projectId: string | null; title: string; workFolder: boolean };
@@ -27,7 +29,49 @@ export function newChatWorktreeRoots(project?: Project) {
   return project?.folderResourceId ? roots.filter(root => root.id === project.folderResourceId) : roots;
 }
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, permissions, model, children }: {
+const STARTER_CARDS: ReadonlyArray<{
+  id: string;
+  icon: UiIconName;
+  tone: "info" | "danger" | "success" | "accent";
+  title: UiMessage;
+  summary: UiMessage;
+  prompt: UiMessage;
+}> = [
+  {
+    id: "architecture",
+    icon: "code",
+    tone: "info",
+    title: "梳理项目架构与改动",
+    summary: "快速读懂模块职责与近期变更",
+    prompt: "帮我梳理当前项目的核心模块结构与最近的代码改动，并列出潜在风险点。",
+  },
+  {
+    id: "debug",
+    icon: "alert",
+    tone: "danger",
+    title: "排查报错与定位根因",
+    summary: "结合日志和源码找出最小修复",
+    prompt: "帮我定位这个报错的根本原因，先检查相关代码与日志再给出最小修复方案：",
+  },
+  {
+    id: "plan",
+    icon: "document",
+    tone: "success",
+    title: "整理方案与执行清单",
+    summary: "把零散想法沉淀成可落地步骤",
+    prompt: "基于当前上下文，帮我整理一份结构清晰的设计方案与分步实施清单：",
+  },
+  {
+    id: "script",
+    icon: "sparkles",
+    tone: "accent",
+    title: "编写脚本或自动化工具",
+    summary: "生成可复用脚本并附上验证命令",
+    prompt: "帮我编写一个可靠、可复用的脚本，并附上运行方式与验证步骤：",
+  },
+];
+
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, permissions, model, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -42,12 +86,14 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   onConfirm: (sendFirst: boolean) => void;
   onReturn?: () => void;
   onNewProject: () => void;
+  addMenu?: ReactNode;
   permissions: ReactNode;
   model: ReactNode;
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
   const composing = useRef(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const settings = draft.attempt?.body ?? draft;
   const project = projects.find(item => item.id === settings.projectId);
   const roots = newChatWorktreeRoots(project);
@@ -58,70 +104,116 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   const sendDisabled = feedback || sendBlocked || (!text.trim() ? t("输入内容后发送。") : "");
   const shownFeedback = feedback || (text.trim() && sendBlocked);
 
-  return <section className="new-conversation-home" aria-labelledby="new-conversation-title">
+  function applyStarter(prompt: string) {
+    const next = text.trim() ? `${text.trimEnd()}\n\n${prompt}` : prompt;
+    onText(next);
+    requestAnimationFrame(() => {
+      const field = inputRef.current;
+      if (!field) return;
+      field.focus();
+      const end = field.value.length;
+      field.setSelectionRange(end, end);
+    });
+  }
+
+  return <section className="new-conversation-home" aria-labelledby="new-conversation-title" data-sending={!!pendingMessage || undefined}>
     {onReturn && <button type="button" className="new-conversation-return" title={t("返回上个会话")}
-      aria-label={t("返回上个会话")} disabled={busy} onClick={onReturn}><UiIcon name="back"/></button>}
-    <div className="new-conversation-welcome" data-sending={!!pendingMessage||undefined}>
-      <h1 id="new-conversation-title" className={pendingMessage?"sr-only":undefined} ref={heading} tabIndex={-1}>{t("今天想做什么？")}</h1>
-      {pendingMessage && <PendingMessageBubble message={pendingMessage}/>}
-    </div>
-    <form className="new-conversation-setup" aria-label={t("开始新会话")} aria-busy={busy}
-      onCompositionStart={() => { composing.current = true; }}
-      onCompositionEnd={() => { composing.current = false; }}
-      onSubmit={event => {
-        event.preventDefault();
-        if (!composing.current && !sendDisabled) onConfirm(true);
-      }}>
-      {children}
-      <fieldset disabled={busy || !!draft.attempt} className="new-conversation-destination">
-        <legend className="sr-only">{t("会话归属和工作位置")}</legend>
-        <label className="new-conversation-destination-item" title={t("会话归属")}>
-          <UiIcon name="folder"/>
-          <select aria-label={t("归属")} value={settings.projectId ?? ""} onChange={event => onChange({
-            ...draft, projectId: event.target.value || null, worktreeResourceId: undefined,
-          })}>
-            <option value="">{t("普通会话")}</option>
-            {settings.projectId && !project && <option value={settings.projectId} disabled>{t("项目暂未列出")}</option>}
-            {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
-          </select>
-        </label>
-        <button type="button" className="new-conversation-destination-item new-conversation-project" onClick={onNewProject}
-          title={t("在当前草稿中创建项目")}>
-          <UiIcon name="plus"/>{t("新建项目")}
-        </button>
-        {settings.projectId ? <label className="new-conversation-destination-item" title={t("工作位置")}>
-          <UiIcon name="branch"/>
-          <select aria-label={t("工作位置")} value={worktree}
-            onChange={event => onChange({ ...draft, worktreeResourceId: event.target.value || undefined })}>
-            <option value="">{t("项目目录")}</option>
-            {worktree && !roots.some(root => root.id === worktree) && <option value={worktree} disabled>{t("工作树来源暂不可用")}</option>}
-            {roots.map(root => <option key={root.id} value={root.id}>{t("新建独立工作树")}{roots.length > 1 ? " · " + root.name : ""}</option>)}
-          </select>
-        </label> : <span className="new-conversation-destination-item"><UiIcon name="folder-open"/>{t("独立会话目录")}</span>}
-      </fieldset>
-      <div className="new-conversation-composer">
-        <label className="sr-only" htmlFor="agent-composer">{t("首条消息")}</label>
-        <textarea id="agent-composer" value={text} placeholder={t("输入第一条消息…")} onChange={event => onText(event.target.value)}
-          onKeyDown={event => {
-            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return;
-            event.preventDefault();
-            if (!sendDisabled) onConfirm(true);
-          }}/>
-        <div className="composer-toolbar new-conversation-toolbar">
-          {permissions}
-          {model}
-          <button type="button" className="new-conversation-confirm" disabled={busy || !!blockedReason}
-            title={draft.attempt ? undefined : t("创建会话并保留草稿")}
-            aria-describedby={feedback ? "new-conversation-feedback" : undefined}
-            onClick={() => { if (!composing.current) onConfirm(false); }}>
-            {busy ? t("准备中…") : draft.attempt ? t("核对创建回执") : t("创建会话")}
-          </button>
-          <button id="go" className="primary" type="submit" aria-label={t("发送")} title={sendDisabled || t("发送并开始会话")}
-            disabled={!!sendDisabled}><UiIcon name="send"/></button>
-        </div>
-        {error && <p className="new-conversation-feedback" role="alert">{error}</p>}
-        <p className="new-conversation-feedback" id="new-conversation-feedback" role="status">{shownFeedback}</p>
+      aria-label={t("返回上个会话")} disabled={busy} onClick={onReturn}>
+      <UiIcon name="back" size="sm" />
+      <span>{t("返回上个会话")}</span>
+    </button>}
+    <div className="new-conversation-center">
+      <div className="new-conversation-welcome" data-sending={!!pendingMessage || undefined}>
+        {!pendingMessage && (
+          <div className="new-conversation-hero">
+            <span className="new-conversation-emblem" aria-hidden="true"><ModotBrandMark /></span>
+            <h1 id="new-conversation-title" ref={heading} tabIndex={-1}>{t("今天想做什么？")}</h1>
+            <p className="new-conversation-subtitle">{t("选择一个项目或直接提问，Modot 会自动协同代码、工具与上下文。")}</p>
+          </div>
+        )}
+        {pendingMessage && <h1 id="new-conversation-title" className="sr-only" ref={heading} tabIndex={-1}>{t("今天想做什么？")}</h1>}
+        {pendingMessage && <PendingMessageBubble message={pendingMessage}/>}
       </div>
-    </form>
+      <form className="new-conversation-setup" aria-label={t("开始新会话")} aria-busy={busy}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onSubmit={event => {
+          event.preventDefault();
+          if (!composing.current && !sendDisabled) onConfirm(true);
+        }}>
+        {children}
+        <fieldset disabled={busy || !!draft.attempt} className="new-conversation-destination">
+          <legend className="sr-only">{t("会话归属和工作位置")}</legend>
+          <label className="new-conversation-destination-item new-conversation-destination-pill" title={t("会话归属")}>
+            <UiIcon name="folder" size="sm"/>
+            <select aria-label={t("归属")} value={settings.projectId ?? ""} onChange={event => onChange({
+              ...draft, projectId: event.target.value || null, worktreeResourceId: undefined,
+            })}>
+              <option value="">{t("普通会话")}</option>
+              {settings.projectId && !project && <option value={settings.projectId} disabled>{t("项目暂未列出")}</option>}
+              {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
+            </select>
+          </label>
+          <button type="button" className="new-conversation-destination-item new-conversation-project" onClick={onNewProject}
+            title={t("在当前草稿中创建项目")}>
+            <UiIcon name="plus" size="sm"/>{t("新建项目")}
+          </button>
+          {settings.projectId ? <label className="new-conversation-destination-item new-conversation-destination-pill" title={t("工作位置")}>
+            <UiIcon name="branch" size="sm"/>
+            <select aria-label={t("工作位置")} value={worktree}
+              onChange={event => onChange({ ...draft, worktreeResourceId: event.target.value || undefined })}>
+              <option value="">{t("项目目录")}</option>
+              {worktree && !roots.some(root => root.id === worktree) && <option value={worktree} disabled>{t("工作树来源暂不可用")}</option>}
+              {roots.map(root => <option key={root.id} value={root.id}>{t("新建独立工作树")}{roots.length > 1 ? " · " + root.name : ""}</option>)}
+            </select>
+          </label> : <span className="new-conversation-destination-item new-conversation-destination-hint"><UiIcon name="folder-open" size="sm"/>{t("独立会话目录")}</span>}
+        </fieldset>
+        <div className="new-conversation-composer">
+          <label className="sr-only" htmlFor="agent-composer">{t("首条消息")}</label>
+          <textarea ref={inputRef} id="agent-composer" value={text} placeholder={t("输入第一条消息…")} onChange={event => onText(event.target.value)}
+            onKeyDown={event => {
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return;
+              event.preventDefault();
+              if (!sendDisabled) onConfirm(true);
+            }}/>
+          <div className="composer-toolbar new-conversation-toolbar">
+            {addMenu}
+            {permissions}
+            {model}
+            <button type="button" className="new-conversation-confirm" disabled={busy || !!blockedReason}
+              title={draft.attempt ? undefined : t("创建会话并保留草稿")}
+              aria-describedby={feedback ? "new-conversation-feedback" : undefined}
+              onClick={() => { if (!composing.current) onConfirm(false); }}>
+              {busy ? t("准备中…") : draft.attempt ? t("核对创建回执") : t("创建会话")}
+            </button>
+            <button id="go" className="primary" type="submit" aria-label={t("发送")} title={sendDisabled || t("发送并开始会话")}
+              disabled={!!sendDisabled}><UiIcon name="send"/></button>
+          </div>
+          {error && <p className="new-conversation-feedback" role="alert">{error}</p>}
+          <p className="new-conversation-feedback" id="new-conversation-feedback" role="status">{shownFeedback}</p>
+        </div>
+      </form>
+      {!pendingMessage && (
+        <div className="new-conversation-starters" role="group" aria-label={t("快捷操作")}>
+          {STARTER_CARDS.map(card => (
+            <button
+              key={card.id}
+              type="button"
+              className="new-conversation-starter-card"
+              disabled={busy || !!draft.attempt}
+              onClick={() => applyStarter(t(card.prompt))}
+            >
+              <span className="new-conversation-starter-icon" data-tone={card.tone} aria-hidden="true">
+                <UiIcon name={card.icon} size="md" />
+              </span>
+              <span className="new-conversation-starter-copy">
+                <strong>{t(card.title)}</strong>
+                <small>{t(card.summary)}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   </section>;
 }

@@ -279,17 +279,40 @@ def model_window(session, provider):
     return getattr(session, 'context_model_limits', {}).get(key) or None
 
 
+def provider_capability_limit(provider, field):
+    caps = getattr(provider, 'model_capabilities', None)
+    if not isinstance(caps, dict):
+        return 0
+    value = caps.get(field)
+    return value if type(value) is int and 0 < value <= 2**53 - 1 else 0
+
+
+def discover_model_window(provider, *, timeout=20.0):
+    declared_total = provider_capability_limit(provider, 'totalContextTokens')
+    if declared_total:
+        return declared_total
+    from .limits import probe_window
+
+    # If the saved catalogue declares an input limit, a new input-only field
+    # is not a total window from which to reserve output tokens again.
+    return probe_window(
+        getattr(provider, 'base_url', ''), getattr(provider, 'api_key', ''), getattr(provider, 'model', ''),
+        timeout=timeout, allow_input_hint=not provider_capability_limit(provider, 'maxInputTokens'),
+    )
+
+
 def capacity_for(session,provider):
     limits=getattr(session,'context_model_limits',None)
     selected=getattr(session,'context_user_limit',0)
+    cap_input=provider_capability_limit(provider,'maxInputTokens')
     if limits is None:
-        values=[n for n in (selected,getattr(session,'request_context_limit',0)) if n]
+        values=[n for n in (selected,getattr(session,'request_context_limit',0),
+                            provider_capability_limit(provider,'totalContextTokens'),cap_input) if n]
         return min(values) if values else 0
     key=fingerprint(dict(endpoint=provider.base_url,model=provider.model))
     if key not in limits:
-        from .limits import probe_window
-        limits[key]=getattr(provider,'request_context_limit',0) or probe_window(provider.base_url,provider.api_key,provider.model,timeout=3) or 0
-    values=[n for n in (limits[key],selected) if n]
+        limits[key]=getattr(provider,'request_context_limit',0) or discover_model_window(provider,timeout=3) or 0
+    values=[n for n in (limits[key],cap_input,selected) if n]
     return min(values) if values else 0
 
 

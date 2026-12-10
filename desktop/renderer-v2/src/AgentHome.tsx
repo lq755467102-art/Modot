@@ -11,7 +11,7 @@ import { nextRunLabel, ScheduledTasks } from "./ScheduledTasks";
 import { RetainedDialog } from "./RetainedDialog";
 import { Dialog } from "./Dialog";
 import { LegacyContextButton } from "./LegacyRunStatus";
-import { ComposerModel, useComposerModel } from "./ComposerModel";
+import { ComposerModel, modelInputCeiling, useComposerModel } from "./ComposerModel";
 import {callResult,groupToolActivity,timelineToolCall} from "./toolActivityGroups";
 import { parentEvent, pendingQuestion, projectConversation, recordedNativeRuns, roleLabel } from "./conversationProjection";
 import { CodeReviewDrawer } from "./CodeReviewDrawer";
@@ -36,7 +36,7 @@ import { useConversationReview } from "./useConversationReview";
 import { useWorkroomFileRequests } from "./useWorkroomFileRequests";
 import { useComposerDrafts } from "./useComposerDrafts";
 import { useConversationAttachments } from "./useConversationAttachments";
-import { useComposerRequests } from "./useComposerRequests";
+import { useComposerRequests, type RunningSendMode } from "./useComposerRequests";
 import { conversationsKey, useNewConversationCreation, useNewConversationSetup } from "./useNewConversationCreation";
 import { useConversationProjects } from "./useConversationProjects";
 import { useConversationNavigation } from "./useConversationNavigation";
@@ -118,6 +118,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const { drafts, draft, setDrafts, appendSavedDraft, busy, isSubmitting, setBusy,
     pendingMessage, presentMessage, settleMessage } = composerDrafts;
   const { sendComposerMessage, sendExistingReply } = useComposerRequests();
+  const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>(() => {
+    const saved = loadJSON<string>("composer-running-send-mode", "steer");
+    return saved === "interrupt_now" || saved === "queued" ? saved : "steer";
+  });
+  useEffect(() => { saveJSON("composer-running-send-mode", runningSendMode); }, [runningSendMode]);
   const [executionOwners, setExecutionOwners] = useState<
     Record<string, boolean>
   >({});
@@ -412,7 +417,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       const runId = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision: currentScope.data?.revision,
         attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
-        execution: execution.data, fallback: newExecution,
+        sendMode: runningSendMode, execution: execution.data, fallback: newExecution,
       });
       settleMessage(id, outgoing.id, runId);
       setWebSources(old => old[id] ? {...old,[id]:old[id].map(item =>
@@ -822,22 +827,35 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             !selectedAttachmentIds.includes(item.id))}
           onPickFiles={pickComposerFiles} onAttach={id=>addAttachmentSelection(selected,id,false)} onAppend={appendComposerDraft}/>
         {draftOwner && (attachmentsOpen || !!attachments.data?.attachments.length) &&
-          <button type="button" aria-label={t("管理附件")} title={t("管理附件")} aria-expanded={attachmentsOpen}
-            aria-controls="composer-attachment-manager" onClick={()=>setAttachmentsOpen(value=>!value)}><UiIcon name="document"/></button>}
+          <button type="button" className="composer-attach-trigger" aria-label={t("管理附件")} title={t("管理附件")} aria-expanded={attachmentsOpen}
+            aria-controls="composer-attachment-manager" onClick={()=>setAttachmentsOpen(value=>!value)}>
+            <UiIcon name="paperclip" size="md"/>
+            {selectedAttachmentIds.length > 0 && <span className="composer-attach-count">{selectedAttachmentIds.length}</span>}
+          </button>}
         {permissionControl}
         <span className="cspacer"/>
         <ComposerModel key={"composer-model:" + selected} control={modelControl} onSettings={openSettings}
           sessionBudget={execution.data && !execution.error ? chosen.contextLimit ?? 0 : undefined}
+          budgetDisabled={scopeBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
+          onResetSessionBudget={() => saveContextLimit(0)}
           onRequestDetails={() => {
             openConversationDetails();
             setContextOpen(true);
           }}/>
         <LegacyContextButton key={selected} id={selected} runId={thread?.runtime?.run_id} limit={chosen.contextLimit||0}
+          modelWindow={modelInputCeiling(models.data?.effective?.main?.capabilities)}
           disabled={scopeBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
           onLimitChange={saveContextLimit} onDetails={()=>{
             openConversationDetails();
             setContextOpen(true);
           }}/>
+        {runtime?.active&&!nativeEnd&&!thread?.subtaskOf&&<select className="composer-send-mode" data-composer-send-mode
+          aria-label={t("运行中插话方式")} title={t("选择运行中发送消息的打断方式")}
+          value={runningSendMode} onChange={e=>setRunningSendMode(e.target.value as RunningSendMode)}>
+          <option value="steer">{t("等本步完成再插话")}</option>
+          <option value="interrupt_now">{t("立即打断重审")}</option>
+          <option value="queued">{t("等本轮结束再发送")}</option>
+        </select>}
         {runtime?.active&&!nativeEnd&&<button type="button" id="stop" title={t("停止")} aria-label={t("请求停止")} disabled={!!thread?.subtaskOf}
           onClick={()=>api(`${base}/threads/${selected}/stop`,{}).then(()=>conversations.refetch()).catch(fail)}><UiIcon name="stop"/></button>}
         <button id="go" className="primary" type="submit" disabled={!!sendFeedback} aria-label={t("发送")} title={sendFeedback||t("发送")}><UiIcon name="send"/></button>
@@ -879,7 +897,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     slots={{bar:selected ? bar : null,sidebar,caption,composer:selected ? composer : null,
     feed:!selected ? <NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
             blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
-            onNewProject={openProjectCreation} sendBlocked={firstSendBlocked} permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} sessionBudget={newExecution.contextLimit ?? 0}/>}
+            onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
+            addMenu={<ComposerAddMenu owner="" allowFiles={false} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={() => {}} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
+            permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
             onChange={destination.update}
             onText={text=>setDrafts(old=>({...old,[inputOwner]:text}))} onConfirm={sendFirst=>void confirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{

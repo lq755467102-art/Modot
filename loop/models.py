@@ -46,10 +46,11 @@ from .model_catalog import PROVIDERS, model_source, request_headers
 
 # 角色名 → 环境变量前缀（和 provider 里那套保持一致）
 ROLES = {"main": "HARNESS", "review": "HARNESS_REVIEW", "plan": "HARNESS_PLAN",
-         "vision": "HARNESS_VISION"}
+         "vision": "HARNESS_VISION", "atlas": "HARNESS_ATLAS"}
 # 称呼统一（2026-10-29 用户：「不用本我、自我来称呼 agent 了」）：
 #   执行者 = 干活的那个；测试者 = 复核的那个；规划者 = 定契约/方向的那个
-ROLE_CN = {"main": "执行者", "review": "测试者", "plan": "规划者", "vision": "视觉核心模型"}
+ROLE_CN = {"main": "执行者", "review": "测试者", "plan": "规划者", "vision": "视觉核心模型",
+           "atlas": "图谱副核心"}
 
 
 def path() -> Path:

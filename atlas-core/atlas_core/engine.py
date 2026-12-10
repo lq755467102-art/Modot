@@ -1,5 +1,7 @@
 """Build deterministic snapshots from approved source files and Git trees."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -13,7 +15,7 @@ import tokenize
 
 from .boundaries import (
     BoundaryError, CONFIG_NAME, checked_path, is_excluded, is_link, load_boundaries,
-    module_for, open_source, parse_boundaries, project_root,
+    module_for, open_source, parse_boundaries, project_path_parts, project_root,
 )
 from .contracts import ATLAS_SCHEMA_VERSION, validate_atlas
 from .python_extractor import PythonExtractor
@@ -42,6 +44,34 @@ def _known_binary(path):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _ordered_facts(facts, name):
+    rows = [row for result in facts for row in result[name]]
+    fields = {
+        "edges": ("kind", "line", "path", "source", "target"),
+        "unresolved": ("kind", "line", "name", "path", "reason", "source"),
+    }.get(name)
+    if fields is not None:
+        members = set(fields)
+        if all(isinstance(row, dict) and row.keys() == members and type(row["line"]) is int for row in rows):
+            quote = json.encoder.encode_basestring
+            try:
+                # Identical JSON object layouts compare by their encoded
+                # scalar values in key order. Keep JSON's escaping and decimal
+                # ordering so this is the same as sorting by the full object.
+                if name == "edges":
+                    return tuple(sorted(rows, key=lambda r: (
+                        quote(r["kind"]), str(r["line"]), quote(r["path"]),
+                        quote(r["source"]), quote(r["target"]),
+                    )))
+                return tuple(sorted(rows, key=lambda r: (
+                    quote(r["kind"]), str(r["line"]), quote(r["name"]),
+                    quote(r["path"]), quote(r["reason"]), quote(r["source"]),
+                )))
+            except TypeError:
+                pass
+    return tuple(sorted(rows, key=_json))
 
 
 @dataclass(frozen=True)
@@ -79,6 +109,12 @@ class AtlasEngine:
         self._working_sources = None
         self.files_read = ()
 
+    def seed_python_cache(self, source, paths):
+        """Reuse parse facts for same-project paths with identical source bytes."""
+        if source.root != self.root:
+            raise BoundaryError("Seed snapshots of the same logical project.")
+        self.python.seed_cache(source.python, paths)
+
     def _check_count(self, count):
         if count > self.limits.max_files:
             raise BoundaryError("Project scan exceeds max_files.")
@@ -93,6 +129,9 @@ class AtlasEngine:
                 # Do not descend into either an internal or escaping link.
                 continue
             if stat.S_ISDIR(info.st_mode):
+                # Never descend into nested git worktrees / sub-repositories inside the checkout.
+                if os.path.lexists(child / ".git"):
+                    continue
                 yield from self._walk(checked_path(self.root, relative))
             elif stat.S_ISREG(info.st_mode) and not _known_binary(relative):
                 yield relative
@@ -104,22 +143,42 @@ class AtlasEngine:
             raise BoundaryError(f"Source exceeds max_file_bytes: {path}")
         return raw
 
+    def _nested_checkout(self, relative):
+        path = checked_path(self.root, relative, missing_ok=True)
+        nested = None
+        for parent in path.parents:
+            if parent == self.root or not parent.is_relative_to(self.root):
+                break
+            if os.path.lexists(parent / ".git"):
+                nested = parent.relative_to(self.root).as_posix()
+        return nested
+
     def scan(self, changed_paths=None):
-        """Incremental mode reads only the changed paths supplied by the host."""
+        """Read only changed paths unless a checkout boundary changed."""
+        if changed_paths is not None:
+            if self._working_sources is None:
+                raise ValueError("Start with a full project scan before applying file updates.")
+            changed_paths = sorted(set(changed_paths))
+            # An added or removed checkout marker changes membership for the entire subtree.
+            parts = [project_path_parts(path) for path in changed_paths]
+            if any(len(path) > 1 and path[-1] == ".git" for path in parts):
+                changed_paths = None
         rules = load_boundaries(self.root, byte_limit=self.limits.max_file_bytes)
         if changed_paths is None:
             paths = self._walk(self.root)
             sources = {}
         else:
-            if self._working_sources is None:
-                raise ValueError("Start with a full project scan before applying file updates.")
-            paths = sorted(set(changed_paths))
+            paths = changed_paths
             sources = self._working_sources.copy()
         reads = []
         for index, path in enumerate(paths, 1):
             if changed_paths is None:
                 self._check_count(index)
             if is_excluded(path):
+                continue
+            if changed_paths is not None and (nested := self._nested_checkout(path)):
+                prefix = nested + "/"
+                sources = {name: raw for name, raw in sources.items() if not name.startswith(prefix)}
                 continue
             if _known_binary(path):
                 checked_path(self.root, path, missing_ok=True)
@@ -216,19 +275,36 @@ class AtlasEngine:
                 py_sources[path] = text
             elif suffix in _TS or Path(path).name in {"tsconfig.json", "jsconfig.json", "package.json"}:
                 ts_sources[path] = text
-        facts = [self.python.extract(py_sources)]
-        if ts_sources and any(Path(path).suffix.lower() in _TS for path in ts_sources) and self.typescript is None:
-            raise ValueError("Supply a trusted TypeScript extractor to scan TypeScript or JavaScript.")
-        if self.typescript is not None:
-            facts.append(self.typescript.extract(ts_sources))
+        if py_sources and ts_sources and self.typescript is not None:
+            facts = self._extract_mixed(py_sources, ts_sources)
+        else:
+            facts = [self.python.extract(py_sources)]
+            if self.typescript is not None:
+                facts.append(self.typescript.extract(ts_sources))
+            elif any(Path(path).suffix.lower() in _TS for path in ts_sources):
+                raise ValueError("Supply a trusted TypeScript extractor to scan TypeScript or JavaScript.")
         revision = sha256(_json(files).encode("utf-8")).hexdigest()
-        kinds = {
-            key: tuple(sorted((row for result in facts for row in result[key]), key=_json))
-            for key in ("nodes", "edges", "unresolved")
-        }
+        kinds = {key: _ordered_facts(facts, key) for key in ("nodes", "edges", "unresolved")}
         snapshot = Snapshot(str(self.root), revision, files, rules=rules, **kinds)
         self._cache(snapshot)
         return snapshot
+
+    def _extract_mixed(self, py_sources, ts_sources):
+        # Keep the compiler pipes owned by this thread as Python parses alongside Node.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            python = worker.submit(self.python.extract, py_sources)
+            try:
+                try:
+                    typescript = self.typescript.extract(ts_sources)
+                except BaseException:
+                    # Keep Python failures first, as in the serial path.
+                    python.result()
+                    raise
+                return [python.result(), typescript]
+            except BaseException:
+                with suppress(OSError):
+                    self.typescript.close()
+                raise
 
     def _cache(self, snapshot):
         directory = cache_directory(self.root, self.cache_root)
@@ -345,7 +421,7 @@ def anchor_for(symbol, snapshot):
     }
 
 
-def graph_delta(before, after, *, run_id=None):
+def graph_delta(before, after, *, run_id=None, validate=True):
     """Compare two scoped snapshots using stable symbol identity and file digests."""
     if before.project_root != after.project_root:
         raise BoundaryError("Compare snapshots of the same logical project.")
@@ -381,7 +457,7 @@ def graph_delta(before, after, *, run_id=None):
             entrypoint = dict(kind="export", name=node["name"], signature=node.get("signature", node["name"]))
         if entrypoint:
             entrypoints.append(dict(entrypoint, id=node["id"], anchor=anchor_for(node, after), provenance="structure"))
-    return validate_atlas({
+    report = {
         "schema": ATLAS_SCHEMA_VERSION,
         "scope": {"projectRoot": after.project_root, "baseRevision": before.revision,
                   "headRevision": after.revision, "runId": run_id},
@@ -391,4 +467,5 @@ def graph_delta(before, after, *, run_id=None):
                       "unresolved": list(after.unresolved)},
         "behaviorPlane": {"bindings": [], "steps": [], "entrypoints": entrypoints, "deliverables": []},
         "consistencyAlerts": [],
-    })
+    }
+    return validate_atlas(report) if validate else report

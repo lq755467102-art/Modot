@@ -1,0 +1,347 @@
+:where(.legacy-conversation):is(.skempty), :where(.legacy-conversation) :is(.skempty){padding:18px;color:var(--faint);font-size:var(--text-xs);line-height:1.8}
+:where(.legacy-conversation):is(.skcard), :where(.legacy-conversation) :is(.skcard){border:1px solid var(--border-hairline);border-radius:var(--radius-md);padding:10px 12px;background:var(--panel)}
+:where(.legacy-conversation):is(.sk-top), :where(.legacy-conversation) :is(.sk-top){display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}
+:where(.legacy-conversation):is(.sk-name), :where(.legacy-conversation) :is(.sk-name){font-size:var(--text-sm);font-weight:600;color:var(--fg-default)}
+:where(.legacy-conversation):is(.sk-lv), :where(.legacy-conversation) :is(.sk-lv){font-size:var(--text-2xs);color:var(--fg-muted);background:var(--bg-sidebar);border-radius:var(--radius-sm);padding:0 5px}
+:where(.legacy-conversation):is(.sk-desc), :where(.legacy-conversation) :is(.sk-desc){margin-top:3px;font-size:var(--text-xs);color:var(--dim);line-height:1.6}
+:where(.legacy-conversation):is(.sk-meta), :where(.legacy-conversation) :is(.sk-meta){margin-top:6px;font-size:var(--text-2xs);color:var(--faint);word-break:break-all;
+    font-family:var(--font-mono)}
+:where(.legacy-conversation):is(.sk-act), :where(.legacy-conversation) :is(.sk-act){margin-top:8px;display:flex;gap:7px}
+:where(.legacy-conversation):is(.sk-body), :where(.legacy-conversation) :is(.sk-body){white-space:pre-wrap;word-break:break-word;font-size:var(--text-xs);line-height:1.72;
+    margin-top:9px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:var(--radius-md);
+    padding:9px 11px;max-height:360px;overflow:auto;color:var(--fg-default)}
+:where(.legacy-conversation):is(.spfoot), :where(.legacy-conversation) :is(.spfoot){flex:0 0 auto;margin:0;font-size:var(--text-2xs);color:var(--faint);line-height:1.7}
+:where(.legacy-conversation):is(.splist), :where(.legacy-conversation) :is(.splist){display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));align-content:start;gap:12px}
+:where(.legacy-conversation):is(.splist .skcard), :where(.legacy-conversation) :is(.splist .skcard){display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:6px;
+    height:112px;box-sizing:border-box;min-width:0;text-align:start;color:var(--ink);border-color:var(--line)}
+:where(.legacy-conversation):is(.splist .sk-name,.splist .sk-desc,.splist .sk-status), :where(.legacy-conversation) :is(.splist .sk-name,.splist .sk-desc,.splist .sk-status){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.splist .sk-name), :where(.legacy-conversation) :is(.splist .sk-name){color:inherit}
+:where(.legacy-conversation):is(.splist .sk-status), :where(.legacy-conversation) :is(.splist .sk-status){color:var(--dim)}
+:where(.legacy-conversation):is(.extension-detail), :where(.legacy-conversation) :is(.extension-detail){width:min(560px,90vw);max-height:80vh;box-sizing:border-box;overflow:auto;
+    padding:16px;border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--panel);color:var(--ink)}
+:where(.legacy-conversation):is(.extension-detail::backdrop), :where(.legacy-conversation) :is(.extension-detail::backdrop){background:var(--bg-backdrop)}
+:where(.legacy-conversation):is(.extension-detail header), :where(.legacy-conversation) :is(.extension-detail header){display:flex;align-items:center;justify-content:space-between;gap:8px}
+/* 技能模式下让输入区让位：这一页不需要说话 */
+:where(.legacy-conversation):is(.legacy-conversation.skillmode .composer,.legacy-conversation.skillmode .cresize,.legacy-conversation.skillmode #feedcap), :where(.legacy-conversation) :is(.legacy-conversation.skillmode .composer,.legacy-conversation.skillmode .cresize,.legacy-conversation.skillmode #feedcap){display:none}
+/* ── 会话项：**一行**（标题左、时间右）──
+     ★ 原来是两行（标题 + "今天 01:15 · 27 条"）。改成一行不是为了省地方，
+       是为了让**时间成一列**：右对齐的一列时间可以竖着扫，
+       而"每天在标题下面换一行"的写法，扫的时候眼睛得上下折返。
+     ★ 条数去掉了：它不是人判断"这条要不要打开"的依据，
+       而它占的正是时间那一栏。要看条数可以 hover 看 title。
+     ★ 删除从"hover 就出现在鼠标路径上的 ×"收进「⋯」菜单 —— 删除不可逆、改名可逆，
+       把不可逆的那个做成最容易误点的形状，是风险不对称。 */
+:where(.legacy-conversation):is(.sess), :where(.legacy-conversation) :is(.sess){position:relative;display:flex;align-items:center;gap:8px;
+    padding:6px 26px 6px 9px;border-radius:var(--radius-md);cursor:pointer;margin:1px 0}
+:where(.legacy-conversation):is(.sess:hover), :where(.legacy-conversation) :is(.sess:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.sess.on), :where(.legacy-conversation) :is(.sess.on){background:var(--bg-hover)}
+:where(.legacy-conversation):is(.sess .dot), :where(.legacy-conversation) :is(.sess .dot){width:6px;height:6px;border-radius:var(--radius-full);background:var(--success);
+    flex:0 0 auto;box-shadow:0 0 0 3px var(--focus-ring)}
+:where(.legacy-conversation):is(.sess .ntx), :where(.legacy-conversation) :is(.sess .ntx){flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap;font-size:var(--text-xs);color:var(--ink-2)}
+:where(.legacy-conversation):is(.sess.on .ntx), :where(.legacy-conversation) :is(.sess.on .ntx){color:var(--fg-default)}
+:where(.legacy-conversation):is(.sess .mt), :where(.legacy-conversation) :is(.sess .mt){flex:0 0 auto;font-size:var(--text-2xs);color:var(--faint);white-space:nowrap}
+:where(.legacy-conversation):is(.sess .more), :where(.legacy-conversation) :is(.sess .more){position:absolute;right:3px;top:50%;transform:translateY(-50%);
+    width:20px;height:20px;line-height:18px;text-align:center;border:0;
+    background:transparent;border-radius:var(--radius-sm);color:var(--faint);cursor:pointer;
+    font-size:var(--text-md);padding:0;display:none}
+:where(.legacy-conversation):is(.sess .more), :where(.legacy-conversation) :is(.sess .more){position:absolute;right:4px;top:5px;width:20px;height:20px;
+    line-height:18px;text-align:center;border:0;background:transparent;
+    border-radius:var(--radius-sm);color:var(--faint);cursor:pointer;font-size:var(--text-md);padding:0;
+    display:none}
+:where(.legacy-conversation):is(.sess:hover .more), :where(.legacy-conversation) :is(.sess:hover .more){display:block}
+:where(.legacy-conversation):is(.sess .more:hover), :where(.legacy-conversation) :is(.sess .more:hover){background:var(--bg-hover);color:var(--ink-2)}
+/* 会话的「⋯」菜单：fixed 定位，不受列表滚动裁切 */
+:where(.legacy-conversation):is(.sessmenu), :where(.legacy-conversation) :is(.sessmenu){position:fixed;z-index:var(--z-dropdown);background:var(--panel);border:1px solid var(--border-control);
+    border-radius:var(--radius-md);box-shadow:var(--shadow-lg);padding:3px;
+    min-width:132px}
+:where(.legacy-conversation):is(.sessmenu button), :where(.legacy-conversation) :is(.sessmenu button){display:block;width:100%;text-align:left;border:0;background:transparent;
+    padding:5px 10px;border-radius:var(--radius-sm);font:inherit;font-size:var(--text-xs);color:var(--ink-2);cursor:pointer}
+:where(.legacy-conversation):is(.sessmenu button:hover), :where(.legacy-conversation) :is(.sessmenu button:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.sessmenu button.danger), :where(.legacy-conversation) :is(.sessmenu button.danger){color:var(--danger-text)}
+:where(.legacy-conversation):is(.sessmenu button.danger:hover), :where(.legacy-conversation) :is(.sessmenu button.danger:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.flowtabs), :where(.legacy-conversation) :is(.flowtabs){display:flex;align-items:center;gap:18px;flex:0 0 auto;padding:0 2px}
+:where(.legacy-conversation):is(.flowtab), :where(.legacy-conversation) :is(.flowtab){position:relative;border:0;background:transparent;padding:3px 0 7px;
+    color:var(--faint);font-size:var(--text-xs);cursor:pointer}
+:where(.legacy-conversation):is(.flowtab:hover), :where(.legacy-conversation) :is(.flowtab:hover){color:var(--ink)}
+:where(.legacy-conversation):is(.flowtab.on), :where(.legacy-conversation) :is(.flowtab.on){color:var(--ink);font-weight:600}
+:where(.legacy-conversation):is(.flowtab.on::after), :where(.legacy-conversation) :is(.flowtab.on::after){content:'';position:absolute;left:0;right:0;bottom:0;height:2px;
+    border-radius:var(--radius-sm);background:var(--blue)}
+/* ── 思考折叠块：按轮次排在**这一轮正文上方**（2026-10-31 用户定稿）──
+     不是页面顶部一个独立区域，而是文档流里的一段：
+     思考块A → 正文A → 思考块B → 正文B。这样"这段话是哪段思考换来的"对得上。 */
+:where(.legacy-conversation):is(.thinkblock), :where(.legacy-conversation) :is(.thinkblock){margin:2px 0 6px;border:0;background:transparent}
+:where(.legacy-conversation):is(.thinkblock > summary), :where(.legacy-conversation) :is(.thinkblock > summary){list-style:none;cursor:pointer;user-select:none;
+    display:flex;align-items:center;gap:7px;padding:4px 2px;
+    color:var(--faint);font-size:var(--text-xs);letter-spacing:.02em}
+:where(.legacy-conversation):is(.thinkblock > summary::-webkit-details-marker), :where(.legacy-conversation) :is(.thinkblock > summary::-webkit-details-marker){display:none}
+:where(.legacy-conversation):is(.thinkblock > summary:hover), :where(.legacy-conversation) :is(.thinkblock > summary:hover){color:var(--ink)}
+:where(.legacy-conversation):is(.thinkblock .tp-ico), :where(.legacy-conversation) :is(.thinkblock .tp-ico){font-size:var(--text-xs);opacity:.75}
+:where(.legacy-conversation):is(.thinkblock:not([open]) > summary .tp-ico), :where(.legacy-conversation) :is(.thinkblock:not([open]) > summary .tp-ico){display:inline-block;transform:rotate(-90deg)}
+:where(.legacy-conversation):is(.thinkblock .thinkbody), :where(.legacy-conversation) :is(.thinkblock .thinkbody){padding:2px 0 4px 4px;max-height:40vh;
+    overflow-y:auto;overflow-x:hidden}
+/* 块里的过程卡不再各自描边：整块已经是一个容器，里面再套边框就是边界套边界。 */
+:where(.legacy-conversation):is(.thinkbody .procfold,.thinkbody .reasoning), :where(.legacy-conversation) :is(.thinkbody .procfold,.thinkbody .reasoning){border:0;background:transparent;box-shadow:none}
+/* ★ 正文容器与背景同色、没有边框（2026-10-31 用户截图：两侧那条线很费眼睛）。
+     正文不是"一张卡片"，它就是写在页面上的内容；容器只负责滚动和内边距。 */
+:where(.legacy-conversation):is(.feed), :where(.legacy-conversation) :is(.feed){flex:1;overflow-y:auto;overflow-x:hidden;background:transparent;
+    border:0;border-radius:0;padding:4px 2px 12px;font-size:var(--text-sm);line-height:1.72}
+/* ★ overflow-x:hidden：正文里随便一句长路径就能把整条流撑出横向滚动条，
+     而那条横条横在底部一整天 —— 看着就是"没收拾干净"。真要横向滚动的地方
+     （代码块、表格）自己带 overflow:auto。 */
+/* ── 结构化渲染 ──
+     ★ 一次改版（2026-10-24）：从「卡片式」改成「连续流」。
+       原因：我第一版抄的是 Codex **CLI** 的形态 —— 终端里没有别的表达手段，
+       只能靠边框和色带把内容隔开。但那是 CLI 的限制，不是好设计。
+       WorkBuddy 那种 GUI 的做法是用**间距、缩进、淡色**表达层次，
+       不用边框把一次工作切成碎块 —— 碎块看起来像几件不相干的事，
+       而实际上它是一次连续的、有因果的工作。
+       所以：去掉边框和底色，只留左边一条细线表示"这是一次动作"。 */
+/* 消息：**用户靠右、agent 靠左**，一眼分得出谁说的。
+     ★ 这是第三次改这块的形态，前两次都错在"抄错了对象"：
+       第一次抄 Codex CLI（全是等宽文本行，只能用边框分隔），
+       第二次去掉边框改连续流（方向对），但没有左右之分 —— 人还是要一行行读才知道谁说的。
+       现在照 WorkBuddy 那种对话形态：右侧气泡 = 你说的，左侧 = 它说的。 */
+:where(.legacy-conversation):is(.msg), :where(.legacy-conversation) :is(.msg){display:flex;margin:9px 0;align-items:flex-start}
+/* ★ display:block 是必须写的：这条 .body 以前继承到了布局容器的 display:grid，
+     于是每段回复都被排成三列窄条、时间戳被拉成一竖行。
+     写死 display 比"指望没人撞名"可靠。
+     ★★ 这里**不许**再写 line-height / white-space：
+       它们曾经把 `.md` 的 14px/22px 覆盖成 1.75（= 24.5px，实测量到），
+       而且 pre-wrap 会把源码里的换行也保留下来，和 markdown 的 <p> 段距叠在一起 ——
+       人看到的就是"行距很高 + 一段话散成好几截"。
+       正文的排版只由 `.md` 一套规则说了算。 */
+/* ★ width:100% 是必须的：flex item 的宽度默认由**内容**决定，
+     于是 max-width 只是个上限、正文实际只有 491px，右边白白空出 160px
+     （实测就是它 —— 用户说的"say 有一大段空白"有一半来自这里）。 */
+:where(.legacy-conversation):is(.msg .body), :where(.legacy-conversation) :is(.msg .body){display:block;width:100%;word-break:break-word;position:relative;min-width:0}
+/* ★ 用户气泡是右对齐的，如果只给 .msg.agent 让位，它会一直伸到批注底下 ——
+     截图里"用户的发言直接顶出去了"就是这个。两边都要让出 182。 */
+/* ★ 用户气泡是右对齐的：**给容器留右边距**（而不是压窄气泡本身），
+     这样它仍然贴右、仍然是 76% 宽、仍然有底色圆角（和 agent 一眼分得开），
+     但右边缘停在批注左边，不会钻到批注底下。 */
+:where(.legacy-conversation):is(.msg.user), :where(.legacy-conversation) :is(.msg.user){justify-content:flex-end;margin-right:182px}
+:where(.legacy-conversation):is(.msg.user .body), :where(.legacy-conversation) :is(.msg.user .body){max-width:76%;background:var(--panel-2);color:var(--ink);
+    padding:9px 13px;border-radius:var(--radius-lg)}
+/* ★ 居中试过，不行 —— 用户：「say 居中取消掉吧，直接把标注压得看不见了，
+     而且左边也有留白」。原因有两个，都在这一行上：
+       ① 气泡居中后往右挪，把绝对定位的批注**盖住了**（正文 z-index 1，批注是 auto）；
+       ② 左边空出来一块，看着像没排满。
+     ⇒ 回到贴左。批注仍然是 198，正文让位 252 —— 宽度上的改善保留。 */
+/* 头像搬到正文上方之后：气泡是一列（标题行 + 正文），不再是横排 flex。 */
+:where(.legacy-conversation):is(.msg.agent), :where(.legacy-conversation) :is(.msg.agent){display:block}
+/* ★ 正文宽度用 min(640px, 68%)：
+     640px ≈ 一行 45 个中文字，是长文里最好读的宽度（再宽眼睛要来回跑）。
+     小窗口下退成 68%，把右边让给批注；窗口更小时批注整列隐藏。
+     ★ 之前用纯 84%：宽屏上正文拉到 800+，一行 60 多字，读起来是"漂"的。
+     ★ 现在是 min(700px, 100% - 270px)：右边那 270px 留给批注，不再用百分比 ——
+       百分比在宽屏上会让批注区空得离谱（用户：「右边剩了很多空间出来」）。 */
+/* ★ 正文 = 执行流宽度 - 批注(240) - 间距(14)：**永远占满，不留白**。
+     窗口变大它就变宽（用户说这个能接受），窗口变小它就变窄。 */
+/* ★ 2026-10-31 用户：「输出流里面不要留边界了」。
+     正文不再是白底圆角卡片：透明、无边框、无阴影，和思考 / 过程**同一条左边界**。
+     轮次靠留白区分，不靠描边。 */
+:where(.legacy-conversation):is(.msg.agent .body), :where(.legacy-conversation) :is(.msg.agent .body){max-width:calc(100% - 182px);background:transparent;border:0;
+    box-shadow:none;padding:9px 0;border-radius:0}
+/* 头像：位置已经说明谁说的，头像只是让两边更像对话 */
+:where(.legacy-conversation):is(.av), :where(.legacy-conversation) :is(.av){width:26px;height:26px;border-radius:var(--radius-full);flex:0 0 auto;margin:0 7px;
+    display:flex;align-items:center;justify-content:center;
+    font-size:var(--text-2xs);background:var(--bg-sidebar);color:var(--faint);user-select:none}
+:where(.legacy-conversation):is(.msg.user .av), :where(.legacy-conversation) :is(.msg.user .av){background:var(--bg-hover);color:var(--accent-text)}
+:where(.legacy-conversation):is(.msg.agent .av), :where(.legacy-conversation) :is(.msg.agent .av){background:var(--bg-sidebar);color:var(--fg-muted)}
+/* ★ nowrap：时间戳被挤成竖排完全是宽度不够时逐字换行造成的，
+     而它本来就该是一行 —— 宁可省略，不要叠成一列。 */
+:where(.legacy-conversation):is(.ts), :where(.legacy-conversation) :is(.ts){font-size:var(--text-2xs);color:var(--faint);margin-top:4px;text-align:right;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* ──────────────────────────────────────────────────────────────
+     思考块 / 过程折叠：**规格照抄 WorkBuddy 的实现**，不是自己调。
+     来源（本机安装包，可复核）：
+       E:/workbuddy/resources/app.asar.unpacked/renderer/assets/src-CBaV_A3S.css
+       类：_assistantReasoning_1ecmd_60 / _assistantReasoningHeader_1ecmd_76
+           / _assistantReasoningContent_1ecmd_79 / _loadingText_1ecmd_99
+           / _metaFoldHead_9ymy5_26 / _metaFoldBody_9ymy5_139
+     从这里能读到的硬事实（逐条都对着 CSS 抄的）：
+       标题 15px / 行高 1.75 / 灰色 tertiary；hover 变 primary
+       正文 border-left **4px**、左内距 12px、行高 20px、**max-height 200px** 自滚
+       完成后正文是**上下渐隐**（primary 20% → tertiary 80%，background-clip:text）
+       流式时标题走 **2.2s 线性无限**的扫光（110deg，背景 200% 宽）
+       收起 = 箭头 rotate(-90deg) 且 opacity:0，hover 才露出来
+     ────────────────────────────────────────────────────────────── */
+/* ★ [hidden] 必须压过我们自己的 display。
+     浏览器默认的 [hidden]{display:none} 特异性极低，而 .reasoning/.msg 都写了
+     display:flex —— 于是 hidden 只是"挂了个属性"，元素照样显示。
+     实测后果：'正在思考' 那块一直空着挂在流里，而且打字机写进去也看不见
+     （因为 thPump 里判 hidden 的分支和真实显示状态对不上）。 */
+:where(.legacy-conversation):is([hidden]), :where(.legacy-conversation) :is([hidden]){display:none !important}
+:where(.legacy-conversation):is(.legacy-conversation), :where(.legacy-conversation) :is(.legacy-conversation){
+    --cb-text-primary:var(--fg-default);
+    --cb-text-tertiary:var(--fg-subtle);
+    --cb-reasoning-border-color:var(--border-hairline);
+  }
+/* ★★ 四类板块靠**左色条 + 极淡底**分开，正文保持白底近黑字（强对比）：
+       思考 = 冷蓝 · 批注 = 暖琥珀 · 过程/状态 = 中性灰 · 正文 = 纯白。
+     用户：「say 的内容和思考以及后面的核验输出环节的区别程度还是太小了，不显眼」
+          「我个人喜欢黑白色强对比，然后穿插一些冷暖色的不同对比」。
+     ★ 只加底色不改字色 —— 底色一重，黑字就变成"彩底灰字"，反而更不清楚。 */
+/* ★★ 用户：「每个对话产出的模块的边界是否可以模糊化。这些边界的线条本身也是一些噪点」。
+     所以把"左色条"全部去掉 —— 边界改由**底色深浅 + 圆角 + 间距**表达。
+     一条竖线看着不重，但一屏十几块就是十几条线，那才是画面乱的主因。 */
+/* ★ 思考块必须和 say 的正文**同宽同左边界**。
+     原来它没有任何宽度限制 ⇒ 占满整条执行流，看着像另一层的东西；
+     而且一行能排七八十个字，读起来就是"挤在一堆"（用户说的第 3 条）。
+     #feed > 只作用于顶层：thinkgroup 里面的小块是嵌套的，再套一次会越缩越窄。 */
+:where(.legacy-conversation):is(#feed > .reasoning,#feed > .thinkgroup), :where(.legacy-conversation) :is(#feed > .reasoning,#feed > .thinkgroup){max-width:calc(100% - 182px)}
+:where(.legacy-conversation):is(.reasoning), :where(.legacy-conversation) :is(.reasoning){display:flex;flex-direction:column;gap:2px;margin:9px 0;
+    padding:7px 0;background:transparent;
+    font-size:var(--text-sm);color:var(--cb-text-tertiary);cursor:pointer;user-select:none}
+:where(.legacy-conversation):is(.rhead), :where(.legacy-conversation) :is(.rhead){display:flex;align-items:center;gap:4px;font-size:var(--text-md);line-height:1.75;
+    width:fit-content;max-width:100%;transition:color .16s}
+/* ★ 一行一条，像 WorkBuddy 那样：**小图标 + 一句"在干什么"**。
+     用户：「我说的思考过程就像 workbuddy 这种，而且他这种前面有个小图标的表现形式也很好」。
+     所以标题不再是「思考 · 模型 · 第 N 轮 · 关于 X」这种堆参数的长句，
+     而是「运行校验、修改：index.html」——动词在前、对象在后，模型名退到右边小字。 */
+:where(.legacy-conversation):is(.ric), :where(.legacy-conversation) :is(.ric){flex:0 0 auto;opacity:.45;margin-right:2px}
+:where(.legacy-conversation):is(.rtext), :where(.legacy-conversation) :is(.rtext){font-size:var(--text-sm);line-height:1.7;color:var(--ink);min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.rwho), :where(.legacy-conversation) :is(.rwho){margin-left:8px;font-size:var(--text-2xs);color:var(--fg-subtle);white-space:nowrap}
+/* 收起状态下用来区分"这是哪一轮的思考"的一句话。淡、窄、不抢标题 */
+:where(.legacy-conversation):is(.rhint), :where(.legacy-conversation) :is(.rhint){font-size:var(--text-xs);font-weight:400;opacity:.82;min-width:0;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.rhead:hover), :where(.legacy-conversation) :is(.rhead:hover){color:var(--cb-text-primary)}
+:where(.legacy-conversation):is(.rarrow), :where(.legacy-conversation) :is(.rarrow){opacity:1;transition:transform .2s,opacity .16s;flex:0 0 auto}
+/* 小思考块 + 收它们的大折叠块（2026-10-31：输出流里**不留边界**）。
+     不再用底色块 / 圆角 / 分隔线划分区块 —— 一屏十几块就是十几条边，
+     用户说"块状边界太多、看着累"。现在层级只靠**缩进 + 灰字 + 留白**。 */
+:where(.legacy-conversation):is(.thinkgroup), :where(.legacy-conversation) :is(.thinkgroup){margin:8px 0 10px;background:transparent}
+:where(.legacy-conversation):is(.thinkgroup>summary), :where(.legacy-conversation) :is(.thinkgroup>summary){cursor:pointer;padding:5px 0;font-size:var(--text-xs);
+    color:var(--dim);list-style:none;user-select:none}
+:where(.legacy-conversation):is(.thinkgroup>summary::-webkit-details-marker), :where(.legacy-conversation) :is(.thinkgroup>summary::-webkit-details-marker){display:none}
+:where(.legacy-conversation):is(.thinkgroup>summary:hover), :where(.legacy-conversation) :is(.thinkgroup>summary:hover){color:var(--ink)}
+:where(.legacy-conversation):is(.thinkgroup[open]>summary), :where(.legacy-conversation) :is(.thinkgroup[open]>summary){border-bottom:0}
+:where(.legacy-conversation):is(.thinkgroup .reasoning.thinkmini), :where(.legacy-conversation) :is(.thinkgroup .reasoning.thinkmini){margin:1px 0;padding:4px 0;
+    background:transparent;border-radius:0}
+:where(.legacy-conversation):is(.reasoning.collapse .rarrow), :where(.legacy-conversation) :is(.reasoning.collapse .rarrow){opacity:0;transform:rotate(-90deg)}
+:where(.legacy-conversation):is(.reasoning.collapse .rhead:hover .rarrow), :where(.legacy-conversation) :is(.reasoning.collapse .rhead:hover .rarrow){opacity:1}
+:where(.legacy-conversation):is(.reasoning.collapse .rbody), :where(.legacy-conversation) :is(.reasoning.collapse .rbody){display:none}
+:where(.legacy-conversation):is(.rbody), :where(.legacy-conversation) :is(.rbody){color:var(--cb-text-primary);border-left:0;
+    padding:2px 0 0 14px;line-height:20px;font-size:var(--text-sm);max-height:200px;
+    overflow:hidden auto;user-select:text;white-space:pre-wrap;word-break:break-word;
+    scrollbar-width:thin;scrollbar-color:var(--app-scroll-thumb) transparent;
+    /* ★ 必须是 contain：不加的话，正文滚到底之后滚轮会**继续带动外层对话流** ——
+       实测（真实 mouseWheel）正文 0→142 的同时 feed 2454→2574。
+       表现就是"思考块的滚轮是坏的"：你想在里面滚，整页跟着跑。 */
+    overscroll-behavior:contain}
+:where(.legacy-conversation):is(.rbody::-webkit-scrollbar), :where(.legacy-conversation) :is(.rbody::-webkit-scrollbar){width:8px}
+:where(.legacy-conversation):is(.rbody::-webkit-scrollbar-thumb), :where(.legacy-conversation) :is(.rbody::-webkit-scrollbar-thumb){background:var(--bg-active);border-radius:var(--radius-sm)}
+:where(.legacy-conversation):is(.rbody::-webkit-scrollbar-thumb:hover), :where(.legacy-conversation) :is(.rbody::-webkit-scrollbar-thumb:hover){background:var(--fg-default)}
+/* 完成后：正文从上到下渐隐（上面实、下面淡）。这是"旧思考退到背景里"的做法。
+     ★ 用 mask 而不是 background-clip:text —— 后者在这台机器上**拖动滚动条时内容不重绘**，
+       表现就是"滑块动了、字没动"。background-clip 把文字变成了背景图，
+       Chromium 滚动时按贴图处理、不重排，这是它的老毛病。
+       mask 只做遮罩，文字仍然是文字，滚动正常。 */
+:where(.legacy-conversation):is(.reasoning.complete .rbody), :where(.legacy-conversation) :is(.reasoning.complete .rbody){
+    -webkit-mask-image:linear-gradient(180deg,black 20%,rgb(0 0 0 / 0.55) 80%);
+    mask-image:linear-gradient(180deg,black 20%,rgb(0 0 0 / 0.55) 80%)}
+/* 流式时取消渐隐：正在写的字必须清楚 */
+:where(.legacy-conversation):is(.reasoning.streaming .rbody), :where(.legacy-conversation) :is(.reasoning.streaming .rbody){background:none;-webkit-text-fill-color:initial}
+/* 标题扫光：只在"正在思考"时出现在标题上，正文不动 */
+:where(.legacy-conversation):is(.rhead.loading), :where(.legacy-conversation) :is(.rhead.loading){
+    background:linear-gradient(110deg,
+      var(--bg-hover) 0%, var(--bg-hover) 35%, var(--bg-backdrop) 50%,
+      var(--bg-hover) 65%, var(--bg-hover) 100%);
+    background-size:200% 100%;-webkit-background-clip:text;background-clip:text;
+    -webkit-text-fill-color:transparent;color:transparent;
+    animation:rshine 2.2s linear infinite}
+@keyframes rshine{0%{background-position:200% 0}to{background-position:-200% 0}}
+/* 一轮里的思考可能分好几段（每次 llm 一段）。它们都进同一个块，
+     用**留白**隔开 —— 不再画分隔线（2026-10-31 用户：输出流里不要边界）。 */
+:where(.legacy-conversation):is(.rseg+.rseg), :where(.legacy-conversation) :is(.rseg+.rseg){margin-top:8px;padding-top:0;border-top:0}
+:where(.legacy-conversation):is(.rdraft), :where(.legacy-conversation) :is(.rdraft){opacity:.95}
+/* 过程折叠：一组工具调用共用**一行**人话摘要，点开才看每一步 */
+:where(.legacy-conversation):is(.procfold), :where(.legacy-conversation) :is(.procfold){margin:6px 0;user-select:none}
+/* ★ 摘要字号从 15 降到 13（2026-10-27）：原来它和正文一样大（15px/26px），
+     于是一轮里"11 条工具流水"和"自我说的那句话"在视觉上是同一个层级 ——
+     用户的原话是「自我的输出直接没了，替代的是一堆流程，显得画面特别脏」。
+     过程是索引，不是正文：小一档、灰一档，主次才立得住。 */
+:where(.legacy-conversation):is(.prochead), :where(.legacy-conversation) :is(.prochead){display:flex;align-items:center;gap:8px;font-size:var(--text-sm);line-height:1.7;
+    width:fit-content;color:var(--cb-text-tertiary);cursor:pointer;transition:color .16s}
+:where(.legacy-conversation):is(.prochead:hover), :where(.legacy-conversation) :is(.prochead:hover){color:var(--cb-text-primary)}
+:where(.legacy-conversation):is(.parrow), :where(.legacy-conversation) :is(.parrow){opacity:.55;transition:transform .16s,opacity .16s}
+:where(.legacy-conversation):is(.prochead:hover .parrow), :where(.legacy-conversation) :is(.prochead:hover .parrow){opacity:1}
+:where(.legacy-conversation):is(.procfold.open .parrow), :where(.legacy-conversation) :is(.procfold.open .parrow){opacity:1;transform:rotate(0)}
+:where(.legacy-conversation):is(.procfold:not(.open) .parrow), :where(.legacy-conversation) :is(.procfold:not(.open) .parrow){transform:rotate(-90deg)}
+:where(.legacy-conversation):is(.procbody), :where(.legacy-conversation) :is(.procbody){display:none;padding:2px 0;user-select:text}
+:where(.legacy-conversation):is(.procfold.open .procbody), :where(.legacy-conversation) :is(.procfold.open .procbody){display:block}
+/* 折叠体内每一步：一行，等宽小字，失败那行标红 */
+:where(.legacy-conversation):is(.procrow), :where(.legacy-conversation) :is(.procrow){display:flex;gap:8px;align-items:baseline;padding:1px 0 1px 14px;
+    border-left:0;margin-left:0;font-size:var(--text-xs);
+    font-family:var(--font-mono);color:var(--faint);line-height:1.7;cursor:pointer}
+:where(.legacy-conversation):is(.procrow:hover), :where(.legacy-conversation) :is(.procrow:hover){color:var(--dim)}
+:where(.legacy-conversation):is(.procrow.bad), :where(.legacy-conversation) :is(.procrow.bad){color:var(--danger-text)}
+/* 叙述行：它自己说"接下来要干什么"。
+     ★ 为什么用正文字体、比工具行大一号：工具行是**动作**（等宽、小字、次要），
+       叙述是**意图**（人先读它才知道那串动作为什么发生）。
+       两者字号一样的话，扫起来是"一行行小字"，看不出哪句在讲目的。 */
+:where(.legacy-conversation):is(.procrow.narr), :where(.legacy-conversation) :is(.procrow.narr){font-family:inherit;font-size:var(--text-xs);color:var(--dim);
+    line-height:1.72;padding:9px 0 3px 12px;border-left-color:transparent;
+    cursor:default;align-items:flex-start;white-space:normal}
+:where(.legacy-conversation):is(.procrow.narr:hover), :where(.legacy-conversation) :is(.procrow.narr:hover){color:var(--dim)}
+:where(.legacy-conversation):is(.procrow.narr .pobj), :where(.legacy-conversation) :is(.procrow.narr .pobj){white-space:normal;overflow:visible;text-overflow:clip;
+    color:inherit}
+/* 后面的动作行贴着它，不再额外留空 */
+:where(.legacy-conversation):is(.procrow.narr + .procrow), :where(.legacy-conversation) :is(.procrow.narr + .procrow){padding-top:2px}
+:where(.legacy-conversation):is(.procrow .pverb), :where(.legacy-conversation) :is(.procrow .pverb){flex:0 0 auto;color:var(--fg-muted)}
+:where(.legacy-conversation):is(.procrow .pobj), :where(.legacy-conversation) :is(.procrow .pobj){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.legacy-conversation):is(.procrow .pms), :where(.legacy-conversation) :is(.procrow .pms){flex:0 0 auto;color:var(--faint);font-size:var(--text-2xs)}
+/* 改动规模：绿加红减（和 git / GitHub 一致 —— 这里是代码 diff，不是股票涨跌） */
+:where(.legacy-conversation):is(.procrow .pdiff), :where(.legacy-conversation) :is(.procrow .pdiff){flex:0 0 auto;font-size:var(--text-2xs);color:var(--success-text);
+    background:var(--bg-sidebar);border-radius:var(--radius-sm);padding:0 5px;font-variant-numeric:tabular-nums}
+/* diff 全文：等宽、保留空白、长行横滚不折行 ——
+     折行的 diff 会把「改动的位置」弄丢，而那正是要看的东西 */
+:where(.legacy-conversation):is(.procrow pre.diffpre,.procrow pre.diffload), :where(.legacy-conversation) :is(.procrow pre.diffpre,.procrow pre.diffload){margin:4px 0 6px;padding:7px 10px;
+    background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:var(--radius-sm);
+    font-size:var(--text-2xs);line-height:1.55;color:var(--dim);white-space:pre;
+    overflow:auto;max-height:340px;overscroll-behavior:contain}
+/* diff 按行着色：删的红底、加的绿底、块头淡蓝灰。
+     ★ 用底色不用纯文字色：整行底色能让人**扫一眼**看出增删的分布，
+       而只有字变色时，短行（一个括号、一个逗号）几乎看不出来。 */
+:where(.legacy-conversation):is(.diffpre .da), :where(.legacy-conversation) :is(.diffpre .da){background:var(--bg-sidebar);color:var(--success-text)}
+:where(.legacy-conversation):is(.diffpre .dd), :where(.legacy-conversation) :is(.diffpre .dd){background:var(--bg-sidebar);color:var(--danger-text)}
+:where(.legacy-conversation):is(.diffpre .dh), :where(.legacy-conversation) :is(.diffpre .dh){color:var(--faint)}
+:where(.legacy-conversation):is(.diffpre .dk), :where(.legacy-conversation) :is(.diffpre .dk){color:var(--accent-text)}
+:where(.legacy-conversation):is(.procrow pre), :where(.legacy-conversation) :is(.procrow pre){margin:3px 0 5px;padding:6px 9px;background:var(--bg-sidebar);border-radius:var(--radius-sm);
+    font-size:var(--text-2xs);color:var(--fg-muted);white-space:pre-wrap;word-break:break-word;
+    max-height:200px;overflow:auto;overscroll-behavior:contain}
+/* 本我跑的时候那句"本我在读这一轮的流水"就在这一类里 ——
+     11.5px/#9a9a95 太淡，人说"提示文字太小、颜色太淡"。 */
+:where(.legacy-conversation):is(.line), :where(.legacy-conversation) :is(.line){padding:2px 0;font-size:var(--text-xs);color:var(--fg-muted);line-height:1.75;margin:4px 0}
+/* 「这一轮它没有交代」：是**陈述事实**，不是过程，所以不进折叠，但要比正文轻 */
+:where(.legacy-conversation):is(.line.silent), :where(.legacy-conversation) :is(.line.silent){color:var(--accent-text)}
+:where(.legacy-conversation):is(.line.badline), :where(.legacy-conversation) :is(.line.badline){color:var(--red)}
+/* 结论：唯一保留一点底的 —— 它和过程要分开，不然人会以为结论也是过程的一部分 */
+/* 「这一轮做了什么」改成一行 token —— 原来那三条列表是路径碎片 */
+:where(.legacy-conversation):is(.summary), :where(.legacy-conversation) :is(.summary){display:flex;align-items:center;gap:6px;margin:6px 0 2px;
+    font-size:var(--text-xs);color:var(--fg-subtle)}
+:where(.legacy-conversation):is(.sumtk), :where(.legacy-conversation) :is(.sumtk){font-variant-numeric:tabular-nums}
+:where(.legacy-conversation):is(.sumdot), :where(.legacy-conversation) :is(.sumdot){color:var(--fg-subtle)}
+:where(.legacy-conversation):is(.summin), :where(.legacy-conversation) :is(.summin){color:var(--fg-subtle)}
+/* 元信息（时间戳 / 收尾 / 摘要）是**同一段东西**：三行小字，各带 10~14px 上边距
+     就会读成三件不相干的事，中间全是空白。贴成 2px，视觉上是一块。 */
+:where(.legacy-conversation):is(.ts + .endline,.endline + .summary,.ts + .summary), :where(.legacy-conversation) :is(.ts + .endline,.endline + .summary,.ts + .summary){margin-top:2px}
+/* 结束状态：一行小字，只靠颜色分好坏（不要色块） */
+/* 14→6：它本来就紧跟在时间戳后面，14px 让它读起来像"另一件事"，
+     而它俩是同一段元信息（什么时候、多久、怎么结束的）。 */
+:where(.legacy-conversation):is(.endline), :where(.legacy-conversation) :is(.endline){margin:6px 0 2px;font-size:var(--text-xs);line-height:1.6}
+:where(.legacy-conversation):is(.endline.ok), :where(.legacy-conversation) :is(.endline.ok){color:var(--success-text)}
+:where(.legacy-conversation):is(.endline.bad), :where(.legacy-conversation) :is(.endline.bad){color:var(--accent-text)}
+/* 它在问你 —— 这时候该人说话了，所以要醒目，而不是混在过程里 */
+:where(.legacy-conversation):is(.askblock), :where(.legacy-conversation) :is(.askblock){margin:10px 0;padding:10px 13px;border-radius:var(--radius-md);
+    background:var(--warning-subtle);border-left:3px solid var(--warning-border);color:var(--accent-text);line-height:1.7}
+:where(.legacy-conversation):is(.askhead), :where(.legacy-conversation) :is(.askhead){font-size:var(--text-2xs);font-weight:600;color:var(--accent-text);margin-bottom:4px}
+:where(.legacy-conversation):is(.askq), :where(.legacy-conversation) :is(.askq){font-size:var(--text-sm);line-height:1.7}
+:where(.legacy-conversation):is(.askq p), :where(.legacy-conversation) :is(.askq p){margin:0 0 6px}
+:where(.legacy-conversation):is(.askq p:last-child), :where(.legacy-conversation) :is(.askq p:last-child){margin-bottom:0}
+:where(.legacy-conversation):is(.askform), :where(.legacy-conversation) :is(.askform){display:flex;gap:8px;align-items:flex-end;margin-top:8px}
+:where(.legacy-conversation):is(.askin), :where(.legacy-conversation) :is(.askin){flex:1;min-width:0;resize:vertical;font:inherit;font-size:var(--text-xs);
+    line-height:1.6;padding:6px 9px;border-radius:var(--radius-md);border:1px solid var(--warning-border);
+    background:var(--bg-canvas);color:var(--warning-text);outline:none}

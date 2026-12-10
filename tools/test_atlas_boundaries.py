@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
 from atlas_core.boundaries import (  # noqa: E402
-    BoundaryError, DEFAULT_RULES, load_boundaries, module_for, open_source,
+    BoundaryError, DEFAULT_RULES, checked_source, load_boundaries, module_for, open_source,
     project_root,
 )
 
@@ -91,3 +91,12 @@ class BoundaryTests(unittest.TestCase):
         (self.root / "plain.py").write_bytes(b"answer = 42\n")
         with open_source(self.root, "plain.py") as source:
             self.assertEqual(source.read(), b"answer = 42\n")
+
+    def test_checked_source_cannot_open_a_replacement_file(self):
+        path = self.root / "source.py"
+        path.write_bytes(b"answer = 42\n")
+        checked = checked_source(self.root, "source.py")
+        path.rename(self.root / "previous.py")
+        path.write_bytes(b"answer = 43\n")
+        with self.assertRaisesRegex(BoundaryError, "File identity changed"), checked.open():
+            self.fail("replacement source was opened")

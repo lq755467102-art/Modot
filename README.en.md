@@ -2,11 +2,11 @@
 
 **A lightweight AI coding assistant for local projects, with chat-linked workrooms and memory you can inspect, edit and replace.**
 
-[Download Windows x64 Preview .23](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.23/Modot-Preview-0.2.0-preview.23-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.23/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.23) · [简体中文](README.md) · [Source-available license](LICENSE)
+[Download Windows x64 Preview .31](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.31/Modot-Preview-0.2.0-preview.31-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.31/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.31) · [简体中文](README.md) · [Source-available license](LICENSE)
 
 Open source files, review changes and run tests from the same conversation. The workroom and chat share the project, permissions and action receipts. Bring your own model, extend it with Agent Skills and Model Context Protocol (MCP) tools, or choose a specialist model for a task.
 
-The Windows x64 `.18` installer is about **181 MiB**. In one matched desktop test, Modot Preview `.1` ran the task with a **249.1 MiB median** and **275.2 MiB sampled peak** private working set across its process tree. [Three-phase comparison and measurement method](#install-size-and-desktop-memory)
+The Windows x64 `.31` installer is about **187 MiB**. In one matched desktop test, Modot Preview `.1` ran the task with a **249.1 MiB median** and **275.2 MiB sampled peak** private working set across its process tree. [Three-phase comparison and measurement method](#install-size-and-desktop-memory)
 
 This repository contains validated release source, release notes and installers. Development and test builds use a separate repository.
 
@@ -22,7 +22,7 @@ This repository contains validated release source, release notes and installers.
 
 ## Quickstart
 
-1. **Start Modot on Windows.** Download the .18 installer above or launch a source checkout with CPython 3.13 and Node.js 24. MinGit is included. Windows project commands use Dokan 2. If the driver is missing, approve its installation during setup or install it later from the command log in chat. [Install or run from source](docs/install.md)
+1. **Start Modot on Windows.** Download the .31 installer above or launch a source checkout with CPython 3.13 and Node.js 24. MinGit is included. Windows project commands use Dokan 2. If the driver is missing, approve its installation during setup or install it later from the command log in chat. [Install or run from source](docs/install.md)
 2. **Connect your model.** In **Settings → Models**, enter the provider endpoint, model name and API key. Requests use the service and account you configure.
 3. **Open a project and give it a task.** Create a project from an existing folder. Replace the test command below with one that reproduces a failure in your project, then send it in chat.
 

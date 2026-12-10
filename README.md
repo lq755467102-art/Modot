@@ -1,101 +1,187 @@
-# Modot · Windows 编程 Agent
+<div align="center">
 
-**面向本地项目的轻量级 AI 编程助手，会话直连代码工作间，记忆可查看、编辑和替换。**
+<img src="docs/images/modot-mark.svg" alt="Modot" width="68" height="68" />
 
-[下载 Windows x64 预览版 .23](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.23/Modot-Preview-0.2.0-preview.23-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.23/SHA256SUMS.txt) · [发行说明](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.23) · [English](README.en.md) · [源码可用许可](LICENSE.zh-CN.md)
+# Modot
 
-在同一条会话里定位源码、审查改动、运行测试。工作间和会话共用项目、权限与操作记录。连接自己的模型，用 Skills 和 MCP 工具扩展能力，也可以为专项任务选择其他模型。
+**把对话、代码工作间与 4D 架构图谱装进同一个桌面工作台。**
 
-Windows x64 `.18` 安装包约 **181 MiB**。同机同工程的单次同题实测中，Modot Preview `.1` 执行任务的进程树私有工作集为 **249.1 MiB 中位数 / 275.2 MiB 采样峰值**。[三阶段内存对照与测量口径](#安装体积与桌面内存)
+*源码公开、本地优先、不绑定厂商的 AI 工程 Agent —— 看得清模型改了什么、花了哪些上下文，也随时能插手接管。*
 
-本仓库收录已验收的发布源码、发行说明和安装包。开发与测试构建在独立开发仓库进行。
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-242433?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Providers-25%2B%20Official%20%26%20Local-242433?style=flat-square" alt="25+ Providers" />
+  <img src="https://img.shields.io/badge/Protocol-MCP%20%7C%20Skills%20%7C%20Atlas%204D-242433?style=flat-square" alt="MCP Skills Atlas" />
+</p>
 
-[快速开始](#快速开始) · [工作间、任务核心与记忆](#工作间任务核心与记忆) · [扩展开发](#扩展开发) · [设计与实测](#设计与实测) · [许可](#许可)
+<p>
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#实测工程表现">实测成绩</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#1-分钟写你的第一个-skill">写第一个 Skill</a> ·
+  <a href="#架构与二次开发">架构与扩展</a>
+</p>
 
-## 工作间、任务核心与记忆
+[下载 Windows x64 预览版 .31](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.31/Modot-Preview-0.2.0-preview.31-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.31/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.31) · [English](README.en.md)
 
-**在工作间里继续原会话。** Agent 修完测试后，从变更审查打开源码，代码工作间会跟随会话正在使用的目录或独立工作树。右栏保留同一条会话的历史、流式回复和审批，可以把当前文件或选区附回原会话。GitHub 工作间也用这套交互。打开 PR 后可以从侧栏询问失败检查，让 Agent 定位对应页面，或者回到实际检出查看本地文件。网页登录和 Agent 的 GitHub App 授权各有自己的入口。[工作间和会话](docs/modules.md#工作间和会话)
+<br />
 
-**用任务核心补足专项能力。** 主 Agent 默认可以独立完成任务。子 Agent 沿用主模型，代劳一项有明确范围的工作。任务核心使用你选择的专项模型，在自己的会话和授权内工作，父核心验收成果并负责交付。首个内置预设是视觉核心，可从「设置 → 模型」选择使用。[视觉核心上手](examples/worker-vision/) · [核心、工具和权限](docs/modules.md#任务核心与委派)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-hero-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/readme-hero-light.png" />
+  <img src="docs/images/readme-hero-dark.png" alt="Modot 桌面工作台主界面" width="100%" />
+</picture>
 
-**记忆的内容和实现都由你选择。** 可以把排查线索留在当前会话，把测试约定保存为项目记忆，把经你采纳的做法记作跨项目习惯。默认记忆树可以编辑内容、调整权重，并按会话选择完整、精简或关闭带入。你也可以改用只在本会话保存的便签，或停用记忆实现。切换后各实现保留原数据，读取仍核对来源权限。[记忆配置与实现](docs/modules.md#记忆怎么自定义) · [会话便签示例](examples/memory-notes/)
+</div>
+
+---
+
+## 为什么做 Modot？
+
+用 AI 写真实工程代码，最常卡住的往往不是模型不够聪明，而是工具本身把人关在黑盒里：
+
+- **黑框 CLI 看不清全貌**：改了十几个文件，还得反复切回 IDE 看 Diff、找调用链、翻终端日志。
+- **上下文与压缩像盲盒**：聊到一半突然“失忆”，不知道哪段对话被静默摘要掉了，也不知道真正发给模型的是什么。
+- **单模型总有短板**：代码推理强的模型未必擅长精准读图或低成本梳理全仓架构，切模型、对参数却繁琐得像改配置表。
+
+**Modot 想把控制权还给开发者** —— 以原生桌面体验把**对话、代码工作间、4D 架构图谱、白盒上下文与多模型编排**拧成一条流畅的工作流。会话记录和模型配置保存在本机，推理由你选定的本地或云端模型完成。Modot 开箱可用，也能从几行 Markdown 一直定制到主循环源码。
+
+---
+
+## 核心特性
+
+### 1. 对话 × 代码工作间：同一份目录，所见即所改
+
+不用在聊天客户端和编辑器之间来回切屏。在会话里选定本地项目文件夹（支持普通目录或独立 Git Worktree），切进**代码工作间**看到的正是 Agent 正在处理的那份文件 —— 左边文件树与变更 Diff，中间直接编辑，右边停靠主会话与运行输出。
+
+- **运行中随时插话**：支持「等本步完成再插话 / 立即打断重审 / 等本轮结束发送」三档模式，发现模型走偏一秒拉回，告别干等死循环。
+- **会话权限**：按需要切换「请求批准 / 帮我批准 / 完全访问权限」，控制项目外操作和联网何时需要确认。
+
+<p align="center">
+  <img src="docs/images/readme-workroom.png" alt="Modot 代码工作间与停靠会话" width="100%" />
+</p>
+
+---
+
+### 2. 原生 4D 架构图谱（Atlas）：看得懂，才敢合代码
+
+Vibe Coding 最怕“代码能跑，但架构已经看不懂了”。Modot 内置 **4D 活体架构图谱**，直接基于代码静态分析与真实会话改动建图：
+
+- **四层逐级钻取**：从 **4D 功能层 → 3D 结构层 → 2D 代码层 → 1D 函数符号** 顺着调用链一路点进源码。
+- **Vibe Coding 改动追踪**：按轮次记录架构影响面与行为前后变化，不再靠人眼翻几百行 Diff 猜副作用。
+- **副核心异步白话解读**：可单独指定低成本模型作为「图谱副核心」，在后台生成初学者也能看懂的模块与调用说明，不抢占主核心算力。
+
+<p align="center">
+  <img src="docs/images/readme-atlas.png" alt="Modot 原生 4D 架构图谱" width="100%" />
+</p>
+
+---
+
+### 3. 多模型自由编排：30+ 厂商真图标，能力实测不拍脑袋
+
+Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专项副核心」** 架构，把擅长的事交给擅长的模型：
+
+- **25+ 官方直连与本地服务预设**：覆盖 DeepSeek、xAI Grok、Google Gemini、Anthropic Claude、OpenAI、智谱 GLM、Kimi、通义千问、豆包、MiniMax、OpenRouter、Mistral、Groq、Ollama、LM Studio 等；自带 30 家厂商官方矢量图标与 `Ctrl+K` 全能命令面板，切模型像切标签页一样顺手。
+- **主核心 + 副核心协同**：默认 **L0 主核心**独立负责日常对话、编码与执行；按需挂载独立选模的专项**副核心 / 任务核心** —— 如 **视觉核心**（精确读图、选图与复核）、**图谱副核心**（后台异步生成 4D 架构白话解读，不打扰主任务），或按契约扩展你自己的专项副核心。
+- **模型能力与会话预算**：读取服务端点提供的上下文窗口、输出上限和思考档位，未返回的信息沿用模型配置。会话预算可随所选模型自动调整，也可手动设置。
+
+<p align="center">
+  <img src="docs/images/readme-models.png" alt="Modot 对话流与多模型能力切换器" width="100%" />
+</p>
+
+---
+
+### 4. 白盒上下文、双树记忆与开放扩展
+
+| 能力 | Modot 的做法 |
+| --- | --- |
+| **白盒上下文与证据回溯** | 实时展示系统提示词、双树记忆、工具定义、附件与历史索引的 token 占比；按真实压力触发可回取检查点整理，原文与工具回执随时可查，拒绝悄悄丢信息。 |
+| **双树透明记忆** | 区分**会话私有记忆、项目约定、跨项目习惯**，所记即所见、随时可编辑删除；也可替换为你自己的记忆存储实现。 |
+| **Markdown Skill & MCP 工具** | 用几行 Markdown 就能沉淀固定工作流（Skill），通过标准 MCP 协议接入外部工具，还能按页面协议给工作台扩展独立插件应用页。 |
+| **子 Agent、副核心与定时任务** | 把耗时调研委派给沿用主模型的独立子 Agent，把读图、图谱解读等专项交给独立选模的副核心 / 任务核心，把周期性巡检交给内置定时任务。 |
+| **本地优先桌面质感** | 深浅双主题、Win11 Mica 材质、离线内置 Noto Sans SC Variable 与 Inter 字体、中英双语即时切换，界面资源随应用提供。 |
+
+---
+
+## 实测工程表现
+
+我们更相信可复现的工程成绩单，而不是宣传口号。在 Windows 本机 20 分钟限时对照评测中（覆盖 **SWE-bench-Live Windows**、**Aider Polyglot**、**Terminal-Bench 2.1**、**SWE-bench Pro** 与 **Princeton HAL Mini** 共 10 个公开评分入口）：
+
+| 对比维度 | Modot（默认 L0 + DeepSeek Flash） | Codex CLI（GPT-6.2 Sol `max`） |
+| --- | :---: | :---: |
+| **10 个评分入口独立通过 / 正常交付** | **9 / 10** | 9 / 10 |
+| **双方正常交付的 9 组配对总用时** | **2,972.67 秒（7/9 更快，−21.3%）** | 3,778.37 秒 |
+| **同 9 组配对公开 API 折算成本** | **\$0.46（低约 8.7×）** | \$3.96 |
+| **Terminal-Bench 2.1 · G-code 转写** | **7 次专项诊断取得官方评分 2/2** | — |
+
+> 完整测试条件、逐题耗时与 token 明细、原始脱敏 JSON 以及复跑脚本见 **[Modot 工程评测成绩单](docs/benchmarks/modot-engineering-scorecard.md)**。
+
+---
 
 ## 快速开始
 
-1. **在 Windows 上启动。** 下载上方的 .18 安装包，或用 CPython 3.13 和 Node.js 24 从源码启动。安装包内置 MinGit。Windows 运行项目命令需要 Dokan 2，缺少驱动时可在安装过程中确认安装，也可稍后从会话里的命令日志补装。[安装与源码运行](docs/install.md)
-2. **连接自己的模型。** 在「设置 → 模型」填写服务地址、模型名和 API key。模型调用走你配置的服务和账号。
-3. **打开项目并发起任务。** 新建项目，选一个已有文件夹。把下面的测试命令换成你项目里可以复现问题的命令，再发给 Agent。
+### Windows x64 安装
 
-> 请先运行 `<测试命令>` 复现失败，定位第一个失败用例。做最小修复，再跑同一条命令。告诉我改了哪个文件、两次退出码和该用例的结果。
+下载并运行 [Modot Preview .31 安装包](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.31/Modot-Preview-0.2.0-preview.31-x64-Setup.exe)。覆盖升级前关闭 Modot，安装后可以继续使用原有项目、会话和设置。需要核对文件或从源码运行时，见 [安装说明](docs/install.md)。
 
-完成后，可以从会话进入**变更审查**看文件差异，展开**执行过程**看实际命令和输出。若选择本仓库体验，可先配置源码环境，再在开发终端运行 `python tools/generate_workbench_protocol.py --check`，核对工作间协议的生成文件。[协议检查脚本](tools/generate_workbench_protocol.py)
+### 3 步上手
 
-![Modot 的协议修复会话，左侧报告两次检查的退出状态，右侧显示 generated.ts 的一行差异](docs/screenshots/protocol-fix.png)
+1. **连接模型**：打开左下角 **设置 → 供应商与 API Key**，选一家常用服务填好 Key，拉取模型并设为默认模型。
+2. **绑定项目**：点 **新聊天**，选择一个本地代码目录（普通目录即可，Git 仓库自动解锁 Diff 与 Worktree）。
+3. **发第一句任务**：试试输入：
+   > `找到这个项目的启动入口，梳理它调用的核心模块并附上文件路径，先只读。`
 
-*桌面实测的一轮。会话报告 `verify.cmd` 从退出 1 变为退出 0，右侧同时审查生成文件的改动。* [题面和独立验收](docs/benchmarks/matched-desktop-memory.md)
+   然后点左侧 **工作间** 直接核对源码，或点 **图谱** 查看整仓 4D 架构调用链。
 
-## 在真实工程里的用法
+<details>
+<summary><strong>源码运行和独立预览数据</strong></summary>
 
-- **用代码工作间处理日常编辑。** 用文件搜索找到入口，在同一界面比对改动、预览文件和运行检查。普通目录和 Git 工程都能开始，TS/JS、C/C++、Rust 和 Python 语言插件可按需启停。[项目与语言服务](docs/modules.md#各模块如何自定义)
-- **接着上一次做。** 继续一段旧会话时，可以按权限查回之前的操作与原文。附件可以按需取图片、表格的工作表和行，以及 MP4、WebM 的指定时间段画面。复核旧结果时，先看对应运行和当前访问状态。[会话、附件与回读接口](docs/protocols.md)
-- **把重复检查交给计划。** 一条计划绑定一条会话。到点执行、立即运行和补跑的结果都留在这里，各自有明确的历史轮次。[调度与运行记录](docs/modules.md)
+- 从源码运行需要 CPython 3.13 和 Node.js 24。源码预览默认使用单独的数据目录，具体命令见 [安装说明](docs/install.md#run-from-source)。
 
-项目、会话记录和工具回执保存在本机。每次请求会把当时需要的上下文发给你选择的模型服务。宿主负责工具授权，历史资料回读时重新检查当前权限。[数据流与授权](docs/modules.md)
+</details>
 
-## 扩展开发
+---
 
-项目与会话可选检出目录、运行配置和资料范围，模型与上下文可调提供方和带入方式，计划可选触发时间与运行配置。开发者可以用 Skill 写工作方法、用 MCP 接工具，也能以插件包贡献应用入口、记忆实现或委派能力。各入口沿用宿主的项目、会话、权限和回执机制。[各模块的设置与扩展入口](docs/modules.md#各模块如何自定义)
+## 1 分钟写你的第一个 Skill
 
-| 你想扩展什么 | 从可运行示例开始 |
-| --- | --- |
-| **Skill** · 让 Agent 按团队的约定梳理一项任务 | 改样例的 `SKILL.md`，填上适用条件、操作步骤和需要核对的材料。[大纲 Skill](examples/plugin-catalog/legacy-skill/skills/outline/SKILL.md) |
-| **MCP 工具** · 读取你自己的数据或调用已有服务 | `mcp.json` 声明本地服务，标准 Python 实现 `read_note`。教程带你从参数校验跑到实际会话里的工具结果。[接入第一个工具](docs/develop-a-tool.md) |
-| **插件页面** · 在桌面内增加一个操作入口 | 用数据页描述内容和动作。样例会把一条建议填进聊天草稿。[页面示例](examples/plugin-catalog/studio-v1/data-pages/overview.json) · [页面 Schema](docs/contracts/plugin-data-page-v1.schema.json) |
-| **记忆实现** · 给会话选择不同的记忆方式 | 便签样包用 `memoryProvider` 声明预览版支持的 `session-notes` 数据适配器。安装后在「记忆实现」里选用。[记忆样包](examples/memory-notes/) · [接口](docs/protocols.md) |
-| **委派** · 增加子 Agent 方法或专项任务核心 | 用 `plugin.json` 声明输入、成果和权限需求。任务核心另外声明模型角色。`modot.worker/1-draft` 为预览契约。[探路者](examples/worker-scout/) · [视觉核心](examples/worker-vision/) · [委派协议](docs/worker-plugin-contract.md) |
+Skill 是一份普通的 Markdown 文件，用来把你的团队规范或个人习惯教给 Agent。以仓库自带的发布说明技能 `outline` 为例：
 
-配置好源码环境后，可从仓库根目录检查扩展清单与生成的协议，并跑对应回归。
+1. 复制样例包 [examples/plugin-catalog/legacy-skill/](examples/plugin-catalog/legacy-skill/)，打开其中的 [`skills/outline/SKILL.md`](examples/plugin-catalog/legacy-skill/skills/outline/SKILL.md)，保留头部名称与描述，把正文分组改成你喜欢的发布说明模板。
+2. 在 Modot 左侧栏进入 **插件管理 → 安装插件**，选中刚才的副本目录，确认安装后打开 **启用技能**。
+3. 在对话输入框点 **`+`**（或在技能详情页点 **加入当前草稿**），补上本轮改动即可按你的固定结构输出。
 
-```powershell
-& $env:HARNESS_PYTHON -B desktop/renderer-v2/tools/validate_plugin_manifest.py --json examples/plugin-catalog/studio-v1
-& $env:HARNESS_PYTHON tools/generate_workbench_protocol.py --check
-& $env:HARNESS_PYTHON -m unittest tools.test_worker_examples tools.test_public_preview
+---
+
+## 架构与二次开发
+
+Electron 桌面壳通过本地 IPC 桥接 Python 后端服务；L0 主循环、代码工作间、4D 图谱、双树记忆与插件运行时共享统一的权限、授权与证据回执底座：
+
+```mermaid
+flowchart LR
+    UI["Electron 桌面工作台<br/>对话 · 工作间 · 4D 图谱 · Ctrl+K"] <-->|IPC / Local HTTP| Core["Python L0 执行核心"]
+    Core -->|受权限门控| Repo["项目目录 / Git Worktree"]
+    UI -->|实时同步同一检出| Repo
+    Atlas["4D 架构图谱 & 副核心"] -->|静态分析 + 轮次影响面| Repo
+    Memory["双树透明记忆"] -->|按作用域注入| Core
+    Plugins["Skill · MCP · 插件应用 · 子 Agent / 视觉核心"] <-->|按需加载与委派回执| Core
 ```
 
-Electron 通过受限桥接访问本机 HTTP 服务，服务负责项目、会话和授权。协议文档列出接口、请求样例和对应测试。模块图可以定位上下文组装、执行策略和变更审查的源码入口。[接口与 Schema](docs/protocols.md) · [模块和数据流](docs/modules.md)
+### 按目标找文档与源码
 
-## 设计与实测
+| 你想定制什么 | 设计与接口约定 | 从这里动手 |
+| --- | --- | --- |
+| **默认 Agent（L0）** · 调整主循环、工具集或上下文策略 | [模块与源码入口](docs/modules.md#各模块如何自定义) | [主循环](loop/loop.py) |
+| **Skill 与 MCP 工具** · 写 Markdown 方法或接入可调用工具 | [接口与最小示例](docs/protocols.md) | [接入工具](docs/develop-a-tool.md) · [便笺插件](examples/plugin-catalog/studio-v1/) |
+| **代码工作间和插件应用** · 扩展编辑器或新增独立工作台页面 | [工作间和会话](docs/modules.md#工作间和会话) · [插件页面协议](docs/contracts/plugin-data-page-v1.schema.json) | [页面样例](examples/plugin-catalog/studio-v1/data-pages/overview.json) |
+| **记忆系统** · 定制记忆存储位置与作用范围 | [记忆怎么自定义](docs/modules.md#记忆怎么自定义) | [会话便签](examples/memory-notes/) |
+| **子 Agent** · 沿用父核心模型委派独立耗时工作 | [委派插件契约](docs/worker-plugin-contract.md) | [官方参考插件](docs/official-worker-examples.md) |
+| **副核心 / 任务核心** · 为视觉、图谱或专项能力指定独立模型 | [任务核心选模](docs/adr/0004-task-cores-use-user-selected-models.md) | [视觉核心预设](examples/worker-vision/README.md) |
 
-**一个更小的首包，仍可能跑更多轮。** 我们把 97 条旧工具回执移到按需回读后，首包输入少了 93.4%。一次复测却从 21 次模型请求增至 57 次，整轮费用也上升。逐包核对发现，重复带入的是本轮新回执。判断上下文优化是否有效，要一起看整题成本、用时和交付。[三次实测与请求排查方法](docs/engineering-efficiency.md)
 
-**把模型误判、环境故障和框架遗漏拆开查。** 固定源码、工作目录、依赖和权限，先拿已知失败和已知修复校验评分器。命令启动失败时看执行环境，结果里缺少用例时查工具回执，模型拿到明确失败还报通过时把它记为一条误报。同一份回执也可以对照它实际进入了哪一个模型请求。[工程评分](docs/benchmarks/modot-engineering-scorecard.md) · [上下文与回执排查](docs/engineering-efficiency.md)
+---
 
-**“读到了图片”和“图片送到了模型”分别留证。** 两次读取同一张图时，按最终实际请求回填来源动作。文件读取期间发生撤权时，在回执返回前再检查一次。两处边界都可以用公开代码和回归用例验证。[发布审查](docs/release-review.md) · [专项测试](tools/test_public_preview.py)
+## 许可证与致谢
 
-### 安装体积与桌面内存
-
-初版预览的完整安装约 **597 MiB**。`.18` 随安装包提供经验证的 LGPL 视频运行时，内置 MinGit 和 Dokan 离线安装程序。[初版预览验收](docs/benchmarks/preview-validation.json) · [当前安装流程](docs/install.md)
-
-同一台 Windows 11 上，三个桌面客户端在相同的 626 文件工程里修复同一处生成文件。独立检查确认三端均只改了预期文件，两次命令退出码都是 **1 → 0**。
-
-| 桌面客户端 | 刚启动 | 打开工程 | 执行任务 |
-| --- | ---: | ---: | ---: |
-| Modot Preview `.1` | 143.1 / 146.2 | 166.9 / 170.3 | **249.1 / 275.2** |
-| Codex | 558.2 / 1,628.4 | 1,105.4 / 1,110.0 | 1,340.0 / 1,481.2 |
-| WorkBuddy | 1,184.6 / 1,189.5 | 822.3 / 825.8 | 1,405.8 / 1,518.3 |
-
-表中是应用进程树私有工作集的**中位数 / 采样峰值**，单位 MiB。每端各测一次，模型、已加载的账号内容和审批模式有差别。报告提供三个阶段的起止条件与 320 个采样点。[完整实验与采样口径](docs/benchmarks/matched-desktop-memory.md) · [原始采样数据](docs/benchmarks/matched-desktop-memory.json)
-
-历史工程题另有一组对照。Modot Pilot + DeepSeek Flash 与 Codex CLI + GPT-6.2 Sol 各通过 9/10 个评分项。双方均完成的九项，Modot 合计用时少 21.3%，用了约两倍 token。[逐题对照与条件](docs/benchmarks/modot-engineering-scorecard.md) · [成绩数据](docs/benchmarks/modot-2026-11-23-results.json)
-
-## 源码与问题反馈
-
-改界面从 `desktop/renderer-v2` 开始。查 Agent 决策、工具和回执从 `loop` 开始，测试入口主要在 `tools`。报告工程问题时，附上版本、模型、审批模式、复现命令和观测结果，方便把故障定位到对应环节。[源码启动、测试与打包](docs/install.md) · [模块入口](docs/modules.md)
-
-## 平台路线
-
-当前提供 Windows x64 预览版。Linux x64 和 macOS Apple Silicon 是后续支持目标，先验证原生启动、受管命令和任务续接，再准备各自的安装包。
-
-## 许可
-
-本候选采用 Modot 源码可用许可。个人和企业内部可以免费使用。免费变体可以公开源码或闭源，分发时需要保留许可和来源。收费转售、对外收费提供 Modot 功能或纳入收费产品须取得书面授权。历史版本已授予的 MIT 权利继续有效，第三方组件沿用各自的许可。[中文许可](LICENSE.zh-CN.md) · [英文许可](LICENSE) · [第三方组件和对应源码](desktop/THIRD_PARTY.md)
+- 本仓库的发布源码采用 **[Modot Source-Available License 1.0](LICENSE)**。中文译文和历史 MIT 声明随发布提供。 [中文译文](LICENSE.zh-CN.md) · [历史 MIT 声明](docs/licenses/previous-modot-mit.txt)
+- 离线内置字体（Noto Sans SC Variable、Inter Variable，SIL OFL 1.1）、厂商矢量图标（`@lobehub/icons-static-svg`）及其他开源组件授权声明见 **[第三方声明](desktop/THIRD_PARTY.md)**。

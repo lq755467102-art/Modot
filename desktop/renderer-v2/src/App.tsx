@@ -2,9 +2,9 @@
 // 执行和授权结果由后端提供，本地存储保留界面状态及用户尚未提交的内容。
 // 主要引用方包括 `main.tsx` 和 `AgentHome.tsx`。
 
-import { useCallback, lazy,Suspense,useEffect,useRef,useState} from "react";
-import {useQueryClient} from '@tanstack/react-query';
-import {loadJSON,saveJSON} from "./client";
+import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState} from "react";
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {api, loadJSON,saveJSON} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
 import {ApplicationSettings,useApplicationSettings} from "./ApplicationSettings";
 import {InterfaceZoomControl} from "./InterfaceZoom";
@@ -15,10 +15,15 @@ import {AgentHome} from "./AgentHome";
 import {ConversationDockProvider} from "./ConversationDock";
 import {Dialog} from "./Dialog";
 import {MemoryPage} from "./ManagementPages";
+import {ModotBrandMark} from "./ModotBrandMark";
 import {UiIcon} from "./UiIcon";
 import {PanelBoundary} from "./Panels";
 import desktopPackage from "../../package.json";
 import {ApplicationNavigation} from './ApplicationNavigation';
+import {CommandPalette, type CommandPaletteItem} from './CommandPalette';
+import {Kbd, ToastHost, ToastProvider, useToast} from './ui';
+import {ModelBrandIcon, detectModelBrand, modelBrandLabel, shortModelLabel} from './ModelBrandIcon';
+import {conversationsKey} from './useNewConversationCreation';
 import {builtinApplications} from './builtinApplications';
 import type {ManagementViewRequest} from './PluginManagementShell';
 import {useDesktopApplications} from './useDesktopApplications';
@@ -28,13 +33,17 @@ import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLi
 import {ResourceLinks, type ImageArtifactPage, type LinkedFileTarget, type ResourceSidePage, type WebLinkPage} from "./ResourceLinks";
 import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
-import type { AtlasActivity } from "./workroomAtlasData";
+import type { AtlasActivity, AtlasFocusRequest, AtlasOpenTarget } from "./workroomAtlasData";
+import type { AtlasSharedOpened, Conversation, Project } from "./generated";
+import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import "./workroom-link-pages.css";
 const WorkroomPage=lazy(()=>import("./WorkroomPage"));
+const AtlasApplicationPage=lazy(()=>import("./AtlasApplicationPage"));
 const PluginManagementShell=lazy(()=>import('./PluginManagementShell'));
 const PluginApplicationHome=lazy(()=>import('./PluginApplicationHome'));
 const DataPluginApplication=lazy(()=>import('./DataPluginApplication'));
 const GitHubWorkroom=lazy(()=>import('./GitHubWorkroom'));
+const DesignGallery=lazy(()=>import('./DesignGallery'));
 
 // 菜单命令由应用壳交给工作间或会话。`serial` 每次递增，区分连续两次相同操作。
 export type ChromeCommand = { action: "new-chat" | "new-project" | "workspace" | "right-sidebar" | "history"; serial: number };
@@ -42,23 +51,39 @@ const menus = {file:"文件", edit:"编辑", view:"视图", help:"帮助"} as co
 const editCommands = {undo:"撤销", redo:"重做", cut:"剪切", copy:"复制", paste:"粘贴", selectAll:"全选"} as const;
 const helpPages = {shortcuts:"快捷键", about:"关于 Modot"} as const;
 
-// 冷启动进入新聊天，将用户在当前窗口选中的会话同步给设置和工作间。
+// 从本机保存的选择恢复当前会话，将同一身份传给应用设置和应用壳。
 export function App() {
+  const [gallery, setGallery] = useState(() => window.location.hash === "#/design-gallery");
+  useEffect(() => {
+    const sync = () => setGallery(window.location.hash === "#/design-gallery");
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
   const [conversationId,setConversationId]=useState("");
   function clearDeletedConversation(id:string) {
     setConversationId(current=>current===id?"":current);
   }
-  return <UiLanguageProvider><ApplicationSettings conversationId={conversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
+  if (gallery) {
+    return <Suspense fallback={null}><DesignGallery onExit={() => { window.location.hash = ""; }} /></Suspense>;
+  }
+  return <UiLanguageProvider><ToastProvider><ApplicationSettings conversationId={conversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
     <ApplicationShell conversationId={conversationId} onSelection={setConversationId}/>
-  </ConversationDockProvider></ApplicationSettings></UiLanguageProvider>;
+  </ConversationDockProvider></ApplicationSettings></ToastProvider></UiLanguageProvider>;
 }
 
 // 页面首次访问后保持挂载，切换视图或打开设置时隐藏/禁用交互，保留草稿和局部状态。
 function ApplicationShell({conversationId,onSelection}:{conversationId:string;onSelection:(id:string)=>void}) {
   const {t} = useUiLanguage();
-  const {preferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
+  const {toast} = useToast();
+  const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
   useEffect(()=>{window.workbench.chromeTheme(theme).catch(()=>{});},[theme]);
-  const [memoryVisited,setMemoryVisited]=useState(false),[extensionsVisited,setExtensionsVisited]=useState(false);
+  const [memoryVisited,setMemoryVisited]=useState(false),[extensionsVisited,setExtensionsVisited]=useState(false),[atlasVisited,setAtlasVisited]=useState(false);
+  const [atlasFocus,setAtlasFocus]=useState<AtlasFocusRequest>();
+  const atlasFocusSerial = useRef(0);
+  useEffect(() => { setAtlasFocus(undefined); }, [conversationId]);
+  const onAtlasFocusApplied = useCallback((serial: number) => {
+    setAtlasFocus(current => current?.serial === serial ? { ...current, path: undefined } : current);
+  }, []);
   const [managementRequest,setManagementRequest]=useState<ManagementViewRequest>();
   const [handoff, setHandoff] = useState<PendingHandoff>();
   const [draftTarget,setDraftTarget] = useState<DraftTarget>();
@@ -66,10 +91,14 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
   const [workroomFile, setWorkroomFile] = useState<WorkroomFileRequest>();
   const [atlasWatchOwner, setAtlasWatchOwner] = useState("");
   const [atlasActivity, setAtlasActivity] = useState<AtlasActivity>();
+  const [sharedRoot, setSharedRoot] = useState<WorkroomBindingRequest>();
   const updateAtlasActivity = useCallback((activity: AtlasActivity) => {
-    setAtlasActivity(old => old?.owner === activity.owner && old.latest === activity.latest &&
-      JSON.stringify(old.revisions) === JSON.stringify(activity.revisions) &&
-      JSON.stringify(old.runs) === JSON.stringify(activity.runs) ? old : activity);
+    setAtlasActivity(old => {
+      const sameOwner = old?.owner === activity.owner;
+      return sameOwner && old.latest === activity.latest &&
+        JSON.stringify(old.revisions) === JSON.stringify(activity.revisions) &&
+        JSON.stringify(old.runs) === JSON.stringify(activity.runs) ? old : activity;
+    });
   }, []);
   const [sidebarPages,setSidebarPages]=useState<ResourceSidePage[]>([]);
   const [workroomPages,setWorkroomPages]=useState<WebLinkPage[]>([]);
@@ -102,6 +131,55 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
   const [newChatBlockedReason, setNewChatBlockedReason] = useState("");
   const [menu, setMenu] = useState<"" | keyof typeof menus>("");
   const [help, setHelp] = useState<"" | keyof typeof helpPages>("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteConversations = useQuery<{ threads: Conversation[] }>({
+    queryKey: conversationsKey,
+    queryFn: () => api("/api/v2/conversations/threads"),
+    enabled: paletteOpen,
+    staleTime: 5000,
+  });
+  const paletteProjects = useQuery<{ projects: Project[]; removed?: Project[] }>({
+    queryKey: ["projects"],
+    queryFn: () => api("/api/v2/projects"),
+    enabled: paletteOpen,
+    staleTime: 5000,
+  });
+  const paletteModels = useQuery<{
+    revision: string;
+    main: string;
+    profiles: Array<{ id: string; name: string; model: string; base_url?: string; provider_name?: string }>;
+  }>({
+    queryKey: ["models"],
+    queryFn: () => api("/api/models"),
+    enabled: paletteOpen,
+    staleTime: 5000,
+  });
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const proj of paletteProjects.data?.projects ?? []) map.set(proj.id, proj.name);
+    return map;
+  }, [paletteProjects.data?.projects]);
+  async function selectPaletteModel(profile: { id: string; name: string; model: string }) {
+    const data = paletteModels.data;
+    if (!data?.revision) return;
+    const displayName = profile.name?.trim() || shortModelLabel(profile.model);
+    if (profile.id === data.main) {
+      toast({ title: t("已切换默认模型"), description: displayName, tone: "info", durationMs: 2200 });
+      return;
+    }
+    try {
+      await api("/api/models", { act: "select", role: "main", id: profile.id, expectedRevision: data.revision });
+      await queryClient.invalidateQueries({ queryKey: ["models"] });
+      toast({ title: t("已切换默认模型"), description: displayName, tone: "success", durationMs: 2600 });
+    } catch (failure) {
+      toast({
+        title: t("默认模型未保存，请重新读取当前配置。"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4200,
+      });
+    }
+  }
   const titlebar = useRef<HTMLElement>(null);
   const editable = useRef<HTMLElement | null>(null);
   const [canEdit, setCanEdit] = useState(false);
@@ -122,16 +200,39 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
     document.addEventListener("pointerdown", close);
     return () => {document.removeEventListener("focusin", focus);document.removeEventListener("pointerdown", close);};
   }, []);
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setMenu("");
+        setPaletteOpen(open => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
   // 离开应用设置须通过未保存编辑的离开检查。已访问应用保留本地状态。
   function switchSurface(value: string) {
     if (!closeSettings(false)) return false;
     setMenu("");
     if (value !== "workbench") setWorkroomFile(undefined);
     if (value === "workbench") setToolsVisited(true);
+    if (value === "atlas") setAtlasVisited(true);
     if(value==='memory')setMemoryVisited(true);
     if(value==='extensions')setExtensionsVisited(true);
     setSurface(value);
     return true;
+  }
+  function openAtlasApp(target: AtlasOpenTarget) {
+    if (settingsPage || !switchSurface("atlas")) return;
+    setAtlasFocus({ ...target, serial: ++atlasFocusSerial.current });
+  }
+  function openSharedAtlasProject(target: AtlasSharedOpened) {
+    if (!switchSurface("workbench")) return;
+    setWorkroomFile(undefined);
+    setSharedRoot(target);
+    onSelection(target.conversationId);
   }
   function openWorkroomFile(file: WorkroomFileTarget) {
     if (settingsPage) return;
@@ -220,6 +321,219 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
   const menuButton = (id: string, label: UiMessage, fn: () => void, disabled = false, describedBy?: string) =>
     <button key={id} data-menu-command={id} type="button" disabled={disabled} aria-describedby={describedBy} onClick={()=>{setMenu("");fn();}}>{t(label)}</button>;
   const inWorkroom=surface==='workbench'&&!settingsPage;
+  const recentThreads = useMemo(() => {
+    const list = (paletteConversations.data?.threads ?? []).filter(row => !row.subtaskOf && !row.archived);
+    return list;
+  }, [paletteConversations.data?.threads]);
+  const paletteItems: CommandPaletteItem[] = [
+    ...recentThreads.map((row, index) => {
+      const projectName = row.projectId ? projectNameById.get(row.projectId) : undefined;
+      return {
+        id: "thread:" + row.id,
+        group: t("最近会话"),
+        label: row.title || t("未命名会话"),
+        hint: projectName || t("普通会话"),
+        keywords: `${row.title} ${projectName ?? ""} chat thread 会话`,
+        icon: "compose" as const,
+        badge: row.id === conversationId ? t("当前") : undefined,
+        onlyWhenSearching: index >= 6,
+        onSelect: () => {
+          if (switchSurface("agent")) onSelection(row.id);
+        },
+      };
+    }),
+    ...(paletteModels.data?.profiles ?? []).map(profile => {
+      const brand = detectModelBrand({
+        model: profile.model,
+        name: profile.name,
+        baseUrl: profile.base_url,
+        providerName: profile.provider_name,
+      });
+      const shortId = shortModelLabel(profile.model);
+      const displayName = profile.name?.trim() || shortId;
+      const hint = shortId.toLocaleLowerCase() === displayName.toLocaleLowerCase()
+        ? (profile.provider_name || modelBrandLabel(brand))
+        : shortId;
+      return {
+        id: "model:" + profile.id,
+        group: t("切换默认模型"),
+        label: displayName,
+        hint,
+        keywords: `${profile.name} ${profile.model} ${profile.provider_name ?? ""} ${modelBrandLabel(brand)} model 模型`,
+        leading: <ModelBrandIcon model={profile.model} name={profile.name} baseUrl={profile.base_url} providerName={profile.provider_name} size="sm" />,
+        badge: paletteModels.data?.main === profile.id ? t("当前") : undefined,
+        onSelect: () => { void selectPaletteModel(profile); },
+      };
+    }),
+    ...builtinApplications.map(entry => ({
+      id: "surface:" + entry.id,
+      group: t("视图切换"),
+      label: t(entry.name),
+      hint: t(entry.description),
+      keywords: `${entry.id} ${entry.name}`,
+      icon: (entry.icon === "conversation" ? "compose" : entry.icon === "workroom" ? "code" : entry.icon) as CommandPaletteItem["icon"],
+      badge: !settingsPage && surface === entry.id ? t("当前") : undefined,
+      onSelect: () => { switchSurface(entry.id); },
+    })),
+    ...shortcuts.filter(item => item.available).map(item => ({
+      id: "plugin:" + item.id,
+      group: t("插件应用"),
+      label: item.name,
+      keywords: `${item.packageId} ${item.pageId} plugin`,
+      icon: "extensions" as const,
+      badge: !settingsPage && surface === "plugin:" + item.id ? t("当前") : undefined,
+      onSelect: () => openApplication(item.id),
+    })),
+    {
+      id: "action:new-chat",
+      group: t("快捷操作"),
+      label: t("新建对话"),
+      hint: newChatBlockedReason || undefined,
+      keywords: "new chat conversation 对话",
+      icon: "compose",
+      disabled: !!newChatBlockedReason,
+      onSelect: () => dispatchChrome("new-chat"),
+    },
+    {
+      id: "action:new-project",
+      group: t("快捷操作"),
+      label: t("新建项目"),
+      keywords: "new project folder 项目",
+      icon: "folder",
+      onSelect: () => dispatchChrome("new-project"),
+    },
+    {
+      id: "action:workspace",
+      group: t("快捷操作"),
+      label: t("打开工作区"),
+      keywords: "open workspace folder workroom 工作区",
+      icon: "folder-open",
+      onSelect: () => dispatchChrome("workspace"),
+    },
+    {
+      id: "action:left-sidebar",
+      group: t("快捷操作"),
+      label: t(leftOpen ? "收起会话侧栏" : "展开会话侧栏"),
+      keywords: "sidebar left rail 侧栏",
+      icon: "sidebar",
+      disabled: panelDisabled,
+      onSelect: () => setLeftOpen(open => !open),
+    },
+    {
+      id: "action:right-sidebar",
+      group: t("快捷操作"),
+      label: t("切换右侧栏"),
+      keywords: "right sidebar panel 右侧栏",
+      icon: "right-sidebar",
+      disabled: panelDisabled || !conversationId,
+      onSelect: () => dispatchChrome("right-sidebar"),
+    },
+    {
+      id: "action:history",
+      group: t("快捷操作"),
+      label: t("对话历史"),
+      keywords: "history timeline 历史",
+      icon: "list",
+      disabled: panelDisabled || !conversationId,
+      onSelect: () => dispatchChrome("history"),
+    },
+    {
+      id: "settings:appearance",
+      group: t("快捷操作"),
+      label: t("打开外观设置"),
+      keywords: "settings appearance theme font 外观 设置",
+      icon: "palette",
+      onSelect: () => openSettingsAt("appearance"),
+    },
+    {
+      id: "settings:models",
+      group: t("快捷操作"),
+      label: t("打开模型设置"),
+      keywords: "settings models provider api key 模型 设置",
+      icon: "model",
+      onSelect: () => openSettingsAt("models"),
+    },
+    {
+      id: "settings:permissions",
+      group: t("快捷操作"),
+      label: t("打开权限设置"),
+      keywords: "settings permissions approval 权限 设置",
+      icon: "shield",
+      onSelect: () => openSettingsAt("permissions"),
+    },
+    {
+      id: "settings:general",
+      group: t("快捷操作"),
+      label: t("打开常规设置"),
+      keywords: "settings general language 常规 语言",
+      icon: "settings",
+      onSelect: () => openSettingsAt("general"),
+    },
+    {
+      id: "settings:storage",
+      group: t("快捷操作"),
+      label: t("打开存储设置"),
+      keywords: "settings storage archive 存储 归档",
+      icon: "memory",
+      onSelect: () => openSettingsAt("storage"),
+    },
+    {
+      id: "theme:light",
+      group: t("外观与密度"),
+      label: t("切换到浅色主题"),
+      keywords: "theme light 浅色 白天",
+      icon: "sun",
+      badge: preferences.theme === "light" ? t("当前") : undefined,
+      onSelect: () => updatePreferences({ theme: "light" }),
+    },
+    {
+      id: "theme:dark",
+      group: t("外观与密度"),
+      label: t("切换到深色主题"),
+      keywords: "theme dark 深色 夜间",
+      icon: "moon",
+      badge: preferences.theme === "dark" ? t("当前") : undefined,
+      onSelect: () => updatePreferences({ theme: "dark" }),
+    },
+    {
+      id: "theme:contrast",
+      group: t("外观与密度"),
+      label: t("切换到高对比度主题"),
+      keywords: "theme contrast high 高对比度",
+      icon: "contrast",
+      badge: preferences.theme === "contrast" ? t("当前") : undefined,
+      onSelect: () => updatePreferences({ theme: "contrast" }),
+    },
+    {
+      id: "theme:system",
+      group: t("外观与密度"),
+      label: t("主题跟随系统"),
+      keywords: "theme system auto 系统",
+      icon: "sparkles",
+      badge: preferences.theme === "system" ? t("当前") : undefined,
+      onSelect: () => updatePreferences({ theme: "system" }),
+    },
+    {
+      id: "density:toggle",
+      group: t("外观与密度"),
+      label: t(preferences.compact ? "恢复舒适密度" : "开启紧凑密度"),
+      keywords: "density compact comfortable 紧凑 密度",
+      icon: "collapse",
+      onSelect: () => {
+        const next = !preferences.compact;
+        updatePreferences({ compact: next });
+        toast({ title: t(next ? "紧凑密度已开启" : "已恢复舒适密度"), tone: "info", durationMs: 2200 });
+      },
+    },
+    {
+      id: "gallery:open",
+      group: t("外观与密度"),
+      label: t("组件规范预览"),
+      keywords: "design gallery tokens ui components 设计规范",
+      icon: "palette",
+      onSelect: () => { window.location.hash = "#/design-gallery"; },
+    },
+  ];
   const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage} onSelect={switchSurface} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
     applications={shortcuts} onSelectApplication={openApplication} onApplications={()=>openCatalog({page:'applications'})}/>;
   return (
@@ -227,7 +541,7 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
       onWeb={openWebPage} onFile={openWorkroomFile} onReview={openFileReview}>
     <div className={'application-shell theme-'+theme} data-settings-open={!!settingsPage} data-workroom-open={inWorkroom}>
       <header ref={titlebar} className="application-titlebar" aria-label={t("应用顶栏")} onKeyDown={e=>{if(e.key==="Escape"&&menu){e.stopPropagation();e.currentTarget.querySelector<HTMLButtonElement>(`[data-app-menu="${menu}"]`)?.focus();setMenu("");}}}>
-        {inWorkroom?<><strong className="workroom-brand"><b aria-hidden="true">m</b>Modot</strong>
+        {inWorkroom?<><strong className="workroom-brand"><b aria-hidden="true"><ModotBrandMark /></b>Modot</strong>
           <span className="workroom-window-title">{activeWorkroomPage?t("工作间"):t("代码工作间")}</span></>:
           <><button type="button" className="conversation-sidebar-toggle" disabled={panelDisabled} aria-label={leftOpen?t("收起会话侧栏"):t("展开会话侧栏")} aria-expanded={leftOpen} aria-controls="conversation-sidebar" onClick={()=>{setMenu("");setLeftOpen(open=>!open);}}><UiIcon name="sidebar"/></button>
           {(!leftOpen || panelDisabled) && <strong className="application-brand">Modot</strong>}</>}
@@ -251,6 +565,18 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
             {id==="help"&&(Object.keys(helpPages) as (keyof typeof helpPages)[]).map(page=>menuButton(page,helpPages[page],()=>setHelp(page)))}
           </div>}
         </div>)}</nav>
+        <button
+          type="button"
+          className="global-palette-trigger"
+          aria-label={t("打开命令面板")}
+          aria-haspopup="dialog"
+          aria-expanded={paletteOpen}
+          onClick={() => { setMenu(""); setPaletteOpen(true); }}
+        >
+          <UiIcon name="search" size="sm" />
+          <span className="global-palette-trigger-label">{t("搜索命令或跳转…")}</span>
+          <Kbd>Ctrl K</Kbd>
+        </button>
       </header>
       {navigation}
       {github && visitedGitHub === github.id && <div className="application-surface" data-surface={githubSurface}
@@ -292,6 +618,16 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
             applications={apps} onOpenApplication={openApplication} onWorkroom={()=>switchSurface('workbench')} onUseSkill={addToDraft}/>
         </Suspense></PanelBoundary>
       </div>}
+      {atlasVisited && <div className="application-surface" inert={!!settingsPage} data-surface="atlas" hidden={surface !== "atlas"}>
+        <PanelBoundary><Suspense fallback={<p role="status">{t("正在打开图谱应用…")}</p>}>
+          <AtlasApplicationPage conversationId={conversationId} visible={surface === "atlas" && !settingsPage}
+            atlasActivity={atlasActivity} focusRequest={atlasFocus}
+            onClearFocusRequest={() => setAtlasFocus(undefined)} onFocusApplied={onAtlasFocusApplied}
+            onOpenFile={openWorkroomFile} onAtlasWatch={setAtlasWatchOwner}
+            onSelectConversation={onSelection} onOpenConversation={() => switchSurface("agent")}
+            onOpenSharedProject={openSharedAtlasProject} />
+        </Suspense></PanelBoundary>
+      </div>}
       {toolsVisited && <div className="application-surface workroom-link-surface" inert={!!settingsPage} hidden={surface !== "workbench"} data-surface="workbench">
         {!!ownedWorkroomPages.length&&<nav className="workroom-web-tabs" aria-label={t("工作间标签")}>
           <button type="button" aria-current={!activeWorkroomPage?"page":undefined} onClick={()=>setWorkroomTabs(old=>({...old,[conversationId]:""}))}>{t("文件")}</button>
@@ -303,8 +639,9 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
         </nav>}
         <div className="workroom-file-view" hidden={!!activeWorkroomPage}>
         <PanelBoundary><Suspense fallback={<p role="status">正在打开工作间…</p>}><WorkroomPage conversationId={conversationId} chromeCommand={command}
-          fileRequest={workroomFile} onClearFileRequest={()=>setWorkroomFile(undefined)} onOpenConversation={()=>switchSurface('agent')}
-          onOpenFile={openWorkroomFile} onAtlasWatch={setAtlasWatchOwner} atlasActivity={atlasActivity}
+          fileRequest={workroomFile} rootRequest={sharedRoot?.conversationId === conversationId ? sharedRoot : undefined}
+          onClearFileRequest={()=>{setWorkroomFile(undefined);setSharedRoot(undefined)}} onOpenConversation={()=>switchSurface('agent')}
+          onOpenFile={openWorkroomFile} onOpenFullAtlas={openAtlasApp} onAtlasWatch={setAtlasWatchOwner} atlasActivity={atlasActivity}
           visible={inWorkroom && !activeWorkroomPage} onHandoff={(value,newDraft,stayInWorkroom)=>{
           setHandoff({...value,id:++handoffSerial.current,owner:newDraft?"":conversationId});
           if(newDraft || !stayInWorkroom)switchSurface("agent");
@@ -316,6 +653,8 @@ function ApplicationShell({conversationId,onSelection}:{conversationId:string;on
         </div>)}
       </div>}
       {settingsPage}
+      <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+      <ToastHost />
       {help&&<div className="modal-backdrop"><Dialog className="application-help" label={t(helpPages[help])} onClose={()=>setHelp("")}>
         <header><h2>{t(helpPages[help])}</h2><button onClick={()=>setHelp("")}>{t("关闭")}</button></header>
         {help==="shortcuts"?<dl>{(Object.keys(DEFAULT_SHORTCUTS) as ShortcutName[]).map(key=><div key={key}><dt>{t(({files:"打开文件",commands:"打开命令",terminal:"终端",send:"发送",save:"保存",previous:"前个会话",next:"下个会话"} as const)[key])}</dt><dd><kbd>{bound(key,preferences.shortcuts)}</kbd></dd></div>)}</dl>:<p>Modot {desktopPackage.version}</p>}

@@ -7,10 +7,12 @@ import type { GitState } from "./domain";
 export function PullRequestPane({
   workspaceId,
   git,
+  prepareRevision,
   onError,
 }: {
   workspaceId: string;
   git: GitState;
+  prepareRevision: () => Promise<string>;
   onError: (e: unknown) => void;
 }) {
   const capability = useQuery({
@@ -35,12 +37,13 @@ export function PullRequestPane({
       return;
     setBusy(true);
     try {
+      const revision = await prepareRevision();
       const r = await api(wsPath(workspaceId, "pull-request"), {
         title,
         body,
         base,
         confirm: true,
-        expectedRevision: git.revision,
+        expectedRevision: revision,
       });
       setURL(r.url);
     } catch (e) {

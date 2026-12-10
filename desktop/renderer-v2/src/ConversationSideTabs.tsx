@@ -79,7 +79,7 @@ export function ConversationSubtasks({tasks, onOpen}: {
       <span>{t("子 Agent")}</span>
       <span className="conversation-subtask-title" title={task.title}>{task.nickname} · {task.title}</span>
       <small aria-live="polite">{t(states[task.state] ?? "待核对")}</small>
-      <span aria-hidden="true">›</span>
+      <UiIcon name="chevron-right" size="sm" />
     </button>
   </div>)}</>;
 }

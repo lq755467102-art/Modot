@@ -1,0 +1,9 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "modot-atlas-graph",
+  "displayName": "Atlas 图谱",
+  "version": "0.3.1",
+  "description": "在 Antigravity 中浏览项目模块结构、调用关系、源码与 Git 变更。",
+  "author": { "name": "Modot contributors" },
+  "license": "MIT"
+}

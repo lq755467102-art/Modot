@@ -63,7 +63,7 @@ export function ComposerPermissions({policy, readOnly, pending, count, disabled,
       onKeyDown={e => { if (choice && e.key === "ArrowDown") { e.preventDefault(); setOpen(true); } }}>
       <UiIcon name={choice?.[3] ?? "shield"}/><span>{label}</span>
       {count > 0 && <span aria-label={t("{count}项待批准", {count})}> · {count}</span>}
-      {choice && <span aria-hidden="true">⌄</span>}
+      {choice && <UiIcon name="chevron-down" size="sm"/>}
     </button>
     {open && choice && <div ref={menu} className="composer-permissions-menu" role="menu" aria-label={t("权限选项")}
       onKeyDown={e => {
@@ -79,7 +79,7 @@ export function ComposerPermissions({policy, readOnly, pending, count, disabled,
         <button type="button" key={value} data-mode={value} aria-label={t(name)} role="menuitemradio"
           aria-checked={!readOnly && policy === value} onClick={() => void choose(value)}>
           <UiIcon name={icon}/><span className="permission-copy"><span>{t(name)}</span><small>{t(description)}</small></span>
-          {policy === value && !readOnly && <span aria-hidden="true">✓</span>}
+          {policy === value && !readOnly && <UiIcon name="check" size="sm"/>}
         </button>)}
       {count > 0 && <button type="button" role="menuitem" onClick={() => { close(); onSettings(); }}>
         {t("权限与批准记录")}（{count}）

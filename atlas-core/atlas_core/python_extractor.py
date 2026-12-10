@@ -2,7 +2,6 @@
 
 import ast
 from collections import defaultdict
-from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -49,15 +48,19 @@ def _signature(node):
     return f"{node.name}({', '.join(items)}){suffix}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Ref:
     kind: str
     name: str = ""
     member: str = ""
 
 
+_UNRESOLVED = {reason: _Ref("unresolved", reason)
+               for reason in ("unresolved", "ambiguous", "unsupported")}
+
+
 def _unresolved(reason="unresolved"):
-    return _Ref("unresolved", reason)
+    return _UNRESOLVED[reason]
 
 
 @dataclass
@@ -80,6 +83,8 @@ class _Scope:
 
 
 class _File(ast.NodeVisitor):
+    _visitors = {}
+
     def __init__(self, path, text):
         parts = PurePosixPath(path).with_suffix("").parts
         package = parts[:-1]
@@ -99,6 +104,32 @@ class _File(ast.NodeVisitor):
             self.parse_error = max(1, error.lineno or 1)
         else:
             self.visit(tree)
+
+    def visit(self, node):
+        # This visitor only sees standard ast.parse nodes. Resolve each node
+        # type's visitor once instead of constructing the name at every visit.
+        kind = type(node)
+        try:
+            method = self._visitors[kind]
+        except KeyError:
+            method = getattr(_File, "visit_" + kind.__name__, _File.generic_visit)
+            self._visitors[kind] = method
+        return method(self, node)
+
+    def generic_visit(self, node):
+        for field_name in node._fields:
+            value = getattr(node, field_name, None)
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        self.visit(item)
+            elif isinstance(value, ast.AST) and value._fields:
+                # Context and operator tokens have no visitor or children.
+                self.visit(value)
+
+    def visit_Constant(self, node):
+        # ast.parse constants contain Python scalars, not child AST nodes.
+        pass
 
     def _node(self, name, qualified, kind, start, end, fingerprint):
         return dict(
@@ -334,7 +365,7 @@ class _Catalog:
         return self._reference(ref, scope, definition_line, visited | {key})
 
     def _lookup(self, scope, name, line, visited):
-        borrowed = scope.borrowed - scope.globals
+        borrowed = name in scope.borrowed and name not in scope.globals
         while scope is not None:
             value = self._bound(scope, name, line, visited)
             if value is not None:
@@ -346,11 +377,11 @@ class _Catalog:
                 scope = scope.parent
                 while scope is not None and (
                     scope.node["kind"] == "class"
-                    or scope.parent is None and name in borrowed
+                    or scope.parent is None and borrowed
                 ):
                     scope = scope.parent
             line = None
-        if name == "open" and name not in borrowed:
+        if name == "open" and not borrowed:
             return _Ref("external", "builtins.open")
         return _unresolved()
 
@@ -384,7 +415,7 @@ class _Catalog:
             return self._module(ref.name)
         if ref.kind == "member":
             return self._member(self._module(ref.name), ref.member, visited)
-        constructor = {"constructor": ref.name, "data": ref.member}.get(ref.kind)
+        constructor = ref.member if ref.kind == "data" else ref.name if ref.kind == "constructor" else ""
         if constructor:
             first, *rest = constructor.split(".")
             base = self._lookup(scope, first, line, visited)
@@ -532,6 +563,14 @@ def _unique_sorted(records, sort_key):
     return sorted(unique.values(), key=sort_key)
 
 
+def _copy_node(node):
+    # These are the only nested values in the Python fact rows.
+    copied = dict(node, effects=list(node["effects"]))
+    if "entrypoint" in node:
+        copied["entrypoint"] = node["entrypoint"].copy()
+    return copied
+
+
 def _call_name(node):
     return ".".join(_name_parts(node)) or "<dynamic call>"
 
@@ -544,6 +583,18 @@ class PythonExtractor:
         self._resolved_cache = {}
         self.parsed_paths = ()
         self.resolved_paths = ()
+
+    def seed_cache(self, source, paths):
+        """Copy read-only parse and resolution entries for matching source paths."""
+        for path in paths:
+            parsed = source._cache.get(path)
+            if parsed is None:
+                continue
+            self._cache[path] = parsed
+            resolved = source._resolved_cache.get(path)
+            if resolved is not None and resolved[0] is parsed[1]:
+                # extract() rechecks the referenced modules against the new catalog.
+                self._resolved_cache[path] = resolved
 
     def extract(self, sources: dict[str, str]) -> dict:
         files = []
@@ -581,13 +632,18 @@ class PythonExtractor:
             unresolved.extend(file_unresolved)
         self._resolved_cache = resolved_cache
         self.resolved_paths = tuple(resolved_paths)
-        return deepcopy({
-            "nodes": sorted(nodes, key=lambda node: (node["path"], node["startLine"], node["id"])),
-            "edges": _unique_sorted(edges, lambda edge: (edge["source"], edge["path"], edge["line"],
-                                                         edge["kind"], edge["target"])),
-            "unresolved": _unique_sorted(unresolved, lambda item: (item["source"], item["path"], item["line"],
-                                                                  item["kind"], item["name"], item["reason"])),
-        })
+        ordered_nodes = sorted(nodes, key=lambda node: (node["path"], node["startLine"], node["id"]))
+        ordered_edges = _unique_sorted(edges, lambda edge: (
+            edge["source"], edge["path"], edge["line"], edge["kind"], edge["target"],
+        ))
+        ordered_unresolved = _unique_sorted(unresolved, lambda item: (
+            item["source"], item["path"], item["line"], item["kind"], item["name"], item["reason"],
+        ))
+        return {
+            "nodes": [_copy_node(node) for node in ordered_nodes],
+            "edges": [edge.copy() for edge in ordered_edges],
+            "unresolved": [item.copy() for item in ordered_unresolved],
+        }
 
     @staticmethod
     def _resolve_file(parsed, catalog):

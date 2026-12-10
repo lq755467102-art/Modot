@@ -1,6 +1,6 @@
 // 把图片、已有附件、Skill 或 MCP 来源加入当前会话草稿。
 // 主要引用方包括 `AgentHome.tsx`。
-import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {useQueryClient} from "@tanstack/react-query";
 import {
   installationIsCurrent, localSkill, packageSkill, readSkillDraft, refreshInstalledCatalog, skillSourceLabel,
@@ -9,13 +9,14 @@ import {
 import type {Attachment} from "./generated";
 import {githubConnection} from "./githubIntegration";
 import type {WriteActiveDraft} from "./ToolHandoff";
-import {UiIcon} from "./UiIcon";
+import {UiIcon, type UiIconName} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
 
 type Props = {
   owner: string;
   active: boolean;
   disabled: boolean;
+  allowFiles?: boolean;
   attachmentsBusy: boolean;
   scopeRevision?: string;
   existingAttachments: readonly Pick<Attachment, "id" | "name" | "mime">[];
@@ -24,13 +25,29 @@ type Props = {
   onAppend: WriteActiveDraft;
 };
 
+function AddBadge({icon, tone}: {icon: UiIconName; tone: "info" | "accent" | "success" | "warning" | "neutral"}) {
+  return (
+    <span className="composer-add-badge" data-tone={tone} aria-hidden="true">
+      <UiIcon name={icon} size="md" />
+    </span>
+  );
+}
+
+function attachmentIcon(mime: string): {icon: UiIconName; tone: "info" | "accent" | "success" | "neutral"} {
+  if (mime.startsWith("image/")) return {icon: "image", tone: "info"};
+  if (mime.startsWith("video/")) return {icon: "video", tone: "accent"};
+  if (mime.startsWith("audio/")) return {icon: "audio", tone: "warning" as never};
+  return {icon: "document", tone: "success"};
+}
+
 export function ComposerAddMenu({
-  owner, active, disabled, attachmentsBusy, scopeRevision,
+  owner, active, disabled, allowFiles = true, attachmentsBusy, scopeRevision,
   existingAttachments, onPickFiles, onAttach, onAppend,
 }: Props) {
   const {t}=useUiLanguage();
   const client=useQueryClient();
   const [open,setOpen]=useState(false);
+  const [filter,setFilter]=useState("");
   const [resourceId,setResourceId]=useState("");
   const [pending,setPending]=useState(false);
   const [error,setError]=useState("");
@@ -53,10 +70,32 @@ export function ComposerAddMenu({
     .filter(server=>pkg.remoteEnabled && server.supported && (!githubConnection(pkg,server) || server.connected))
     .map(server=>({pkg,server}))) : [];
 
+  const query = filter.trim().toLocaleLowerCase();
+  const showFilter = skills.length + pluginServices.length + existingAttachments.length >= 4;
+  const filteredSkills = useMemo(() => !query ? skills : skills.filter(skill =>
+    `${skill.name} ${skill.description ?? ""} ${skillSourceLabel(skill, t)}`.toLocaleLowerCase().includes(query)
+  ), [skills, query, t]);
+  const filteredServices = useMemo(() => !query ? pluginServices : pluginServices.filter(({pkg, server}) =>
+    `${pkg.name} ${server.name}`.toLocaleLowerCase().includes(query)
+  ), [pluginServices, query]);
+  const filteredAttachments = useMemo(() => !query ? existingAttachments : existingAttachments.filter(item =>
+    item.name.toLocaleLowerCase().includes(query)
+  ), [existingAttachments, query]);
+
+  const fileActions = allowFiles ? [
+    {id: "image", accept: ".png,.jpg,.jpeg", icon: "image" as const, tone: "info" as const, label: t("添加图片"), sub: "PNG · JPEG", keywords: "image photo picture 图片 照片"},
+    {id: "video", accept: ".mp4,.webm", icon: "video" as const, tone: "accent" as const, label: t("添加视频"), sub: "MP4 · WebM", keywords: "video mp4 webm 视频"},
+    {id: "doc", accept: ".txt,.md,.pdf,.docx,.csv,.tsv,.xlsx", icon: "document" as const, tone: "success" as const, label: t("添加文档"), sub: "TXT · Markdown · PDF · DOCX · CSV · XLSX", keywords: "doc document pdf txt md csv xlsx 文档 文件"},
+  ] : [];
+  const filteredFiles = !query ? fileActions : fileActions.filter(item =>
+    `${item.label} ${item.sub} ${item.keywords}`.toLocaleLowerCase().includes(query)
+  );
+
   function close(restoreFocus = false) {
     operation.current?.abort();
     operation.current=null;
     setOpen(false);
+    setFilter("");
     setPending(false);
     setError("");
     if (restoreFocus) trigger.current?.focus();
@@ -111,6 +150,8 @@ export function ComposerAddMenu({
   }
 
   const addFiles=(accept:string)=>{close(true);onPickFiles(accept);};
+  const emptyFiltered = !!query && !filteredFiles.length && !filteredSkills.length && !filteredServices.length && !filteredAttachments.length;
+
   return <div className="composer-add" ref={container}
     onBlur={event=>{
       if (visible && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) close();
@@ -127,42 +168,56 @@ export function ComposerAddMenu({
         if (visible) close(true);
         else {
           setOpen(true);
-          requestAnimationFrame(()=>panel.current?.querySelector<HTMLElement>("button:enabled, select:enabled")?.focus({preventScroll:true}));
+          requestAnimationFrame(()=>panel.current?.querySelector<HTMLElement>("input, button:enabled, select:enabled")?.focus({preventScroll:true}));
         }
       }}><UiIcon name="plus"/></button>
     {visible&&<div ref={panel} id="composer-add-actions" className="composer-add-actions" role="group" aria-label={t("添加到消息")}>
-      <section aria-label={t("附件")}>
+      {showFilter && (
+        <div className="composer-add-search">
+          <UiIcon name="search" size="sm" />
+          <input
+            type="search"
+            aria-label={t("筛选添加项…")}
+            placeholder={t("筛选添加项…")}
+            value={filter}
+            onChange={event => setFilter(event.currentTarget.value)}
+          />
+        </div>
+      )}
+      {!allowFiles && !query && <section aria-label={t("附件")}>
         <h3>{t("附件")}</h3>
-        <button type="button" disabled={attachmentsBusy || pending} onClick={()=>addFiles(".png,.jpg,.jpeg")}>
-          <UiIcon name="image"/><span>{t("添加图片")}<small>PNG · JPEG</small></span>
-        </button>
-        <button type="button" disabled={attachmentsBusy || pending} onClick={()=>addFiles(".mp4,.webm")}>
-          <UiIcon name="image"/><span>{t("添加视频")}<small>MP4 · WebM</small></span>
-        </button>
-        <button type="button" disabled={attachmentsBusy || pending} onClick={()=>addFiles(".txt,.md,.pdf,.docx,.csv,.tsv,.xlsx")}>
-          <UiIcon name="document"/><span>{t("添加文档")}<small>TXT · Markdown · PDF · DOCX · CSV · TSV · XLSX</small></span>
-        </button>
-      </section>
-      <section aria-label={t("技能")}>
+        <p className="composer-add-status" role="status">{t("开始对话后可附加图片、视频与文档。")}</p>
+      </section>}
+      {!!filteredFiles.length && <section aria-label={t("附件")}>
+        <h3>{t("附件")}</h3>
+        {filteredFiles.map(item => (
+          <button key={item.id} type="button" disabled={attachmentsBusy || pending} onClick={()=>addFiles(item.accept)}>
+            <AddBadge icon={item.icon} tone={item.tone} />
+            <span><strong>{item.label}</strong><small>{item.sub}</small></span>
+          </button>
+        ))}
+      </section>}
+      {(!query || filteredSkills.length > 0) && <section aria-label={t("技能")}>
         <h3>{t("技能")}</h3>
-        {sources.length>1&&<label>{t("技能来源")}
+        {sources.length>1&&<label className="composer-add-source">{t("技能来源")}
           <select value={resourceId} disabled={pending} onChange={event=>{setResourceId(event.target.value);setError("");}}>
             <option value="">{t("个人技能")}</option>
             {sources.map(source=><option key={source.id} value={source.id}>{source.name}</option>)}
           </select>
         </label>}
-        {skills.map(skill=><button key={skill.key} type="button" title={skill.description || undefined}
+        {filteredSkills.map(skill=><button key={skill.key} type="button" title={skill.description || undefined}
           disabled={pending} onClick={()=>void addSkill(skill)}>
-          <UiIcon name="model"/><span>{skill.name}<small>{skillSourceLabel(skill,t)}</small></span>
+          <AddBadge icon="sparkles" tone="warning" />
+          <span><strong>{skill.name}</strong><small>{skillSourceLabel(skill,t)}</small></span>
         </button>)}
         {locals.error&&<p className="composer-add-status" role="status">{t("无法读取本地技能。")}</p>}
-        {!skills.length && !locals.error && !catalog.error && <p className="composer-add-status" role="status">
+        {!query && !skills.length && !locals.error && !catalog.error && <p className="composer-add-status" role="status">
           {t(locals.isFetching || !catalog.complete ? "正在读取技能…" : "当前没有可手动添加的技能。")}
         </p>}
-      </section>
-      <section aria-label={t("MCP 服务")}>
+      </section>}
+      {(!query || filteredServices.length > 0) && <section aria-label={t("MCP 服务")}>
         <h3>{t("MCP 服务")}</h3>
-        {pluginServices.map(({pkg,server})=><button key={pkg.id+"/"+server.name} type="button" disabled={pending} onClick={()=>{
+        {filteredServices.map(({pkg,server})=><button key={pkg.id+"/"+server.name} type="button" disabled={pending} onClick={()=>{
           try {
             if (!installationIsCurrent(client,pkg)) throw Error(t("插件状态已变化，请重新选择。"));
             append(t("请使用已选插件 {name} 的 MCP 服务 {server}（安装 ID {id}，版本 {version}）。先核对本轮的授权和可用工具。",{
@@ -171,18 +226,26 @@ export function ComposerAddMenu({
           } catch (reason) {
             setError(reason instanceof Error ? reason.message : t("无法添加插件能力。"));
           }
-        }}><UiIcon name="extensions"/><span>{pkg.name}<small>{server.name} · MCP · {pkg.version}</small></span></button>)}
-        {!pluginServices.length&&<p className="composer-add-status" role="status">
+        }}>
+          <AddBadge icon="extensions" tone="info" />
+          <span><strong>{pkg.name}</strong><small>{server.name} · MCP · {pkg.version}</small></span>
+        </button>)}
+        {!query && !pluginServices.length&&<p className="composer-add-status" role="status">
           {t(catalog.error ? "无法读取插件目录。" : catalog.complete ? "当前没有可添加的 MCP 能力。" : "正在读取插件目录…")}
         </p>}
-      </section>
-      {!!existingAttachments.length&&<section aria-label={t("已有附件")}>
-        <h3>{t("已有附件")}</h3>
-        {existingAttachments.map(item=><button key={item.id} type="button" title={item.name} disabled={attachmentsBusy || pending}
-          onClick={()=>{onAttach(item.id);close(true);}}>
-          <UiIcon name={item.mime.startsWith("image/") ? "image" : "document"}/><span>{item.name}</span>
-        </button>)}
       </section>}
+      {!!filteredAttachments.length&&<section aria-label={t("已有附件")}>
+        <h3>{t("已有附件")}</h3>
+        {filteredAttachments.map(item=>{
+          const meta = attachmentIcon(item.mime);
+          return <button key={item.id} type="button" title={item.name} disabled={attachmentsBusy || pending}
+            onClick={()=>{onAttach(item.id);close(true);}}>
+            <AddBadge icon={meta.icon} tone={item.mime.startsWith("audio/") ? "warning" : meta.tone} />
+            <span><strong>{item.name}</strong></span>
+          </button>;
+        })}
+      </section>}
+      {emptyFiltered && <p className="composer-add-status" role="status">{t("没有匹配的添加项。")}</p>}
       {pending&&<p className="composer-add-status" role="status">{t("正在添加技能…")}</p>}
       {error&&<p className="composer-add-status" role="alert">{error}</p>}
     </div>}

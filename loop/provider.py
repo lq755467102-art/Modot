@@ -28,6 +28,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 from . import netpath as _NP
 from . import private_keys, tool_markup
@@ -135,22 +136,77 @@ def _image_failure(error, status=None):
                          kind="image_input", status=status, can_fallback=False)
 
 
-def _http_failure(error, *, native_video=False):
+_AUTHORIZATION_VALUE = re.compile(
+    r"""(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',;]+"""
+)
+
+
+def _safe_upstream_detail(raw_bytes, *, api_key=""):
+    """Extract a concise, secret-redacted upstream error summary for 429/403/5xx diagnostics."""
+    if not raw_bytes:
+        return ""
+    from .evidence_redaction import MASK, redact
+
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    snippet = ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                status = str(err.get("status") or err.get("code") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                snippet = f"{status}: {msg}" if status and msg and status not in msg else (msg or status)
+            elif isinstance(err, str):
+                snippet = err.strip()
+            elif isinstance(parsed.get("message"), str):
+                snippet = parsed["message"].strip()
+    except (ValueError, TypeError):
+        snippet = text.splitlines()[0].strip()
+    # The active credential may have any form, including one our generic scanner does not know.
+    # Redact the parsed value before whitespace normalization or clipping the public detail.
+    if api_key:
+        encoded_key = quote(api_key, safe="")
+        if encoded_key != api_key:
+            snippet = snippet.replace(encoded_key, MASK)
+        snippet = snippet.replace(api_key, MASK)
+    snippet = _AUTHORIZATION_VALUE.sub(r"\1" + MASK, snippet)
+    snippet = re.sub(r"\s+", " ", snippet).strip()
+    if not snippet:
+        return ""
+    return str(redact(snippet))[:180]
+
+
+def _http_failure(error, *, native_video=False, api_key=""):
     kind,fallback=_kind_of(error.code)
     if retryable(error.code) and kind=='bad_request':kind='server'
     details=None
     media_error=None
-    if error.code in {400,413,415,422}:
+    upstream_detail=""
+    if error.code in {400,401,403,413,415,422,429,500,502,503,504,529}:
         try:
-            detail=json.loads(error.read(65536)).get('error')
-            details=_context_limit_error(detail)
-            if not details and native_video:
-                from .gemini_video import video_failure
-                media_error = video_failure(detail, error.code)
-            if not details and not media_error:media_error=_image_failure(detail,error.code)
+            raw = error.read(65536 if error.code in {400,413,415,422} else 8192)
+            if error.code in {400,413,415,422}:
+                detail=json.loads(raw).get('error')
+                details=_context_limit_error(detail)
+                if not details and native_video:
+                    from .gemini_video import video_failure
+                    media_error = video_failure(detail, error.code)
+                if not details and not media_error:media_error=_image_failure(detail,error.code)
+            else:
+                upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
         except (ValueError,AttributeError,OSError):pass
-    result=media_error or ProviderError('模型接口 HTTP %s'%error.code,kind='context_limit' if details else kind,
+    base_msg = '模型接口 HTTP %s' % error.code
+    if upstream_detail:
+        base_msg = f"{base_msg}（{upstream_detail}）"
+    result=media_error or ProviderError(base_msg,kind='context_limit' if details else kind,
                          status=error.code,can_fallback=False if details else fallback)
+    if upstream_detail:
+        result.upstream_detail = upstream_detail
     if details:result.context_limit=details
     try:result.retry_after=max(0,float(error.headers.get('Retry-After',0)))
     except (TypeError,ValueError,AttributeError):pass
@@ -627,6 +683,8 @@ class OpenAICompatProvider(Provider):
                 _role = "plan"
             elif _prof == _M.ROLES["vision"]:
                 _role = "vision"
+            elif _prof == _M.ROLES["atlas"]:
+                _role = "atlas"
             _m = _M.resolve(_role)
             # ★ 规划者没配自己的模型时，**借用执行者的**（2026-10-29 用户原话：
             #   「能把执行者的 key 暂时借用过去吗」）。
@@ -656,9 +714,13 @@ class OpenAICompatProvider(Provider):
         self.reasoning_effort = (os.environ.get(pre + "REASONING")
                                  or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
         self.model_capabilities = reasoning_profile.get("capabilities") or {}
-        # Keep the Modot output budget independent of input context.
+        # Keep the Modot output budget independent of input context, while honoring
+        # endpoint-declared output ceilings so requests don't exceed model limits.
         from .models import output_limit
-        self.model_output_limit = matched_profile.get("max_output_tokens")
+        cap_output = self.model_capabilities.get("maxOutputTokens")
+        profile_output = matched_profile.get("max_output_tokens")
+        output_caps = [v for v in (profile_output, cap_output) if type(v) is int and v > 0]
+        self.model_output_limit = min(output_caps) if output_caps else None
         self.max_tokens = 128000
         self.max_tokens_source = "service_default"
         # Explicit 0 means omit the field and accept the upstream default.
@@ -685,6 +747,12 @@ class OpenAICompatProvider(Provider):
                                or cred.get(pre + "TIMEOUT") or 300)
         except ValueError:
             self.timeout = 300
+        # 流式段间静默超时：一旦开始收流却连续无新字节，避免半死 socket 干卡 3~5 分钟。
+        try:
+            idle_raw = os.environ.get(pre + "STREAM_IDLE_TIMEOUT") or os.environ.get("HARNESS_STREAM_IDLE_TIMEOUT")
+            self.stream_idle_timeout = max(0, int(idle_raw)) if idle_raw not in (None, "") else min(90, self.timeout)
+        except ValueError:
+            self.stream_idle_timeout = min(90, self.timeout)
         # ★ 重试次数。原来是 0 —— 一次 429 或一次网络抖动，整轮任务废掉，钱还不退。
         #   默认 2（最多试 3 次）。只重试**可重试的**：限流 / 服务端 / 超时；
         #   4xx 里的语义错误（比如消息格式不对）重试一百次也一样，白花钱。
@@ -983,6 +1051,9 @@ class OpenAICompatProvider(Provider):
             raise box["e"]
         return box["d"]
 
+    def _decode_tool_arguments(self, function: dict):
+        return json.loads(function.get('arguments') or '{}')
+
     def chat(self, messages: list[Msg], tools: list[dict], should_stop=None,
              *, max_tokens=None) -> Reply:
         """Non-stream recovery has the same boundaries as streaming recovery."""
@@ -1021,7 +1092,7 @@ class OpenAICompatProvider(Provider):
                     raise ProviderError('上游返回空内容', kind='empty_response')
                 for call in m.get('tool_calls') or []:
                     function = call.get('function') or {}
-                    if not function.get('name') or not isinstance(json.loads(function.get('arguments') or '{}'), dict):
+                    if not function.get('name') or not isinstance(self._decode_tool_arguments(function), dict):
                         raise ProviderError('模型工具参数不完整，未执行工具', kind='incomplete_stream')
                 if m.get('tool_calls') and choices[0].get('finish_reason') == 'length':
                     raise ProviderError('模型输出预算不足，未执行残缺调用', kind='budget', can_fallback=False)
@@ -1033,7 +1104,7 @@ class OpenAICompatProvider(Provider):
                 recovery.emit('cancelled')
                 raise
             except urllib.error.HTTPError as e:
-                error=_http_failure(e, native_video=native)
+                error = _http_failure(e, native_video=native, api_key=self.api_key)
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
                 error = transport_failure(e)
             except (ValueError, KeyError, TypeError):
@@ -1127,6 +1198,9 @@ class OpenAICompatProvider(Provider):
                 q.put(("done", None))
 
         threading.Thread(target=work, daemon=True).start()
+        idle_limit = getattr(self, "stream_idle_timeout", 0) or 0
+        last_activity = time.monotonic()
+        seen_line = False
         try:
             while True:
                 if should_stop is not None and should_stop():
@@ -1134,11 +1208,19 @@ class OpenAICompatProvider(Provider):
                 try:
                     kind, val = q.get(timeout=0.1)
                 except queue.Empty:
+                    if seen_line and idle_limit > 0 and (time.monotonic() - last_activity) >= idle_limit:
+                        raise ProviderError(
+                            f"模型流式输出连续 {int(idle_limit)} 秒无新数据，已主动断开重连",
+                            kind="incomplete_stream",
+                            can_fallback=True,
+                        )
                     continue
                 if kind == "err":
                     raise val
                 if kind == "done":
                     return
+                seen_line = True
+                last_activity = time.monotonic()
                 yield val
         finally:
             cancelled.set()
@@ -1186,7 +1268,7 @@ class OpenAICompatProvider(Provider):
                 recovery.emit('cancelled')
                 raise
             except urllib.error.HTTPError as e:
-                error=_http_failure(e, native_video=native)
+                error = _http_failure(e, native_video=native, api_key=self.api_key)
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
                 error = transport_failure(e)
             except ProviderError as e:

@@ -1,11 +1,11 @@
 // Use the versioned Workbench routes for the current session and checkout.
 import { APIError, api } from "./client";
-import type { EventRow, NativeAtlasPage, NativeAtlasSource, NativeAtlasView, SourceRange } from "./generated";
-import type { ReviewLocation } from "./InlineCodeChanges";
-import { valid } from "./validate";
+import type { AtlasSharedProject, EventRow, EvidenceAction, NativeAtlasBaseline, NativeAtlasPage, NativeAtlasSidecarStatus } from "./generated";
+import type { AtlasAnnotationTarget } from "../../../atlas-ui/viewer.js";
 
 export type AtlasOwner = { conversationId: string; resourceId: string; scopeRevision: string };
-export type AtlasScope = "workspace" | "task" | "run";
+export type AtlasOpenTarget = AtlasOwner & { path?: string };
+export type AtlasFocusRequest = AtlasOpenTarget & { serial: number };
 export type AtlasActivity = {
   owner: string;
   latest: string;
@@ -16,10 +16,13 @@ export type AtlasActivity = {
 const changingTools = new Set([
   "edit_project_file", "write_project_file", "create_project_file", "delete_project_file",
   "download_project_file", "run_project_check", "run_project_shell", "project_process",
-  "restore_project_file", "undo_own_project_write", "record_atlas_observation",
+  "restore_project_file", "undo_own_project_write",
+  "atlas_annotate", "atlas_pin_baseline", "atlas_record_turn",
 ]);
 
-export function readAtlasActivity(owner: string, generation: string, events: readonly EventRow[]): AtlasActivity {
+export function readAtlasActivity(
+  owner: string, generation: string, events: readonly EventRow[],
+): AtlasActivity {
   const runs = new Map<string, { id: string; started?: number }>();
   const revisions: Record<string, string> = Object.create(null);
   let latest = "";
@@ -50,87 +53,81 @@ export function atlasThreadPath(conversationId: string) {
   return "/api/v2/conversations/threads/" + atlasPart(conversationId);
 }
 
-function atlasQuery(owner: AtlasOwner, extra: Record<string, string>) {
+export function atlasQuery(owner: AtlasOwner, extra: Record<string, string>) {
   return Object.entries({ resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, ...extra })
     .map(([name, value]) => name + "=" + atlasPart(value)).join("&");
 }
 
-export type AtlasRead = { view: NativeAtlasView; pageRevision: string };
+export function atlasPreviewPath(owner: AtlasOwner, query: Record<string, string>) {
+  return atlasThreadPath(owner.conversationId) + "/atlas-preview?" + atlasQuery(owner, query);
+}
 
-export async function loadAtlasView(
-  owner: AtlasOwner, scope: AtlasScope, runId: string, signal: AbortSignal, previous?: AtlasRead,
-): Promise<AtlasRead> {
-  const path = atlasThreadPath(owner.conversationId) + "/atlas?";
-  const selection = { scope, ...(scope === "run" && { runId }) };
+export function loadAtlasSection<T>(owner: AtlasOwner, query: Record<string, string>, signal: AbortSignal) {
+  return readAtlasPages<T>(page => atlasPreviewPath(owner, { ...query, ...page }), signal);
+}
+
+export function pinAtlasBaseline(owner: AtlasOwner, title?: string) {
+  return api<NativeAtlasBaseline>(atlasThreadPath(owner.conversationId) + "/atlas-preview/baseline", {
+    resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, title,
+  });
+}
+
+export function readAtlasSidecar(owner: AtlasOwner) {
+  return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar?" + atlasQuery(owner, {}));
+}
+
+export function updateAtlasSidecar(owner: AtlasOwner,
+  action: { action: "refresh" | "cancel" } | { action: "annotate"; target: AtlasAnnotationTarget }) {
+  return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar", {
+    resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, ...action,
+  });
+}
+
+export async function readAtlasPages<T>(partPath: (query: Record<string, string>) => string, signal: AbortSignal) {
   let cursor: number | null = 0;
   let pageRevision = "";
   const chunks: string[] = [];
   do {
     signal.throwIfAborted();
-    const request = atlasQuery(owner, {
-      ...selection, ...(cursor > 0 && { offset: String(cursor), pageRevision }),
-    });
-    const page: NativeAtlasPage = await api(path + request);
+    const query: Record<string, string> = cursor > 0 ? { offset: String(cursor), pageRevision } : {};
+    const page: NativeAtlasPage = await api(partPath(query));
     signal.throwIfAborted();
-    if (!/^[0-9a-f]{64}$/.test(page.pageRevision) || page.offset !== cursor ||
-        (pageRevision && page.pageRevision !== pageRevision) ||
-        (page.nextOffset !== null && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= cursor))) {
+    if (page.offset !== cursor || (pageRevision && page.pageRevision !== pageRevision) ||
+        (page.nextOffset !== null && page.nextOffset <= cursor)) {
       throw new APIError(409, "atlas_changed", "图谱续读位置或版本已变化，请重新读取。");
     }
-    if (cursor === 0 && previous?.pageRevision === page.pageRevision) return previous;
     chunks.push(page.chunk);
     pageRevision = page.pageRevision;
     cursor = page.nextOffset;
   } while (cursor !== null);
-  const document: unknown = JSON.parse(chunks.join(""));
-  if (!valid("NativeAtlasView", document)) throw new APIError(502, "protocol", "项目图谱数据与共享协议不一致。");
-  return { view: document as NativeAtlasView, pageRevision };
+  return JSON.parse(chunks.join("")) as T;
 }
 
-export async function loadAtlasSource(owner: AtlasOwner, revision: string, frameId: string, symbolId: string, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const source = await api<NativeAtlasSource>(atlasThreadPath(owner.conversationId) + "/atlas-source?" +
-    atlasQuery(owner, { revision, frameId, symbolId }));
-  signal.throwIfAborted();
-  return source;
+export const sharedAtlasPath = "/api/v2/atlas/shared-projects";
+
+export function readSharedAtlasPage<T>(project: AtlasSharedProject, section: "overview" | "symbols", signal: AbortSignal) {
+  return readAtlasPages<T>(cursor => sharedAtlasPath + "/" + project.id + "?" +
+    new URLSearchParams({ section, revision: project.revision, ...cursor }), signal);
 }
 
-export async function atlasLocationDiff({
-  owner, scope, runId, view, path, line, before, fingerprint, signal,
-}: {
-  owner: AtlasOwner; scope: AtlasScope; runId: string; view: NativeAtlasView; path: string; line: number;
-  before: boolean; fingerprint?: string; signal: AbortSignal;
-}): Promise<ReviewLocation> {
-  const base = atlasThreadPath(owner.conversationId) + "/change-ranges";
-  const retained = view.range;
-  if (scope !== "workspace" && !retained?.paths.includes(path))
-    throw Error("此代码节点没有对应的累计差异。");
-  const pinned = retained ? base + "/" + atlasPart(retained.id) : undefined;
-  let range = await api<SourceRange>(pinned ?? base + "?resourceId=" + atlasPart(owner.resourceId) + "&scope=workspace");
-  const id = range.id, revision = range.revision;
-  while (true) {
-    signal.throwIfAborted();
-    if (range.conversationId !== owner.conversationId || range.resourceId !== owner.resourceId ||
-        range.scope !== scope || (scope === "run" && range.runId !== runId) ||
-        range.id !== id || range.revision !== revision || (retained && retained.revision !== revision)) {
-      throw Error("累计差异已变化，请从图谱重新打开。");
-    }
-    const match = range.files.findIndex(file => file.path === path);
-    if (match !== -1) {
-      const file = range.files[match];
-      // A removed symbol may belong to a file which still exists at the head.
-      // The graph's file fingerprint belongs to the head whenever such a file exists.
-      const bytes = file.after.kind === "absent" ? file.before : file.after;
-      if (fingerprint && fingerprint !== bytes.hash) throw Error("累计差异与图谱的文件版本不一致。");
-      return {
-        conversationId: owner.conversationId, resourceId: owner.resourceId, changeId: id,
-        revision, fileIndex: range.fileOffset + match, anchor: { side: before ? "before" : "after", line },
-        kind: "range", scope, ...(scope === "run" && { runId }),
-      };
-    }
-    if (!range.hasMoreFiles || !range.files.length) throw Error("此代码节点没有对应的累计差异。");
-    const offset = range.fileOffset + range.files.length;
-    range = await api<SourceRange>(base + "/" + atlasPart(id) + "?fileOffset=" + offset);
-    if (range.fileOffset !== offset) throw Error("累计差异位置已变化，请从图谱重新打开。");
+export function refreshSharedAtlas(owner: AtlasOwner) {
+  return api(atlasThreadPath(owner.conversationId) + "/atlas-preview/publish", {
+    resourceId: owner.resourceId, scopeRevision: owner.scopeRevision,
+  });
+}
+
+export async function verifyAtlasCheckReceipt(
+  conversationId: string, evidenceRef: string, operationId: string, runId: string | null | undefined, signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const action = await api<EvidenceAction & { review?: { restricted: boolean } }>(
+    atlasThreadPath(conversationId) + "/evidence/" + atlasPart(evidenceRef) + "?fileOffset=0",
+  );
+  signal.throwIfAborted();
+  if (action.review?.restricted) throw new APIError(403, "resource_denied", "原检查回执已不在当前读取范围。");
+  if (action.identityKind !== "action" || action.id !== evidenceRef || action.conversationId !== conversationId ||
+      !action.runId || (runId && action.runId !== runId) || action.impact?.operationId !== operationId) {
+    throw Error("此动作与图谱保留的实测回执不一致。");
   }
+  return action.runId;
 }

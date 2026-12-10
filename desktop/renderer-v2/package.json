@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
-    "dev": "vite"
+    "dev": "vite",
+    "lint:css": "node scripts/check-css-tokens.mjs",
+    "check": "tsc --noEmit && npm run lint:css"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",
@@ -21,6 +23,7 @@
     "@xterm/xterm": "5.5.0",
     "@zip.js/zip.js": "2.25.0",
     "jsonc-parser": "3.3.1",
+    "lucide-react": "^1.89.0",
     "mermaid": "12.3.0",
     "react": "19.1.0",
     "react-dom": "19.1.0",

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, wsPath, loadJSON, saveJSON } from "./client";
 import type { WorkspaceSummary } from "./domain";
+import { UiIcon } from "./UiIcon";
 // 工作间传入检出目录和打开的 Python 文件。
 // 调试会话的身份按该工作区保留，协议事件由后端轮询提供。
 export function DebugPane({
@@ -282,7 +283,7 @@ export function DebugPane({
                   }).catch(onError)
                 }
               >
-                {v.variablesReference ? "▸ " : ""}
+                {v.variablesReference ? <UiIcon name="chevron-right" size="sm" /> : null}
                 {v.group ? v.group + " · " : ""}
                 {v.name} = {v.value}
               </button>

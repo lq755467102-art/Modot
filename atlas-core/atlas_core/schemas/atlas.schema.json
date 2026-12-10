@@ -158,6 +158,9 @@
       "items": {
         "$ref": "#/$defs/alert"
       }
+    },
+    "architecture": {
+      "$ref": "#/$defs/architectureView"
     }
   },
   "required": [
@@ -793,6 +796,179 @@
     "projectPath": {
       "type": "string",
       "pattern": "^(?!\\.\\.?(?:/|$))[^/:\\\\\\u0000-\\u001f]+(?:/(?!\\.\\.?(?:/|$))[^/:\\\\\\u0000-\\u001f]+)*(?![\\s\\S])"
+    },
+    "architectureLayer": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "caption": { "type": "string", "minLength": 1 },
+        "emphasis": { "enum": ["primary", "standard", "peripheral"] },
+        "rank": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["id", "title", "emphasis", "rank"],
+      "additionalProperties": false
+    },
+    "architectureDomain": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "codeScope": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "change": { "enum": ["added", "modified", "removed", "unchanged"] },
+        "fileCount": { "type": "integer", "minimum": 0 },
+        "paths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/projectPath" },
+          "uniqueItems": true
+        },
+        "submodules": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "demoted": { "type": "boolean" },
+        "splitFrom": { "type": "string", "minLength": 1 }
+      },
+      "required": ["id", "layerId", "name", "codeScope", "role", "change", "fileCount", "paths", "submodules"],
+      "additionalProperties": false
+    },
+    "architectureSubmodule": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "domainId": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "change": { "enum": ["added", "modified", "removed", "unchanged"] },
+        "fileCount": { "type": "integer", "minimum": 0 },
+        "paths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/projectPath" },
+          "uniqueItems": true
+        }
+      },
+      "required": ["id", "domainId", "name", "role", "change", "fileCount", "paths"],
+      "additionalProperties": false
+    },
+    "architectureRelation": {
+      "type": "object",
+      "properties": {
+        "from": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "preset": { "enum": ["drives", "feeds", "extends", "verifies", "new_drift"] },
+        "weight": { "type": "integer", "minimum": 1 },
+        "change": { "enum": ["added", "modified", "removed", "unchanged"] },
+        "provenance": { "enum": ["structure", "ai_report"] },
+        "drift": { "type": "boolean" }
+      },
+      "required": ["from", "to", "label", "preset", "weight", "change", "provenance"],
+      "additionalProperties": false
+    },
+    "architectureFileSummary": {
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "#/$defs/projectPath" },
+        "domainId": { "type": "string", "minLength": 1 },
+        "submoduleId": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "detail": { "type": "string", "minLength": 1 },
+        "change": { "enum": ["added", "modified", "removed", "unchanged"] },
+        "provenance": { "enum": ["structure", "ai_report"] },
+        "stale": { "type": "boolean" }
+      },
+      "required": ["path", "domainId", "submoduleId", "role", "change", "provenance"],
+      "additionalProperties": false
+    },
+    "logicBranch": {
+      "type": "object",
+      "properties": {
+        "cond": { "type": "string", "minLength": 1 },
+        "outcome": { "type": "string", "minLength": 1 },
+        "tone": { "enum": ["primary", "success", "warning"] }
+      },
+      "required": ["cond", "outcome", "tone"],
+      "additionalProperties": false
+    },
+    "logicStep": {
+      "type": "object",
+      "properties": {
+        "num": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "domainId": { "type": "string", "minLength": 1 },
+        "path": { "$ref": "#/$defs/projectPath" },
+        "symbolId": { "type": "string", "minLength": 1 },
+        "input": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "minLength": 1 },
+        "output": { "type": "string", "minLength": 1 },
+        "edgeFrom": { "type": "string", "minLength": 1 },
+        "edgeLabel": { "type": "string", "minLength": 1 },
+        "branches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/logicBranch" }
+        }
+      },
+      "required": ["num", "title", "path", "input", "action", "output", "branches"],
+      "additionalProperties": false
+    },
+    "logicFlow": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "trigger": { "type": "string", "minLength": 1 },
+        "provenance": { "enum": ["structure", "ai_report"] },
+        "stale": { "type": "boolean" },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/logicStep" },
+          "minItems": 1
+        }
+      },
+      "required": ["id", "name", "trigger", "provenance", "steps"],
+      "additionalProperties": false
+    },
+    "architectureView": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["layered", "flat"] },
+        "provenance": { "enum": ["structure", "ai_report"] },
+        "stale": { "type": "boolean" },
+        "summary": { "type": "string", "minLength": 1 },
+        "driftAlerts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "layers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/architectureLayer" }
+        },
+        "domains": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/architectureDomain" }
+        },
+        "submodules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/architectureSubmodule" }
+        },
+        "relations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/architectureRelation" }
+        },
+        "fileSummaries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/architectureFileSummary" }
+        },
+        "flows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/logicFlow" }
+        }
+      },
+      "required": ["mode", "provenance", "stale", "summary", "layers", "domains", "submodules", "relations", "fileSummaries", "flows"],
+      "additionalProperties": false
     }
   }
 }

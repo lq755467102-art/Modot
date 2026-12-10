@@ -2072,18 +2072,6 @@ def _launch_check(root, thread, resource, ws, source, state, op, check, *,
             raise W.Problem("sandbox_runtime", "检查准备期间运行时或依赖版本已变化，未启动命令", 409)
         if attempt.pinned is not None:
             attempt.pinned.verify_for_check()
-        if source.get("nativeExecutor"):
-            from .atlas_observations import check_witnesses
-            try:
-                witnesses = check_witnesses(
-                    thread["id"], ws["path"], op, attempt.disposable or attempt.pinned or project_view,
-                )
-            except (OSError, ValueError, W.Problem, sqlite3.Error):
-                witnesses = []
-            if witnesses:
-                op["target"]["atlasWitnesses"] = witnesses
-            else:
-                op["target"].pop("atlasWitnesses", None)
     try:
         if (project_view is not None and project_view.record.get('delivery')
                 and state['revision'] == project_view.revision() and state.get('available')

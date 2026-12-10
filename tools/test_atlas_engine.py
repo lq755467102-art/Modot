@@ -4,10 +4,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
+from atlas_core import behavior, engine
 from atlas_core.boundaries import BoundaryError
 from atlas_core.engine import AtlasEngine, ScanLimits, graph_delta
 
@@ -34,6 +37,23 @@ class EngineTests(unittest.TestCase):
         target = self.root / path
         target.parent.mkdir(exist_ok=True, parents=True)
         target.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
+
+    def test_fixed_shape_fact_order_matches_canonical_json(self):
+        common = [
+            dict(kind="call", line=line, path=path, source="entry")
+            for line in (2, 11, 1, 0)
+            for path in ('Name "quoted".py', "文件.py", "a\tb.py", "a.py")
+        ]
+        for name, rows in (
+            ("edges", [dict(row, target="target") for row in common]),
+            ("unresolved", [dict(row, name="check", reason="external") for row in common]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(engine._ordered_facts([{name: rows}], name),
+                                 tuple(sorted(rows, key=engine._json)))
+                extended = [*rows, dict(rows[0], extension=True)]
+                self.assertEqual(engine._ordered_facts([{name: extended}], name),
+                                 tuple(sorted(extended, key=engine._json)))
 
     def test_incremental_impact_uses_transitive_reverse_calls(self):
         self.write("api.py", "from service import execute\ndef run():\n    return execute()\n")
@@ -70,6 +90,24 @@ class EngineTests(unittest.TestCase):
         self.write("pkg/caller.py", "from .new import visit as other\ndef run():\n    return other()\n")
         latest = self.engine.scan(["pkg/caller.py"])
         self.assertTrue(any(edge["target"] == "pkg/new.py#visit" and edge["kind"] == "call" for edge in latest.edges))
+
+    def test_nested_git_projects_are_excluded_during_full_and_incremental_scans(self):
+        (self.root / ".git").mkdir()
+        self.write("root_module.py", "def root_value(): return 1\n")
+        self.write("nested/child.py", "def nested_value(): return 2\n")
+        self.write("nested/sibling.py", "def nested_sibling(): return 3\n")
+        self.write("worktree/child.py", "def worktree_value(): return 4\n")
+        self.write("worktree/.git", "gitdir: /outside/fixture\n")
+        self.assertEqual(set(self.engine.scan().files),
+                         {"root_module.py", "nested/child.py", "nested/sibling.py"})
+        (self.root / "nested/.git").mkdir()
+        snapshot = self.engine.scan(["nested/child.py", "worktree/child.py", "root_module.py"])
+        self.assertEqual(set(snapshot.files), {"root_module.py"})
+        self.assertEqual(self.engine.files_read, ("root_module.py",))
+        self.assertEqual(set(self.engine.scan(["nested/.git"]).files), {"root_module.py"})
+        (self.root / "nested/.git").rmdir()
+        self.assertEqual(set(self.engine.scan(["nested/.git"]).files),
+                         {"root_module.py", "nested/child.py", "nested/sibling.py"})
 
     def _git(self):
         git = os.environ.get("HARNESS_GIT") or shutil.which("git")
@@ -176,6 +214,70 @@ class EngineTests(unittest.TestCase):
             engine.snapshot_sources({"a.py": b"x", "b.py": b"x", "c.py": b"x"})
         with self.assertRaises(BoundaryError):
             engine.snapshot_sources({"../outside.py": b"bad"})
+
+    def test_seeded_python_checks_dependency_stamps_and_keeps_live_facts_isolated(self):
+        caller = b"from dependency import value\ndef run():\n    return value()\n"
+        isolated = (
+            b"from fastapi import APIRouter\nrouter = APIRouter()\n"
+            b"@router.get('/status')\ndef status():\n    return 'up'\n"
+        )
+        live_sources = {"caller.py": caller, "dependency.py": b"def value(): return 1\n", "route.py": isolated}
+        head_sources = {**live_sources, "dependency.py": b"def renamed(): return 2\n"}
+        live = self.engine.snapshot_sources(live_sources)
+        head_engine = AtlasEngine(self.root, self.cache, ScanLimits(8192, 60))
+        head_engine.seed_python_cache(self.engine, iter(["caller.py", "route.py"]))
+        head = head_engine.snapshot_sources(head_sources)
+
+        self.assertEqual(head_engine.python.parsed_paths, ("dependency.py",))
+        self.assertEqual(head_engine.python.resolved_paths, ("caller.py", "dependency.py"))
+        self.assertTrue(any(edge["target"] == "dependency.py#value" for edge in live.edges))
+        self.assertFalse(any(edge["target"] == "dependency.py#value" for edge in head.edges))
+        fresh = AtlasEngine(self.root, self.cache, ScanLimits(8192, 60))
+        self.assertEqual(head, fresh.snapshot_sources(head_sources))
+        node = next(row for row in head.nodes if row["id"] == "route.py#status")
+        node["effects"].append("network")
+        node["entrypoint"]["name"] = "should not appear in any other snapshot"
+        next(row for row in head.edges if row["path"] == "route.py")["line"] = 99
+        next(row for row in head.unresolved if row["path"] == "route.py")["reason"] = "ambiguous"
+        self.assertEqual(head_engine.snapshot_sources(head_sources), fresh.snapshot_sources(head_sources))
+        self.assertEqual(head_engine.python.resolved_paths, ())
+        self.assertEqual(live, self.engine.snapshot_sources(live_sources))
+        self.assertEqual(self.engine.python.parsed_paths, ())
+        self.assertEqual(self.engine.python.resolved_paths, ())
+
+    def test_mixed_extraction_joins_python_and_closes_compiler_after_failure(self):
+        python_started, typescript_started = Event(), Event()
+        compiler = Mock()
+        atlas = AtlasEngine(self.root, self.cache, ScanLimits(8192, 60), typescript=compiler)
+
+        def parse(_):
+            python_started.set()
+            self.assertTrue(typescript_started.wait(5))
+            raise ValueError("Python fixture failure")
+
+        def compile_sources(_):
+            self.assertTrue(python_started.wait(5))
+            typescript_started.set()
+            raise RuntimeError("TypeScript fixture failure")
+
+        with patch.object(atlas.python, "extract", side_effect=parse):
+            compiler.extract.side_effect = compile_sources
+            with self.assertRaisesRegex(ValueError, "Python fixture failure"):
+                atlas.snapshot_sources({"first.py": b"pass\n", "second.ts": b"export {};\n"})
+        compiler.close.assert_called_once_with()
+
+    def test_combined_projection_validates_once_and_standalone_delta_still_validates(self):
+        first = self.engine.snapshot_sources({"main.py": b"def run(): return 1\n"})
+        last = self.engine.snapshot_sources({"main.py": b"def run(): return 2\n"})
+        plane = {"bindings": [], "steps": [], "deliverables": []}
+
+        with patch.object(engine, "validate_atlas", wraps=engine.validate_atlas) as structure_validator, \
+             patch.object(behavior, "validate_atlas", wraps=behavior.validate_atlas) as report_validator:
+            report = behavior.project_behavior(first, last, "run", plane)
+            structure_validator.assert_not_called()
+            report_validator.assert_called_once_with(report)
+            delta = graph_delta(first, last, run_id="run")
+            structure_validator.assert_called_once_with(delta)
 
     def test_mixed_python_and_typescript_snapshot(self):
         node = os.environ.get("MODOT_ATLAS_NODE")

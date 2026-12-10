@@ -86,10 +86,21 @@ export function validateReply(
     return publicMetadata(body.identity) && typeof body.identity.publicKey === "string"
       && /^(ssh-|ecdsa-|sk-)[^\s]+ [A-Za-z0-9+/=]+$/.test(body.identity.publicKey);
   }
-  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas$/.test(route))
+  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview$/.test(route)) {
+    const section = new URLSearchParams(path.split("?")[1]).get("section");
+    if (section === "source") return valid("NativeAtlasSource", body);
+    if (section === "receipts") return valid("NativeAtlasCheckReceipts", body);
+    if (section === "shared") return body === null || valid("AtlasSharedProject", body);
+    if (section === "search") return valid("NativeAtlasSearchResult", body);
     return valid("NativeAtlasPage", body);
-  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-source$/.test(route))
-    return valid("NativeAtlasSource", body);
+  }
+  if (/^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/sidecar$/.test(route) &&
+      (method === "GET" || method === "POST")) return valid("NativeAtlasSidecarStatus", body);
+  if (method === "POST" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/baseline$/.test(route))
+    return valid("NativeAtlasBaseline", body);
+  if (method === "GET" && route === "/api/v2/atlas/shared-projects") return valid("AtlasSharedProjects", body);
+  if (method === "GET" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+$/.test(route)) return valid("NativeAtlasPage", body);
+  if (method === "POST" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+\/open$/.test(route)) return valid("AtlasSharedOpened", body);
   if(route==='/api/v2/workroom')return valid('WorkroomContext',body);
   if(route==='/api/v2/workroom/open')return valid('WorkroomOpened',body);
   if(route==='/api/v2/workroom/linked-file')return valid('LinkedWorkroomFile',body);

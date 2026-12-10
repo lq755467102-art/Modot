@@ -142,7 +142,7 @@ def read_text(path):
             time.sleep(0.01)
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, before_replace=None):
     path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Repeating a long metadata basename can make the temporary path exceed
@@ -158,6 +158,8 @@ def atomic_json(path, value):
         # Retain the complete old file and retry only these transient cases.
         deadline = time.monotonic() + 1
         while True:
+            if before_replace is not None:
+                before_replace()
             try:
                 os.replace(name, path)
                 break

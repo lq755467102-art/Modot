@@ -5,9 +5,8 @@ import {createContext,useContext,useEffect,useRef,useState,type ReactNode} from 
 import {createPortal} from 'react-dom';
 import {UiIcon} from './UiIcon';
 import type {WorkroomContext,WorkroomOpened} from './generated';
-import type { WorkroomFileRequest } from "./WorkroomChangeLink";
 import { FormattingScope } from './formattingScope';
-import { useProjectWorkroomBinding } from "./useProjectWorkroomBinding";
+import { useProjectWorkroomBinding, type WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import './project-workroom.css';
 
 const ToolbarTarget=createContext<HTMLElement|null>(null);
@@ -16,18 +15,19 @@ export function WorkroomToolbar({children}:{children:ReactNode}){
 }
 
 // 解析当前工作间的检出目录，并保存各项目最近选择的代码根。
-export function ProjectWorkroom({conversationId,visible,children,projectRequest=0,fileRequest,onClearFileRequest}:{
+export function ProjectWorkroom({conversationId,visible,children,projectRequest=0,bindingRequest,onClearBindingRequest,renderUnavailable}:{
   conversationId:string;visible:boolean;
   children:(opened:WorkroomOpened,context:WorkroomContext,followConversation:()=>void)=>ReactNode;
   projectRequest?:number;
-  fileRequest?:WorkroomFileRequest;
-  onClearFileRequest:()=>void;
+  bindingRequest?:WorkroomBindingRequest;
+  onClearBindingRequest:()=>void;
+  renderUnavailable?:(state:{context:WorkroomContext;createConversationFolder:()=>void;selectProject:(id:string)=>void;followConversation:()=>void})=>ReactNode;
 }){
   const { t } = useUiLanguage();
   const {
     selection, projects, context, root, readyBinding, locationUnavailable, bindingError,
     selectProject, selectRoot, followConversation, refreshBinding, attachRepository, createConversationFolder,
-  } = useProjectWorkroomBinding(conversationId, visible, fileRequest, onClearFileRequest);
+  } = useProjectWorkroomBinding(conversationId, visible, bindingRequest, onClearBindingRequest);
   const [toolbar,setToolbar]=useState<HTMLDivElement|null>(null);
   const picker=useRef<HTMLDetailsElement>(null);
   const projectHandled=useRef(0);
@@ -39,7 +39,7 @@ export function ProjectWorkroom({conversationId,visible,children,projectRequest=
       <details ref={picker} className="workroom-project-picker" onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();picker.current?.removeAttribute('open');picker.current?.querySelector('summary')?.focus();}}}>
       <summary aria-label={t("选择项目和目录")} title={root?.path||t("选择项目")}><UiIcon name="folder-open"/><strong>{context?.project?.name||root?.name||t("工作间")}</strong></summary>
       <div className="workroom-project-options"><label>{t("项目范围")}
-      <select aria-label={t("工作间项目")} value={fileRequest?'follow':selection} onChange={e=>{selectProject(e.target.value);picker.current?.removeAttribute('open');}}>
+      <select aria-label={t("工作间项目")} value={bindingRequest?'follow':selection} onChange={e=>{selectProject(e.target.value);picker.current?.removeAttribute('open');}}>
         <option value="follow">{t("跟随当前会话")}{context?.conversationId&&context.project?' · '+context.project.name:''}</option>
         {projects?.map(project=><option key={project.id} value={project.id}>{project.name}</option>)}
       </select>
@@ -57,9 +57,9 @@ export function ProjectWorkroom({conversationId,visible,children,projectRequest=
     </header>
     {bindingError!==undefined?<p role="alert">{bindingError}</p>:
       !context?<p role="status">{t("正在读取项目范围…")}</p>:
-      locationUnavailable?<p role="alert">{fileRequest?.kind==="conversation-record" ?
-        t("此会话的记录目录暂不可用。") : t("目标检出目录已变化，请重新打开原链接或改动。")}<button type="button" onClick={onClearFileRequest}>{t("返回工作间选择")}</button></p>:
-      context.status!=='ready'?<p role="status">{context.notice}{context.status==='no_project'&&conversationId?<button onClick={createConversationFolder}>{t("创建会话工作文件夹")}</button>:t("可新建会话，或在上方选择已有项目。")}</p>:
+      locationUnavailable?<p role="alert">{bindingRequest?.kind==="conversation-record" ?
+        t("此会话的记录目录暂不可用。") : t("目标检出目录已变化，请重新打开原链接或改动。")}<button type="button" onClick={onClearBindingRequest}>{t("返回工作间选择")}</button></p>:
+      context.status!=='ready'?(renderUnavailable?renderUnavailable({context,createConversationFolder,selectProject,followConversation}):<p role="status">{context.notice}{context.status==='no_project'&&conversationId?<button onClick={createConversationFolder}>{t("创建会话工作文件夹")}</button>:t("可新建会话，或在上方选择已有项目。")}</p>):
       !readyBinding?<p role="status">{t("正在打开项目实际目录…")}</p>:null}
     {readyBinding&&<FormattingScope.Provider value={{conversation:readyBinding.context.conversationId||'', project:readyBinding.opened.projectId||'', resource:readyBinding.opened.resourceId, scope:readyBinding.opened.scopeRevision}}>
       {children(readyBinding.opened,readyBinding.context,()=>{followConversation();picker.current?.removeAttribute('open');})}

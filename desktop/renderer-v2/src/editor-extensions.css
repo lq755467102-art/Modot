@@ -13,7 +13,7 @@
   min-height: 145px;
   padding: 16px;
   border: 1px solid var(--app-line);
-  border-radius:var(--app-card-radius);
+  border-radius:var(--radius-lg);
   background: var(--app-panel, var(--app-bg));
   min-width: 0;
 }
@@ -60,7 +60,7 @@
 .workroom-unit small,
 .editor-pack-dialog small {
   color: var(--app-muted);
-  font-size: 0.84em;
+  font-size: var(--text-xs);
 }
 .workroom-unit-icon {
   width: 36px;
@@ -68,7 +68,7 @@
   display: grid;
   place-items: center;
   flex: none;
-  border-radius:var(--app-control-radius);
+  border-radius:var(--radius-md);
   background: var(--app-selected);
 }
 .workroom-unit-icon svg {
@@ -86,12 +86,12 @@
   flex-direction: column;
   align-items: center;
   gap: 4px;
-  font-size: 0.8em;
+  font-size: var(--text-xs);
   padding: 4px;
   min-width: 38px;
   max-width: 86px;
   border: 0;
-  border-radius:var(--app-control-radius);
+  border-radius:var(--radius-md);
 }
 .workroom-child span {
   overflow: hidden;
@@ -104,7 +104,7 @@
   height: 29px;
   padding: 6px;
   border: 1px solid var(--app-line);
-  border-radius:var(--app-control-radius);
+  border-radius:var(--radius-md);
   flex: none;
 }
 .workroom-child span {
@@ -115,7 +115,7 @@
   width: 29px;
   height: 29px;
   object-fit: contain;
-  border-radius:var(--app-control-radius);
+  border-radius:var(--radius-md);
 }
 .workroom-child[data-disabled] {
   color: var(--app-muted);
@@ -129,7 +129,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 0.84em;
+  font-size: var(--text-xs);
 }
 .workroom-child-add svg {
   border-style: dashed;
@@ -160,12 +160,12 @@
 }
 .workroom-edit-actions summary {
   cursor: pointer;
-  font-size: 0.91em;
+  font-size: var(--text-sm);
   padding: 2px 5px;
 }
 .workroom-edit-menu {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-sticky);
   top: 100%;
   left: 5px;
   display: grid;
@@ -173,8 +173,8 @@
   padding: 5px;
   background: var(--app-bg);
   border: 1px solid var(--app-line);
-  border-radius:var(--app-control-radius);
-  box-shadow: 0 4px 14px #0002;
+  border-radius:var(--radius-md);
+  box-shadow: var(--shadow-md);
 }
 .workroom-edit-menu button {
   text-align: start;
@@ -189,11 +189,11 @@
 .editor-pack-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: var(--z-overlay);
   display: grid;
   place-items: center;
   padding: 12px;
-  background: #0005;
+  background: var(--bg-backdrop);
 }
 .editor-pack-dialog {
   box-sizing: border-box;
@@ -202,7 +202,7 @@
   overflow: auto;
   padding: 20px;
   border: 1px solid var(--app-line);
-  border-radius:var(--app-card-radius);
+  border-radius:var(--radius-lg);
   background: var(--app-bg);
   color: var(--app-ink);
   text-align: start;
@@ -217,7 +217,7 @@
 .editor-pack-dialog h2,
 .editor-pack-dialog h3 {
   margin: 0;
-  font-size: 1.15em;
+  font-size: var(--text-lg);
 }
 .editor-pack-dialog p {
   margin: 8px 0 12px;
@@ -255,5 +255,5 @@
   padding:7px 10px; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.45;
   background:var(--app-panel); color:var(--app-ink); font-family:var(--app-font,system-ui);
 }
-.workroom-symbol-hover code {display:block;font-family:"Cascadia Code",Consolas,monospace}
+.workroom-symbol-hover code {display:block;font-family:var(--font-mono)}
 .workroom-symbol-hover > * + * {margin-block-start:5px}

@@ -4,9 +4,13 @@ import {memo,useEffect,useLayoutEffect,useRef,useState} from "react";
 import {colorSource, MAX_SYNTAX_CHARS} from "./useSourceSyntax";
 import {SyntaxText} from "./SyntaxText";
 import type {SyntaxLines} from "./syntaxEngine";
+import {useToast} from "./ui";
+import {useUiLanguage} from "./UiLanguage";
 import './message-reading.css';
 
 export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming=false}:{text:string;language?:string;label?:string;streaming?:boolean}) {
+  const {t} = useUiLanguage();
+  const {toast} = useToast();
   const [syntax,setSyntax]=useState<{language:string;tokens:SyntaxLines}>();
   const [copyStatus,setCopyStatus]=useState("");
   const copyRequest=useRef(0);
@@ -47,7 +51,7 @@ export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming
       <button type="button" aria-pressed={wrap} onClick={()=>setWrap(value=>!value)}>换行</button>
       <button type="button" aria-label="复制代码" onClick={async()=>{
         const request=++copyRequest.current;setCopyStatus('正在复制…');
-        try{await navigator.clipboard.writeText(text);if(copyRequest.current===request)setCopyStatus("已复制");}
+        try{await navigator.clipboard.writeText(text);if(copyRequest.current===request){setCopyStatus("已复制");toast({id:"copy-code",title:t("已复制代码"),tone:"success",durationMs:2000});}}
         catch{if(copyRequest.current===request)setCopyStatus("复制失败");}
       }}>复制</button>
       <span className="message-copy-feedback" role="status" aria-atomic="true">{copyStatus}</span>

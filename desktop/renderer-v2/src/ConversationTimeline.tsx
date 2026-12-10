@@ -6,6 +6,7 @@ import {batchSummary, batchTitle, groupConversationSteps, readableProcess, timel
 import {Fragment,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
+import {useToast} from "./ui";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {StreamingMessage} from "./StreamingMessage";
 import {AnswerCitations} from "./AnswerCitation";
@@ -44,6 +45,37 @@ function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;
     <div ref={body}><StreamingMessage text={text} streaming={streaming} reveal={revealing}
       immediate={!revealing} settle={settle} reasoning onRevealed={onRevealed}/></div>
   </div>;
+}
+
+function CopyMarkdownButton({ text }: { text: string }) {
+  const { t } = useUiLanguage();
+  const { toast } = useToast();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number>(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1800);
+      toast({ id: "copy-markdown", title: t("已复制 Markdown 原文"), tone: "success", durationMs: 2000 });
+    } catch {
+      toast({ id: "copy-markdown-fail", title: t("复制失败"), tone: "danger", durationMs: 2600 });
+    }
+  }
+  const label = copied ? t("已复制") : t("复制 Markdown 原文");
+  return (
+    <button
+      type="button"
+      data-copied={copied || undefined}
+      title={label}
+      aria-label={label}
+      onClick={() => void copy()}
+    >
+      <UiIcon name={copied ? "check" : "copy"} size="sm" />
+    </button>
+  );
 }
 
 function CallIcon({label, icon, activate, disabled}: {
@@ -537,8 +569,9 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
             revealing={false} streaming={false} settle={true}/>}
         </StepDisclosure>}
         {(canStartChat || action) && <div className="conversation-message-side">
+          {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
           {canStartChat && <button type="button" title={t("用这段回复开新会话")} aria-label={t("用这段回复开新会话")}
-            onClick={() => onDiscuss(item.text)}><UiIcon name="compose"/></button>}
+            onClick={() => onDiscuss(item.text)}><UiIcon name="compose" size="sm"/></button>}
           {action && <CallIcon label={t("查看这一步的证据")} icon="search" activate={() => onEvidence(action,e.run_id??undefined)}/>}
         </div>}
       </>}
@@ -651,7 +684,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
             {duration && <span className="conversation-process-duration">· {t("用时 {duration}",{duration})}</span>}
             {failed>0 && <span className="tool-batch-status" data-tone="failed">· {t("{n} 步失败",{n:failed})}</span>}
             {networking>0 && <span className="tool-batch-status">· {t("{n} 项联网动作",{n:networking})}</span>}
-            <span className="conversation-process-chevron" aria-hidden="true">›</span>
+            <UiIcon name="chevron-right" size="sm" className="conversation-process-chevron" />
           </summary>}>
           {present=><div className="conversation-process-steps">{present ? steps.map(group=>renderGroup(group,true,false)) :
             steps.flatMap(group=>group.items.filter(item=>item.kind==="activity").map(item=>

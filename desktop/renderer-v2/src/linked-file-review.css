@@ -27,6 +27,6 @@
 }
 .linked-file-review .cm-editor {width:100%;min-height:0;}
 .linked-file-review .cm-editor .cm-scroller {
-  font-family:var(--code-font,monospace);
+  font-family:var(--font-mono);
   font-weight:400;
 }
