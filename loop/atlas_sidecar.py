@@ -8,14 +8,14 @@ from pathlib import Path
 from threading import Condition, Event, Thread
 import time
 
-from atlas_preview_core.boundaries import checked_source, is_excluded
-from atlas_preview_core.engine import _source_text, source_digest
-from atlas_preview_core.graph import build_annotation_plan, build_graph, module_paths_map
-
 from . import atlas_annotations, baseline, index, leaks, models, native_atlas, native_atlas_preview, workbench as W
 from .evidence_redaction import redact
 from .provider import Interrupted, Msg, OpenAICompatProvider, ProviderError, assistant_tool_calls
 from .tools import Registry, Tool
+
+from atlas_core.boundaries import checked_source, is_excluded
+from atlas_core.engine import _source_text, source_digest
+from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map
 
 _DEBOUNCE = 1.2
 # 每档分别给出模型轮数和运行秒数。副核心在后台独立处理白话，不参加主会话的工具循环。

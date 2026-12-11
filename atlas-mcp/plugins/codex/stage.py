@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from atlas_preview_core.shared_projects import shared_cache_root
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "atlas-core"))
+from atlas_core.shared_projects import shared_cache_root
 
 
 PLUGIN_NAME = "modot-atlas"

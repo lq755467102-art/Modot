@@ -294,6 +294,78 @@ function symbolInfo(node, checker) {
   return undefined;
 }
 
+function cleanDocText(raw, limit = 160) {
+  if (!raw) return undefined;
+  const lines = String(raw).split(/\r?\n/);
+  for (let line of lines) {
+    line = line
+      .replace(/^\s*\/\*\*?/, "")
+      .replace(/\*\/\s*$/, "")
+      .replace(/^\s*\*+\s?/, "")
+      .replace(/^\s*\/\/+\s?/, "")
+      .trim();
+    if (!line) continue;
+    if (/^(?:@[a-z]|eslint|prettier|ts-|@ts-|spdx-license-identifier|copyright\b|use strict\b)/i.test(line)) {
+      continue;
+    }
+    const text = line.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    return text.length <= limit ? text : text.slice(0, limit - 1).trimEnd() + "…";
+  }
+  return undefined;
+}
+
+function leadingDoc(source, node) {
+  const text = source.text;
+  if (ts.isSourceFile(node)) {
+    let cursor = 0;
+    if (text.startsWith("\uFEFF")) cursor += 1;
+    if (text.startsWith("#!", cursor)) {
+      const nl = text.indexOf("\n", cursor);
+      cursor = nl < 0 ? text.length : nl + 1;
+    }
+    while (cursor < text.length) {
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+      const strict = /^["']use strict["']\s*;?/.exec(text.slice(cursor));
+      if (strict) {
+        cursor += strict[0].length;
+        continue;
+      }
+      if (text.startsWith("/*", cursor)) {
+        const end = text.indexOf("*/", cursor + 2);
+        if (end < 0) break;
+        const doc = cleanDocText(text.slice(cursor, end + 2));
+        if (doc) return doc;
+        cursor = end + 2;
+        continue;
+      }
+      if (text.startsWith("//", cursor)) {
+        const nl = text.indexOf("\n", cursor);
+        const end = nl < 0 ? text.length : nl;
+        const doc = cleanDocText(text.slice(cursor, end));
+        if (doc) return doc;
+        cursor = end + 1;
+        continue;
+      }
+      break;
+    }
+    return undefined;
+  }
+  const anchor = ts.isVariableDeclaration(node) && node.parent?.parent ? node.parent.parent : node;
+  const start = anchor.getStart(source);
+  const trivia = text.slice(anchor.pos, start);
+  const blockMatches = trivia.match(/\/\*[\s\S]*?\*\//g);
+  if (blockMatches?.length) {
+    const doc = cleanDocText(blockMatches.at(-1));
+    if (doc) return doc;
+  }
+  const lineMatches = trivia.match(/^\s*\/\/.*$/gm);
+  if (lineMatches?.length) {
+    return cleanDocText(lineMatches.join("\n"));
+  }
+  return undefined;
+}
+
 function collectSymbols(source, graph, checker) {
   const filename = relative(source.fileName);
   const language = /\.[cm]?jsx?$/i.test(filename) ? "javascript" : "typescript";
@@ -321,6 +393,8 @@ function collectSymbols(source, graph, checker) {
       effects: [],
     };
     if (info.callable) record.signature = functionType(info.callable, info.name);
+    const doc = leadingDoc(source, node);
+    if (doc) record.doc = doc;
     graph.nodes.push(record);
     return record;
   };

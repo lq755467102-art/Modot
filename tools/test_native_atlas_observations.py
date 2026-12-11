@@ -150,6 +150,8 @@ class NativeAtlasPageTests(ConversationFixture, unittest.TestCase):
 
     def test_legacy_check_receipt_stays_readable_from_original_witness(self):
         run = self.session.run_id
+        source = self.code / "calc.py"
+        source.write_bytes(source.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
         authority = native_atlas.authority(*self.scope)
         legacy = observations._path(authority)
         legacy.parent.mkdir(parents=True, exist_ok=True)
@@ -157,7 +159,7 @@ class NativeAtlasPageTests(ConversationFixture, unittest.TestCase):
         witness = "original-atlas-witness"
         entry = dict(
             step={key: self.plan[key] for key in ("id", "title", "location", "riskTags")},
-            check=self.plan["check"], fingerprints={"calc.py": W.digest((self.code / "calc.py").read_bytes())},
+            check=self.plan["check"], fingerprints={"calc.py": W.digest(source.read_bytes())},
             task=self.owner["logicalTaskId"], demand=self.owner["demandRevision"],
             action=self.owner["actionId"], revision=witness,
         )

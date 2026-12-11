@@ -11,6 +11,17 @@ def _hash(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+def _first_doc_line(node, limit=160):
+    doc = ast.get_docstring(node, clean=True)
+    if not doc:
+        return None
+    for line in doc.splitlines():
+        text = " ".join(line.split())
+        if text:
+            return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+    return None
+
+
 def _name_parts(node):
     if isinstance(node, ast.Name):
         return (node.id,)
@@ -96,6 +107,7 @@ class _File(ast.NodeVisitor):
         self.scope = self.root
         self.scopes = [self.root]
         self.qualified_counts = defaultdict(int)
+        self.root_variables = {}
         self.explicit_exports = None
         self.parse_error = None
         try:
@@ -103,6 +115,9 @@ class _File(ast.NodeVisitor):
         except SyntaxError as error:
             self.parse_error = max(1, error.lineno or 1)
         else:
+            doc = _first_doc_line(tree)
+            if doc:
+                self.root.node["doc"] = doc
             self.visit(tree)
 
     def visit(self, node):
@@ -154,6 +169,9 @@ class _File(ast.NodeVisitor):
                            _hash(ast.dump(node)))
         if kind in {"function", "method"}:
             entry["signature"] = _signature(node)
+        doc = _first_doc_line(node)
+        if doc:
+            entry["doc"] = doc
         scope = self._register(entry, parent, node.decorator_list)
         parent.bind(node.name, _Ref("symbol", entry["id"]), node.lineno)
         return scope
@@ -262,9 +280,15 @@ class _File(ast.NodeVisitor):
             if self.scope is self.root and target.id == "__all__":
                 self._read_explicit_exports(value)
             if self.scope is self.root and target.id != "__all__" and value is not None:
-                entry = self._node(target.id, target.id, "variable", target.lineno, value.end_lineno,
-                                   _hash(ast.dump(value)))
-                self._register(entry, self.root)
+                existing = self.root_variables.get(target.id)
+                if existing is None:
+                    entry = self._node(target.id, target.id, "variable", target.lineno, value.end_lineno,
+                                       _hash(ast.dump(value)))
+                    self._register(entry, self.root)
+                    self.root_variables[target.id] = entry
+                else:
+                    entry = existing
+                    entry["fingerprint"] = _hash(entry["fingerprint"] + "\0" + ast.dump(value))
                 reference = _Ref("data", entry["id"], constructor)
             else:
                 reference = _Ref("constructor", constructor) if constructor else _unresolved()
@@ -332,10 +356,44 @@ class _Catalog:
         self.namespaces = set()
         self.scopes = {}
         self.dependencies = set()
-        for parsed in files:
-            self.modules[parsed.module_name].append(parsed)
-            parts = parsed.module_name.split(".")
+
+        def register(mod_name, parsed):
+            if not mod_name:
+                return
+            bucket = self.modules[mod_name]
+            if parsed not in bucket:
+                bucket.append(parsed)
+            parts = mod_name.split(".")
             self.namespaces.update(".".join(parts[:i]) for i in range(1, len(parts)))
+
+        # Detect sub-project Python import roots (e.g., `atlas-core/`, `atlas-mcp/`, `src/`):
+        # any parent directory that has no `__init__.py` itself but directly contains a package
+        # (`<root>/<pkg>/__init__.py`) acts as an import root in monorepos and src-layouts.
+        init_dirs = {
+            PurePosixPath(parsed.path).parent
+            for parsed in files
+            if PurePosixPath(parsed.path).name == "__init__.py"
+        }
+        import_roots = {
+            pkg_dir.parent
+            for pkg_dir in init_dirs
+            if pkg_dir != PurePosixPath(".") and pkg_dir.parent not in init_dirs and pkg_dir.parent != PurePosixPath(".")
+        }
+
+        for parsed in files:
+            register(parsed.module_name, parsed)
+            file_path = PurePosixPath(parsed.path)
+            for root_dir in import_roots:
+                try:
+                    rel = file_path.relative_to(root_dir)
+                except ValueError:
+                    continue
+                parts = rel.with_suffix("").parts
+                if not parts:
+                    continue
+                alias = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+                if alias and alias != parsed.module_name:
+                    register(alias, parsed)
             self.scopes.update((scope.node["id"], scope) for scope in parsed.scopes)
 
     def dependency_stamp(self, name):

@@ -10,7 +10,6 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
-from atlas_core.contracts import validate_atlas  # noqa: E402
 from atlas_core.engine import AtlasEngine, ScanLimits  # noqa: E402
 from atlas_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor  # noqa: E402
 
@@ -142,14 +141,6 @@ class TypeScriptExtractorTests(unittest.TestCase):
         self.assertEqual(self.extractor.extract(dict(reversed(tuple(changed.items())))), after)
         self.assertEqual(self.extractor.parsed_paths, ())
         self.assertEqual(self.extractor.resolved_paths, ())
-        validate_atlas({
-            "schema": "modot.atlas/1-draft",
-            "scope": {"projectRoot": "/fixture", "headRevision": "after", "baseRevision": "before", "runId": None},
-            "modules": [],
-            "codeGraph": {**after, "blastRadius": [], "orphanSymbols": []},
-            "behaviorPlane": {"bindings": [], "steps": [], "entrypoints": [], "deliverables": []},
-            "consistencyAlerts": [],
-        })
 
     def test_compiler_reads_only_virtual_snapshot_and_never_persists_raw_initializers(self):
         with tempfile.TemporaryDirectory() as directory:

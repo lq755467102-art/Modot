@@ -5,9 +5,9 @@ from threading import Lock
 import json
 import os
 
-from atlas_preview_core.shared_projects import SharedProjects
-
 from . import native_atlas_preview, project_workroom, projects, workbench as W
+
+from atlas_core.shared_projects import SharedProjects
 
 
 _pages = OrderedDict()

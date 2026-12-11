@@ -22,7 +22,14 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
   let sharedWatchTimer = 0;
   let hostPicker = null;
   let sharedPicker = null;
+  let sharedToggleBtn = null;
+  let hostPickerSyncLocale = null;
+  let sharedPickerSyncLocale = null;
   let previousMeta = null;
+  let lastUpdateDelta = null;
+
+  const isEn = () => viewer?.getLocale?.() === "en";
+  const bi = (zh, en) => (isEn() ? en : zh);
 
   function stopSharedWatch() {
     if (sharedWatchTimer) clearTimeout(sharedWatchTimer);
@@ -35,6 +42,23 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       clearTimeout(annWatchTimer);
       annWatchTimer = 0;
     }
+  }
+
+  function showAnnotationUpdateNotice(delta, latest) {
+    lastUpdateDelta = { delta, latest };
+    const message = delta > 0
+      ? bi(`后台已写入 ${delta} 条新注释`, `Background agent saved ${delta} new annotation${delta === 1 ? "" : "s"}`)
+      : bi("后台图谱标注已更新", "Background annotations updated");
+    viewer.setUpdateNotice?.({
+      message,
+      actionLabel: bi("立即刷新查看", "Refresh now"),
+      onAction: () => {
+        lastUpdateDelta = null;
+        viewer.setUpdateNotice?.(null);
+        const gen = ++graphRequest;
+        void showGraph({ structuredContent: latest }, gen, false);
+      },
+    });
   }
 
   function startAnnotationWatch(runId, baseRevision, baseCount) {
@@ -52,18 +76,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         if (latest?.revision && (latest.revision !== baseRevision || nextCount > baseCount)) {
           stopAnnotationWatch();
           const delta = Math.max(0, nextCount - baseCount);
-          const message = delta > 0
-            ? `后台已写入 ${delta} 条新注释`
-            : "后台图谱标注已更新";
-          viewer.setUpdateNotice?.({
-            message,
-            actionLabel: "立即刷新查看",
-            onAction: () => {
-              viewer.setUpdateNotice?.(null);
-              const gen = ++graphRequest;
-              void showGraph({ structuredContent: latest }, gen, false);
-            },
-          });
+          showAnnotationUpdateNotice(delta, latest);
           return;
         }
       } catch {
@@ -84,7 +97,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
 
   function request(method, params, signal) {
     if (closed || signal?.aborted) {
-      return Promise.reject(new DOMException("图谱请求已取消", "AbortError"));
+      return Promise.reject(new DOMException(bi("图谱请求已取消", "Atlas request aborted"), "AbortError"));
     }
     const id = `atlas-${++requestId}`;
     return new Promise((resolve, reject) => {
@@ -93,11 +106,11 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         signal?.removeEventListener("abort", cancel);
         if (message?.error) {
           const detail = message.error.message;
-          reject(new Error(typeof detail === "string" && detail.trim() ? detail : "图谱宿主未完成请求"));
+          reject(new Error(typeof detail === "string" && detail.trim() ? detail : bi("图谱宿主未完成请求", "Atlas host did not complete the request")));
         } else if (message) {
           resolve(message.result);
         } else {
-          reject(new DOMException("图谱请求已取消", "AbortError"));
+          reject(new DOMException(bi("图谱请求已取消", "Atlas request aborted"), "AbortError"));
         }
       };
       const cancel = () => finish();
@@ -109,13 +122,13 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
 
   async function readTool(name, args, signal) {
     const result = await request("tools/call", { name, arguments: args }, signal);
-    if (result?.isError) throw new Error(toolErrorText(result) || "图谱操作失败。");
-    if (!result?.structuredContent) throw new Error("图谱数据不可用。");
+    if (result?.isError) throw new Error(toolErrorText(result) || bi("图谱操作失败。", "Atlas operation failed."));
+    if (!result?.structuredContent) throw new Error(bi("图谱数据不可用。", "Atlas data unavailable."));
     return result.structuredContent;
   }
 
   async function readSection(meta, section, { signal, symbolId, path, generation = graphRequest } = {}) {
-    if (!meta || closed || signal?.aborted) throw new DOMException("图谱请求已取消", "AbortError");
+    if (!meta || closed || signal?.aborted) throw new DOMException(bi("图谱请求已取消", "Atlas request aborted"), "AbortError");
     const scope = meta.sharedId
       ? { projectId: meta.sharedId, revision: meta.revision, section }
       : { runId: meta.runId, revision: meta.revision, section };
@@ -127,7 +140,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       const toolName = meta.sharedId ? "atlas_read_shared_project_page" : "atlas_read_graph_page";
       const page = await readTool(toolName, { ...scope, offset }, signal);
       if (generation !== graphRequest || closed || signal?.aborted) {
-        throw new DOMException("图谱请求已取消", "AbortError");
+        throw new DOMException(bi("图谱请求已取消", "Atlas request aborted"), "AbortError");
       }
       if (
         Object.entries(scope).some(([key, value]) => page[key] !== value)
@@ -135,7 +148,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         || typeof page.chunk !== "string"
         || (page.nextOffset !== null && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset))
       ) {
-        throw new Error("图谱分页与当前版本不一致，请刷新后重试。");
+        throw new Error(bi("图谱分页与当前版本不一致，请刷新后重试。", "Graph pagination revision mismatch. Please refresh."));
       }
       chunks.push(page.chunk);
       offset = page.nextOffset;
@@ -147,14 +160,34 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     return context.displayMode === "fullscreen" ? "inline" : "fullscreen";
   }
 
+  function syncDisplayModeAction() {
+    const target = requestedMode();
+    const canSwitch = Boolean(context.availableDisplayModes?.includes(target));
+    viewer.setDisplayModeAction(
+      canSwitch ? (target === "inline" ? bi("返回对话", "Inline") : bi("全屏", "Fullscreen")) : null,
+      changingMode,
+    );
+  }
+
+  function syncSubBarLocale() {
+    if (sharedToggleBtn) {
+      sharedToggleBtn.textContent = sharedPicker
+        ? bi("返回会话图谱", "Back to Session")
+        : bi("共享项目", "Shared Projects");
+    }
+    if (sharedPickerSyncLocale) sharedPickerSyncLocale();
+    if (hostPickerSyncLocale) hostPickerSyncLocale();
+  }
+
   function applyContext(update) {
     context = { ...context, ...update };
+    if (typeof context.locale === "string" && context.locale) {
+      viewer.setLocale?.(context.locale, { fromHost: true });
+    }
     const dims = context.containerDimensions || {};
     const flexibleInline = context.displayMode !== "fullscreen" && dims.height === undefined;
     root.style.minHeight = flexibleInline ? `${Math.min(520, dims.maxHeight ?? 520)}px` : "";
-    const target = requestedMode();
-    const canSwitch = Boolean(context.availableDisplayModes?.includes(target));
-    viewer.setDisplayModeAction(canSwitch ? (target === "inline" ? "返回对话" : "全屏") : null, changingMode);
+    syncDisplayModeAction();
     if (context.theme === "light" || context.theme === "dark") {
       viewer.setTheme?.(context.theme, { fromHost: true });
     }
@@ -171,6 +204,11 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
   root.classList.add("at-root");
   const viewer = createViewer({
     root,
+    onLocaleChange() {
+      syncDisplayModeAction();
+      syncSubBarLocale();
+      if (lastUpdateDelta) showAnnotationUpdateNotice(lastUpdateDelta.delta, lastUpdateDelta.latest);
+    },
     loadSymbols(signal) {
       return readSection(activeMeta, "symbols", { signal });
     },
@@ -187,25 +225,32 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       return readTool("atlas_search", { runId: activeMeta.runId, query, filter, limit: 40 }, signal);
     },
     loadSource(symbolId, signal) {
-      if (activeMeta?.sharedId) throw new Error("从宿主项目打开对应工作树后可读源码。");
+      if (activeMeta?.sharedId) {
+        throw new Error(bi("从宿主项目打开对应工作树后可读源码。", "Open this repository from your host chat worktree to inspect source code."));
+      }
       return readSection(activeMeta, "source", { signal, symbolId });
     },
     loadDiff(path, signal) {
-      if (activeMeta?.sharedId) throw new Error("从宿主项目打开对应工作树后可读差异。");
+      if (activeMeta?.sharedId) {
+        throw new Error(bi("从宿主项目打开对应工作树后可读差异。", "Open this repository from your host chat worktree to inspect diffs."));
+      }
       return readSection(activeMeta, "diff", { signal, path });
     },
     loadSymbolDiff(symbolId, signal) {
-      if (activeMeta?.sharedId) throw new Error("从宿主项目打开对应工作树后可读差异。");
+      if (activeMeta?.sharedId) {
+        throw new Error(bi("从宿主项目打开对应工作树后可读差异。", "Open this repository from your host chat worktree to inspect symbol diffs."));
+      }
       return readSection(activeMeta, "symbolDiff", { signal, symbolId });
     },
     async onSelectScope(scope) {
       if (!activeMeta || activeMeta.sharedId) return;
       stopAnnotationWatch();
+      lastUpdateDelta = null;
       viewer.setUpdateNotice?.(null);
       const runId = activeMeta.comparison ? activeMeta.comparison.originalRunId : activeMeta.runId;
       const gen = ++graphRequest;
       viewer.setBusy(true);
-      viewer.setStatus("正在切换时间片…");
+      viewer.setStatus(bi("正在切换时间片…", "Switching timeline scope…"));
       try {
         const switched = await readTool("atlas_select_scope", { runId, scope });
         if (!closed && gen === graphRequest) {
@@ -222,13 +267,24 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       const runId = activeMeta.runId;
       const gen = ++graphRequest;
       viewer.setBusy(true);
-      viewer.setProgress?.({ step: 2, totalSteps: 3, percent: 45, label: "正在封存当前状态为干净基线…", detail: "不触碰 Git 提交历史" });
+      viewer.setProgress?.({
+        step: 2,
+        totalSteps: 3,
+        percent: 45,
+        stage: "pin",
+        label: bi("正在封存当前状态为干净基线…", "Pinning current state as a clean baseline…"),
+        detail: bi("不触碰 Git 提交历史", "Without touching Git commit history"),
+      });
       try {
         const pinned = await readTool("atlas_pin_baseline", title ? { runId, title } : { runId });
         if (!closed && gen === graphRequest) {
           await showGraph({ structuredContent: pinned }, gen, false);
           if (!closed && gen === graphRequest) {
-            viewer.setStatus(`已封存基线「${pinned.title || "已封存干净基线"}」（${pinned.fileCount ?? 0} 个源码文件），后续改动将从此起点干净比对。`);
+            const pinnedTitle = pinned.title || bi("已封存干净基线", "Pinned clean baseline");
+            viewer.setStatus(bi(
+              `已封存基线「${pinnedTitle}」（${pinned.fileCount ?? 0} 个源码文件），后续改动将从此起点干净比对。`,
+              `Pinned baseline "${pinnedTitle}" (${pinned.fileCount ?? 0} source files). Future edits will diff cleanly from here.`,
+            ));
           }
         }
       } catch (error) {
@@ -247,11 +303,19 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         return;
       }
       stopAnnotationWatch();
+      lastUpdateDelta = null;
       viewer.setUpdateNotice?.(null);
       const runId = activeMeta.runId;
       const gen = ++graphRequest;
       viewer.setBusy(true);
-      viewer.setProgress?.({ step: 1, totalSteps: 5, percent: 8, label: "启动增量刷新…", detail: "" });
+      viewer.setProgress?.({
+        step: 1,
+        totalSteps: 5,
+        percent: 8,
+        stage: "init",
+        label: bi("启动增量刷新…", "Starting incremental refresh…"),
+        detail: "",
+      });
       try {
         const initial = await readTool("atlas_refresh_graph", { runId, asyncMode: true });
         const finalRes = await pollScanJob(initial, gen);
@@ -269,7 +333,10 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     },
     async onDispatchAgent(prompt, { target = "new" } = {}) {
       if (activeMeta?.sharedId) {
-        return { ok: false, error: "请先从宿主项目打开对应工作树，再更新白话。" };
+        return {
+          ok: false,
+          error: bi("请先从宿主项目打开对应工作树，再更新白话。", "Open this repository from your host chat worktree before updating annotations."),
+        };
       }
       if (!hostCapabilities?.message) {
         return { ok: false, unsupported: true };
@@ -290,7 +357,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         result = await sendMsg(false);
       }
       if (result?.isError) {
-        return { ok: false, error: "宿主拒绝了派发请求。" };
+        return { ok: false, error: bi("宿主拒绝了派发请求。", "Host declined the agent dispatch request.") };
       }
       if (activeMeta && !activeMeta.comparison) {
         startAnnotationWatch(activeMeta.runId, activeMeta.revision, Number(activeMeta.annotationCount || 0));
@@ -305,15 +372,15 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       const target = requestedMode();
       if (!context.availableDisplayModes?.includes(target)) return;
       changingMode = true;
-      applyContext();
+      syncDisplayModeAction();
       try {
         const result = await request("ui/request-display-mode", { mode: target });
         if (displayModes.includes(result?.mode)) applyContext({ displayMode: result.mode });
       } catch {
-        if (!closed) viewer.setStatus("宿主暂未切换显示模式。", true);
+        if (!closed) viewer.setStatus(bi("宿主暂未切换显示模式。", "Host did not switch display mode."), true);
       } finally {
         changingMode = false;
-        if (!closed) applyContext();
+        if (!closed) syncDisplayModeAction();
       }
     },
   });
@@ -349,7 +416,14 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     try {
       if (!isCurrent()) return;
       viewer.setBusy(true);
-      viewer.setProgress?.({ step: 1, totalSteps: 5, percent: 12, label: "核对工作区文件变动…", detail: "" });
+      viewer.setProgress?.({
+        step: 1,
+        totalSteps: 5,
+        percent: 12,
+        stage: "git",
+        label: bi("核对工作区文件变动…", "Checking workspace file changes…"),
+        detail: "",
+      });
       while (isCurrent()) {
         const update = await readTool(
           "atlas_update_worktree",
@@ -357,7 +431,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         );
         if (!isCurrent()) return;
         if (update.runId !== runId || !update.updateId || (updateId && update.updateId !== updateId)) {
-          throw new Error("图谱更新回执与当前工作树不一致。");
+          throw new Error(bi("图谱更新回执与当前工作树不一致。", "Graph update receipt does not match the active worktree."));
         }
         updateId = update.updateId;
         if (update.progress) viewer.setProgress?.(update.progress);
@@ -371,13 +445,13 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
           }
           return;
         }
-        if (update.state !== "pending") throw new Error("图谱更新状态不可用。");
+        if (update.state !== "pending") throw new Error(bi("图谱更新状态不可用。", "Graph update status unavailable."));
         await new Promise(resolve => setTimeout(resolve, 250));
       }
     } catch (error) {
       if (isCurrent()) {
         viewer.setProgress?.(null);
-        viewer.setStatus(`核对文件变化失败 · ${error.message}`, true);
+        viewer.setStatus(`${bi("核对文件变化失败", "Failed to verify file changes")} · ${error.message}`, true);
       }
     } finally {
       if (isCurrent()) viewer.setBusy(false);
@@ -388,7 +462,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     const initial = result?.structuredContent;
     if (result?.isError || typeof initial?.runId !== "string" || !initial.runId) {
       viewer.setProgress?.(null);
-      viewer.setStatus(toolErrorText(result) || "没有可显示的图谱。", true);
+      viewer.setStatus(toolErrorText(result) || bi("没有可显示的图谱。", "No graph available to display."), true);
       return false;
     }
     if (initial.sharedPreview) {
@@ -404,13 +478,20 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       return true;
     }
     if (!quiet) {
-      viewer.setProgress?.({ step: 5, totalSteps: 5, percent: 94, label: "正在拉取图谱与时间线数据…", detail: initial.projectName || "" });
+      viewer.setProgress?.({
+        step: 5,
+        totalSteps: 5,
+        percent: 94,
+        stage: "fetch",
+        label: bi("正在拉取图谱与时间线数据…", "Loading graph and timeline data…"),
+        detail: initial.projectName || "",
+      });
     }
     try {
       const meta = await readTool("atlas_read_graph", { runId: initial.runId });
       if (gen !== graphRequest || closed) return false;
       if (meta.runId !== initial.runId || typeof meta.revision !== "string" || !meta.revision) {
-        throw new Error("图谱版本信息不可用。");
+        throw new Error(bi("图谱版本信息不可用。", "Graph revision metadata unavailable."));
       }
       const overview = await readSection(meta, "overview", { generation: gen });
       if (gen !== graphRequest || closed) return false;
@@ -473,20 +554,24 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     shared.type = "button";
     shared.className = "at-btn";
     shared.dataset.atlasSharedProjects = "true";
-    shared.textContent = sharedPicker ? "返回会话图谱" : "共享项目";
+    shared.textContent = sharedPicker
+      ? bi("返回会话图谱", "Back to Session")
+      : bi("共享项目", "Shared Projects");
     shared.setAttribute("aria-pressed", String(Boolean(sharedPicker)));
     shared.addEventListener("click", () => {
       if (sharedPicker) {
         sharedPicker = null;
+        sharedPickerSyncLocale = null;
         const earlier = previousMeta;
         previousMeta = null;
-        const gen = resetGraph("请从会话或共享项目选择图谱。");
+        const gen = resetGraph(bi("请从会话或共享项目选择图谱。", "Select a graph from chats or shared projects."));
         renderSubBar();
         if (earlier) void showGraph({ structuredContent: earlier }, gen);
       } else {
         showSharedPicker();
       }
     });
+    sharedToggleBtn = shared;
     controls.append(shared);
     const picker = sharedPicker || hostPicker;
     if (picker) controls.append(picker);
@@ -503,25 +588,34 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       ? { runId: activeMeta.runId, sharedPreview: activeMeta.sharedProject }
       : activeMeta;
     stopAnnotationWatch();
-    resetGraph("选择共享项目即可预览首图。");
+    resetGraph(bi("选择共享项目即可预览首图。", "Choose a shared project to preview its graph."));
     const picker = document.createElement("div");
     sharedPicker = picker;
     picker.className = "at-picker";
-    const select = createSelect(picker, "共享项目", "选择项目与工作树");
+    const select = createSelect(picker, bi("共享项目", "Shared"), bi("选择项目与工作树", "Select project & worktree"));
+    const selectLabel = select.parentElement?.firstChild;
     select.dataset.atlasSharedProject = "true";
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "at-btn";
     copy.dataset.atlasCopyPath = "true";
-    copy.textContent = "复制路径";
+    copy.textContent = bi("复制路径", "Copy Path");
     copy.disabled = true;
     const sourcePath = document.createElement("input");
     sourcePath.type = "text";
     sourcePath.readOnly = true;
     sourcePath.hidden = true;
-    sourcePath.setAttribute("aria-label", "检出目录");
+    sourcePath.setAttribute("aria-label", bi("检出目录", "Checkout path"));
     sourcePath.dataset.atlasSharedPath = "true";
     picker.append(copy, sourcePath);
+
+    sharedPickerSyncLocale = () => {
+      if (selectLabel) selectLabel.textContent = bi("共享项目", "Shared");
+      if (select.options[0]) select.options[0].text = bi("选择项目与工作树", "Select project & worktree");
+      copy.textContent = bi("复制路径", "Copy Path");
+      sourcePath.setAttribute("aria-label", bi("检出目录", "Checkout path"));
+    };
+
     renderSubBar();
 
     select.addEventListener("change", () => {
@@ -529,7 +623,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       sourcePath.hidden = true;
       sourcePath.value = "";
       if (select.value) void openSharedProject(select.value);
-      else resetGraph("选择共享项目即可预览首图。");
+      else resetGraph(bi("选择共享项目即可预览首图。", "Choose a shared project to preview its graph."));
     });
 
     copy.addEventListener("click", async () => {
@@ -537,14 +631,14 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       if (!pathname) return;
       try {
         await window.navigator.clipboard.writeText(pathname);
-        viewer.setStatus("路径已复制。");
+        viewer.setStatus(bi("路径已复制。", "Path copied."));
       } catch {
         sourcePath.value = pathname;
         sourcePath.hidden = false;
         sourcePath.focus();
         sourcePath.select();
-        if (document.execCommand?.("copy")) viewer.setStatus("路径已复制。");
-        else viewer.setStatus("按 Ctrl+C 或 ⌘C 复制所选路径。");
+        if (document.execCommand?.("copy")) viewer.setStatus(bi("路径已复制。", "Path copied."));
+        else viewer.setStatus(bi("按 Ctrl+C 或 ⌘C 复制所选路径。", "Press Ctrl+C or ⌘C to copy the selected path."));
       }
     });
 
@@ -552,31 +646,45 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       if (closed || sharedPicker !== picker) return;
       const rows = Array.isArray(projects) ? projects : [];
       for (const project of rows) {
-        const label = [project.name, project.branch, project.path, project.available ? "" : "目录已移动"]
+        const label = [project.name, project.branch, project.path, project.available ? "" : bi("目录已移动", "Path moved")]
           .filter(Boolean).join(" · ");
         select.add(new Option(label, project.id));
       }
       select.disabled = rows.length === 0;
-      viewer.setStatus(rows.length ? "" : "还没有宿主发布共享图谱。");
+      viewer.setStatus(rows.length ? "" : bi("还没有宿主发布共享图谱。", "No host has published a shared graph yet."));
     }).catch(error => {
       if (!closed && sharedPicker === picker) viewer.setStatus(error.message, true);
     });
   }
 
   async function showSharedGraph(project, gen, warmRunId) {
-    const meta = { runId: warmRunId || ("shared:" + project.id), sharedId: project.id,
-                  revision: project.revision, sharedProject: project };
+    const meta = {
+      runId: warmRunId || ("shared:" + project.id),
+      sharedId: project.id,
+      revision: project.revision,
+      sharedProject: project,
+    };
     const overview = await readSection(meta, "overview", { generation: gen });
     if (closed || gen !== graphRequest) return;
     activeMeta = meta;
     applyViewerCapabilities();
     viewer.setGraph({
-      ...meta, activeScope: "working", projectName: project.name,
-      worktreePath: project.path, overview, hasGit: false, canCompareMaster: false,
+      ...meta,
+      activeScope: "working",
+      projectName: project.name,
+      worktreePath: project.path,
+      overview,
+      hasGit: false,
+      canCompareMaster: false,
     });
     viewer.setProgress?.(null);
-    viewer.setStatus(project.available === false ? "已预览共享图谱 · 原检出目录不可用"
-      : warmRunId ? "已打开共享图谱 · 正在核对工作树" : `共享图谱 · ${project.host}`);
+    viewer.setStatus(
+      project.available === false
+        ? bi("已预览共享图谱 · 原检出目录不可用", "Previewing shared graph · Original checkout unavailable")
+        : warmRunId
+          ? bi("已打开共享图谱 · 正在核对工作树", "Opened shared graph · Verifying live worktree")
+          : `${bi("共享图谱", "Shared graph")} · ${project.host}`,
+    );
   }
 
   function watchSharedProject() {
@@ -600,7 +708,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
   }
 
   async function openSharedProject(projectId) {
-    const gen = resetGraph("正在读取共享图谱…");
+    const gen = resetGraph(bi("正在读取共享图谱…", "Loading shared graph…"));
     viewer.setBusy(true);
     try {
       const project = await readTool("atlas_open_shared_project", { projectId });
@@ -625,25 +733,33 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     openedRowsKey = key;
     if (!rows.length) {
       openedSelection = "";
+      hostPickerSyncLocale = null;
       setHostPicker(null);
-      if (!sharedPicker) resetGraph("还没有打开过的图谱。先在项目会话里打开一次 Atlas。");
+      if (!sharedPicker) {
+        resetGraph(bi("还没有打开过的图谱。先在项目会话里打开一次 Atlas。", "No graphs opened yet. Open Atlas inside a project chat first."));
+      }
       return;
     }
     const picker = document.createElement("div");
     picker.className = "at-picker";
-    const select = createSelect(picker, "已打开的工作树", "选择工作树");
+    const select = createSelect(picker, bi("已打开的工作树", "Opened Worktrees"), bi("选择工作树", "Select worktree"));
+    const selectLabel = select.parentElement?.firstChild;
     select.dataset.atlasOpenedWorktree = "true";
     for (const row of rows) {
       select.add(new Option(row.branch ? `${row.branch} · ${row.path}` : row.path, row.runId));
     }
     select.disabled = false;
+    hostPickerSyncLocale = () => {
+      if (selectLabel) selectLabel.textContent = bi("已打开的工作树", "Opened Worktrees");
+      if (select.options[0]) select.options[0].text = bi("选择工作树", "Select worktree");
+    };
     setHostPicker(picker);
 
     const onSelect = () => {
       const row = rows.find(item => item.runId === select.value);
       openedSelection = row?.runId || "";
       select.title = row?.path || "";
-      const gen = resetGraph(row ? "正在打开已保存的图谱…" : "请选择工作树。");
+      const gen = resetGraph(row ? bi("正在打开已保存的图谱…", "Opening saved graph…") : bi("请选择工作树。", "Select a worktree."));
       if (row) void showGraph({ structuredContent: { ...row, cached: true } }, gen);
     };
     select.addEventListener("change", onSelect);
@@ -658,10 +774,11 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
   }
 
   function showWorkspacePicker() {
-    resetGraph("请选择会话和工作树。");
+    resetGraph(bi("请选择会话和工作树。", "Select a chat and worktree."));
     const picker = document.createElement("div");
     picker.className = "at-picker";
-    const chat = createSelect(picker, "会话", "选择会话");
+    const chat = createSelect(picker, bi("会话", "Chat"), bi("选择会话", "Select chat"));
+    const chatLabel = chat.parentElement?.firstChild;
 
     const wtGroup = document.createElement("div");
     wtGroup.className = "at-picker-worktrees";
@@ -670,11 +787,12 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     const wtToggle = document.createElement("button");
     wtToggle.type = "button";
     wtToggle.className = "at-btn";
-    wtToggle.textContent = "切换工作树";
+    wtToggle.textContent = bi("切换工作树", "Switch worktree");
     wtToggle.setAttribute("aria-expanded", "false");
     wtGroup.append(wtSelected, wtToggle);
-    const worktree = createSelect(wtGroup, "工作树", "选择工作树");
+    const worktree = createSelect(wtGroup, bi("工作树", "Worktree"), bi("选择工作树", "Select worktree"));
     const wtField = worktree.parentElement;
+    const wtLabel = wtField?.firstChild;
     picker.append(wtGroup);
 
     const more = document.createElement("button");
@@ -687,18 +805,29 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     const treeMap = new Map();
     let choosing = false;
     let cursor;
+    let moreIsRetry = false;
     const isCurrent = gen => !closed && gen === graphRequest;
-    const treeTag = tree => tree.current ? "会话正在用" : tree.remembered ? "上次打开" : "";
+    const treeTag = tree => tree.current ? bi("会话正在用", "Active") : tree.remembered ? bi("上次打开", "Last opened") : "";
 
     function renderWorktreeControls() {
       const picked = treeMap.get(worktree.value);
       wtSelected.hidden = !picked;
-      wtSelected.textContent = picked ? `${treeTag(picked) || "当前"} · ${picked.branch || picked.path}` : "";
+      wtSelected.textContent = picked ? `${treeTag(picked) || bi("当前", "Current")} · ${picked.branch || picked.path}` : "";
       wtSelected.title = picked?.path || "";
       wtToggle.hidden = !picked || treeMap.size < 2;
       wtToggle.setAttribute("aria-expanded", String(choosing));
       wtField.hidden = Boolean(picked) && !choosing;
     }
+
+    hostPickerSyncLocale = () => {
+      if (chatLabel) chatLabel.textContent = bi("会话", "Chat");
+      if (chat.options[0]) chat.options[0].text = bi("选择会话", "Select chat");
+      if (wtLabel) wtLabel.textContent = bi("工作树", "Worktree");
+      if (worktree.options[0]) worktree.options[0].text = bi("选择工作树", "Select worktree");
+      wtToggle.textContent = bi("切换工作树", "Switch worktree");
+      more.textContent = moreIsRetry ? bi("重试", "Retry") : bi("更多会话", "More chats");
+      renderWorktreeControls();
+    };
 
     wtToggle.addEventListener("click", () => {
       choosing = !choosing;
@@ -709,7 +838,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
 
     async function loadChats() {
       more.disabled = true;
-      if (!sharedPicker) viewer.setStatus("正在加载会话…");
+      if (!sharedPicker) viewer.setStatus(bi("正在加载会话…", "Loading chats…"));
       try {
         const page = await readTool("atlas_list_chats", cursor ? { cursor } : {});
         if (closed) return;
@@ -718,19 +847,21 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
           if (seen.has(thread.id)) continue;
           const date = thread.updatedAt ? new Date(thread.updatedAt) : null;
           const updated = date && Number.isFinite(date.getTime()) ? date.toLocaleString() : "";
-          const label = [thread.title || "未命名会话", updated, thread.cwd].filter(Boolean).join(" · ");
+          const label = [thread.title || bi("未命名会话", "Untitled chat"), updated, thread.cwd].filter(Boolean).join(" · ");
           chat.add(new Option(label, thread.id));
           seen.add(thread.id);
         }
         cursor = page.nextCursor;
         chat.disabled = chat.options.length === 1;
-        if (!sharedPicker) viewer.setStatus(chat.disabled && !cursor ? "没有可用的本机会话。" : "");
-        more.textContent = "更多会话";
+        if (!sharedPicker) viewer.setStatus(chat.disabled && !cursor ? bi("没有可用的本机会话。", "No local chats available.") : "");
+        moreIsRetry = false;
+        more.textContent = bi("更多会话", "More chats");
         more.hidden = !cursor;
       } catch (error) {
         if (closed) return;
         if (!sharedPicker) viewer.setStatus(error.message, true);
-        more.textContent = "重试";
+        moreIsRetry = true;
+        more.textContent = bi("重试", "Retry");
         more.hidden = false;
       } finally {
         more.disabled = false;
@@ -744,10 +875,17 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       renderWorktreeControls();
       const gen = resetGraph("");
       if (!worktreeId) {
-        viewer.setStatus("请选择要打开的工作树。");
+        viewer.setStatus(bi("请选择要打开的工作树。", "Select a worktree to open."));
         return;
       }
-      viewer.setProgress?.({ step: 1, totalSteps: 5, percent: 6, label: "正在打开工作树…", detail: treeMap.get(worktreeId)?.branch || "" });
+      viewer.setProgress?.({
+        step: 1,
+        totalSteps: 5,
+        percent: 6,
+        stage: "init",
+        label: bi("正在打开工作树…", "Opening worktree…"),
+        detail: treeMap.get(worktreeId)?.branch || "",
+      });
       try {
         const initial = await readTool("atlas_open_worktree", { threadId, worktreeId, asyncMode: true });
         if (!isCurrent(gen)) return;
@@ -775,7 +913,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       treeMap.clear();
       choosing = false;
       renderWorktreeControls();
-      const gen = resetGraph(threadId ? "正在读取工作树…" : "请选择会话和工作树。");
+      const gen = resetGraph(threadId ? bi("正在读取工作树…", "Loading worktrees…") : bi("请选择会话和工作树。", "Select a chat and worktree."));
       if (!threadId) return;
       try {
         const result = await readTool("atlas_list_worktrees", { threadId });
@@ -784,7 +922,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
         const others = result.worktrees.filter(t => t.current !== true);
         for (const tree of [...inUse, ...others]) {
           const committed = Number.isFinite(tree.committedAt)
-            ? `提交 ${new Date(tree.committedAt * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}`
+            ? `${bi("提交 ", "Commit ")}${new Date(tree.committedAt * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}`
             : null;
           const label = [treeTag(tree), tree.branch, committed, tree.path].filter(Boolean).join(" · ");
           worktree.add(new Option(label || tree.id, tree.id));
@@ -796,7 +934,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
           worktree.value = auto.id;
           void openSelectedWorktree();
         } else {
-          resetGraph(result.notice || (worktree.disabled ? "这个会话没有可用的 Git 工作树。" : "请选择要打开的工作树。"));
+          resetGraph(result.notice || (worktree.disabled ? bi("这个会话没有可用的 Git 工作树。", "No Git worktrees available for this chat.") : bi("请选择要打开的工作树。", "Select a worktree to open.")));
         }
       } catch (error) {
         if (!isCurrent(gen)) return;
@@ -830,7 +968,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     } else if (message.method === "ui/notifications/tool-cancelled" && connected && !sidebar) {
       graphRequest++;
       viewer.setBusy(false);
-      viewer.setStatus("本次图谱操作已取消。", true);
+      viewer.setStatus(bi("本次图谱操作已取消。", "Atlas operation cancelled."), true);
     } else if (message.method === "ui/resource-teardown") {
       stopAnnotationWatch();
       stopSharedWatch();
@@ -847,17 +985,18 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
   }
 
   if (host === window) {
-    viewer.setStatus("请从支持 MCP Apps 的桌面客户端打开 Atlas 图谱。", true);
+    viewer.setStatus(bi("请从支持 MCP Apps 的桌面客户端打开 Atlas 图谱。", "Open Modot Atlas from a desktop client that supports MCP Apps."), true);
     const origDestroy = viewer.destroy;
-  viewer.destroy = () => {
-    stopAnnotationWatch();
-    closed = true;
-    origDestroy();
-  };
+    viewer.destroy = () => {
+      stopAnnotationWatch();
+      stopSharedWatch();
+      closed = true;
+      origDestroy();
+    };
 
-  return viewer;
+    return viewer;
   }
-  viewer.setStatus("正在连接图谱宿主…");
+  viewer.setStatus(bi("正在连接图谱宿主…", "Connecting to MCP App host…"));
   window.addEventListener("message", receive);
   request("ui/initialize", {
     appInfo: { name: "Modot Atlas", version: "0.3.0" },
@@ -865,14 +1004,14 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     protocolVersion: "2026-01-26",
   }).then(result => {
     if (closed) return;
-    if (!result?.protocolVersion) throw new Error("图谱宿主初始化失败");
+    if (!result?.protocolVersion) throw new Error(bi("图谱宿主初始化失败", "MCP App host initialization failed"));
     hostCapabilities = result.hostCapabilities || {};
     const hostName = String(result.hostInfo?.name || "").toLowerCase();
     hostIsCodex = hostName.includes("codex") || hostName.includes("openai");
     applyViewerCapabilities();
     applyContext(result.hostContext);
     connected = true;
-    if (!sidebar) viewer.setStatus(openedSidebar ? "正在查找已打开的工作树…" : "等待项目图谱…");
+    if (!sidebar) viewer.setStatus(openedSidebar ? bi("正在查找已打开的工作树…", "Finding opened worktrees…") : bi("等待项目图谱…", "Waiting for project graph…"));
     send({ method: "ui/notifications/initialized" });
     observer?.observe(root);
     renderSubBar();
@@ -885,7 +1024,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       });
     }
   }).catch(() => {
-    if (!closed) viewer.setStatus("无法连接图谱宿主，请重新打开。", true);
+    if (!closed) viewer.setStatus(bi("无法连接图谱宿主，请重新打开。", "Unable to connect to MCP App host. Please reopen."), true);
   });
 
   const origDestroy = viewer.destroy;

@@ -11,16 +11,16 @@ import re
 from secrets import token_hex
 from threading import Lock, Thread
 
-from atlas_preview_core.annotations import AnnotationStore
-from atlas_preview_core.boundaries import BoundaryError, CONFIG_NAME, parse_boundaries
-from atlas_preview_core.engine import AtlasEngine, ScanLimits, Snapshot, _source_text, source_digest
-from atlas_preview_core.git_compare import local_master_revision, symbol_unified_diff, unified_source_diff
-from atlas_preview_core.graph import build_graph
-from atlas_preview_core.shared_projects import SharedProjects, shared_cache_root
-from atlas_preview_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
-from atlas_preview_core.turns import baseline_is_current, merge_turn_bundle
-
 from . import atlas_observations, baseline, change_history, change_ranges, index, leaks, native_atlas, workbench as W
+
+from atlas_core.annotations import AnnotationStore
+from atlas_core.boundaries import BoundaryError, CONFIG_NAME, parse_boundaries
+from atlas_core.engine import AtlasEngine, ScanLimits, Snapshot, _source_text, source_digest
+from atlas_core.git_compare import local_master_revision, symbol_unified_diff, unified_source_diff
+from atlas_core.graph import build_graph
+from atlas_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
+from atlas_core.turns import baseline_is_current, merge_turn_bundle
 
 
 class _InMemoryEngine(AtlasEngine):

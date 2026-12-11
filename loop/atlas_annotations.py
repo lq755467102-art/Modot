@@ -4,19 +4,19 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 
-from atlas_preview_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
-from atlas_preview_core.boundaries import BoundaryError
-from atlas_preview_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
-from atlas_preview_core.shared_projects import shared_cache_root
-from atlas_preview_core.ts_extractor import TypeScriptExtractionError
-from atlas_preview_core.turns import TurnLedger, baseline_is_current
-
 from . import code_service, index, native_atlas, native_atlas_preview, projects, workbench as W
 from .evidence_redaction import redact
 from .filelock import FileLock
 from .tools import Tool, current_call
 from .windows_paths import io_path
 from .working_context import atlas_basis
+
+from atlas_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
+from atlas_core.boundaries import BoundaryError
+from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
+from atlas_core.shared_projects import shared_cache_root
+from atlas_core.ts_extractor import TypeScriptExtractionError
+from atlas_core.turns import TurnLedger, baseline_is_current
 
 
 def _store(auth):
