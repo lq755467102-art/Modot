@@ -2,7 +2,7 @@
 
 **A lightweight AI coding assistant for local projects, with chat-linked workrooms and memory you can inspect, edit and replace.**
 
-[Download Windows x64 Preview .34](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.34/Modot-Preview-0.2.0-preview.34-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.34/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.34) · [简体中文](README.md) · [Source-available license](LICENSE)
+[Download Windows x64 Preview .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35) · [简体中文](README.md) · [Source-available license](LICENSE)
 
 Open source files, review changes and run tests from the same conversation. The workroom and chat share the project, permissions and action receipts. Bring your own model, extend it with Agent Skills and Model Context Protocol (MCP) tools, or choose a specialist model for a task.
 

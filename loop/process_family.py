@@ -17,6 +17,50 @@ class _Accounting(ctypes.Structure):
     ]
 
 
+class _ProcessBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("exit_status", ctypes.c_size_t),
+        ("peb_base_address", ctypes.c_void_p),
+        ("affinity_mask", ctypes.c_size_t),
+        ("base_priority", ctypes.c_size_t),
+        ("unique_process_id", ctypes.c_size_t),
+        ("inherited_from_unique_process_id", ctypes.c_size_t),
+    ]
+
+
+def _parent_pid(handle):
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+    query = ntdll.NtQueryInformationProcess
+    query.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    query.restype = ctypes.c_long
+    info = _ProcessBasicInformation()
+    if query(handle, 0, ctypes.byref(info), ctypes.sizeof(info), None) != 0:
+        return None
+    return int(info.inherited_from_unique_process_id)
+
+
+def _process_alive(kernel, handle):
+    from ctypes import wintypes
+
+    get_times = kernel.GetProcessTimes
+    get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    get_times.restype = wintypes.BOOL
+    vals = [ctypes.c_ulonglong() for _ in range(4)]
+    if not get_times(handle, *(ctypes.byref(v) for v in vals)):
+        return False
+    return vals[1].value == 0
+
+
 def _active(kernel, handle):
     from ctypes import wintypes
     query = kernel.QueryInformationJobObject
@@ -113,6 +157,29 @@ class Family:
         ):
             raise OSError('无法读取隔离进程的实际内存额度')
         return int(info.JobMemoryLimit) if info.BasicLimitInformation.LimitFlags & 0x200 else None
+
+    def assign_pid(self, pid, expected_parent=None):
+        """Attach an already-running child process into this Windows Job Object."""
+        if not self.handle or os.name != "nt":
+            return False
+        try:
+            target = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if target <= 0:
+            return False
+        # PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+        handle = self.kernel.OpenProcess(0x0001 | 0x0100 | 0x1000, False, target)
+        if not handle:
+            return False
+        try:
+            if not _process_alive(self.kernel, handle):
+                return False
+            if expected_parent is not None and _parent_pid(handle) != int(expected_parent):
+                return False
+            return bool(self.kernel.AssignProcessToJobObject(self.handle, handle))
+        finally:
+            self.kernel.CloseHandle(handle)
 
     def close(self):
         if not self.handle:

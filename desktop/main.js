@@ -13,6 +13,21 @@ const os = require('os')
 const path = require('path')
 const fs = require('fs')
 const http = require('http')
+function resolveAppUserModelId() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
+    const explicit = pkg.appId || pkg.build?.appId
+    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim()
+    const label = String(pkg.productName || pkg.name || '').toLowerCase()
+    if (label.includes('preview')) return 'org.modot.preview.desktop'
+    if (label.includes('pilot')) return 'com.modot.desktop.pilot'
+  } catch {}
+  const appName = String(typeof app.getName === 'function' ? app.getName() : '').toLowerCase()
+  if (appName.includes('preview')) return 'org.modot.preview.desktop'
+  if (appName.includes('pilot')) return 'com.modot.desktop.pilot'
+  return 'com.harness.desktop'
+}
+if (process.platform === 'win32' && typeof app.setAppUserModelId === 'function') app.setAppUserModelId(resolveAppUserModelId())
 if (process.env.HARNESS_USER_DATA) app.setPath('userData',path.resolve(process.env.HARNESS_USER_DATA))
 if (app.isPackaged && !app.requestSingleInstanceLock()) {
   app.quit()
@@ -92,9 +107,20 @@ let win = null
 let quitting = false
 let pyInfo = null
 let bootError = ''      // 空 = 正常；否则是**给用户看的一句话**（会显示在页面上）
+function attachOwnedChild(pid) {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return false
+  if (!pyProc || pyExit !== null || !pyProc.stdin || pyProc.stdin.destroyed || !pyProc.stdin.writable) return false
+  try {
+    pyProc.stdin.write(`attach ${pid}\n`)
+    return true
+  } catch {
+    return false
+  }
+}
 const lifecycle = require('./lifecycle-v2.cjs')({getWindow:()=>win,isQuitting:()=>quitting,quit:()=>app.quit()})
 const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken,root:ROOT,
   packageRoot:app.isPackaged ? appDir() : ROOT, dataRoot:path.dirname(tokenFile()),reconnectBackend,isQuitting:()=>quitting,
+  attachOwnedChild,
   closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
 
@@ -115,12 +141,14 @@ function startPython() {
   //   ⇒ 保存机制是好的，是**启动器把它覆盖了**。
   //   现在：只在显式设了 HARNESS_POLICY 时才传（那是"这次就要这一档"的意思），
   //   否则让服务端读保存的档位。
-  const entry = compiledCore ? ['owned-process'] : ['-I', 'bin/owned-process.py']
+  const entry = compiledCore ? ['owned-process'] : ['bin/owned-process.py']
+  const pythonArgs = compiledCore ? [] : (pyInfo.args.includes('-I') ? [...pyInfo.args] : [...pyInfo.args, '-I'])
   const args = [...entry, '--server', '--port', String(PORT)]
+  if (Number.isInteger(process.pid) && process.pid > 0) args.push('--owner-pid', String(process.pid))
   pyExit = null
   if (process.env.HARNESS_POLICY) args.push('--policy', process.env.HARNESS_POLICY)
   // pyInfo.args 不能漏：Windows 的 `py` 要靠 `-3` 才知道用哪个版本
-  pyProc = spawn(compiledCore || pyInfo.cmd, compiledCore ? args : [...pyInfo.args, ...args],
+  pyProc = spawn(compiledCore || pyInfo.cmd, compiledCore ? args : [...pythonArgs, ...args],
                  { cwd: appDir(), windowsHide: true, env: childEnv() })
   pyProc.on('error', error => {
     pyExit = 1

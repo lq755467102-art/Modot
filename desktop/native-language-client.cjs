@@ -214,7 +214,7 @@ function bounded(promise, ms) {
 }
 
 class NativeLanguageClient {
-  constructor(language, auth, onExit) {
+  constructor(language, auth, onExit, { attachOwnedChild } = {}) {
     this.language = language;
     this.root = auth.root;
     this.folder = { uri: pathToFileURL(auth.root).href, name: path.basename(auth.root) };
@@ -235,6 +235,11 @@ class NativeLanguageClient {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'ignore'],
     });
+    if (this.child.pid && typeof attachOwnedChild === 'function') {
+      try {
+        attachOwnedChild(this.child.pid);
+      } catch {}
+    }
     this.exit = new Promise((resolve) => {
       this.child.once('close', () => {
         this.exited = true;

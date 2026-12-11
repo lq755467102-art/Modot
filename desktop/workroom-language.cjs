@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { NativeLanguageClient } = require('./native-language-client.cjs');
 const route = '/api/v2/plugins/applications/code-workroom/languages';
 const supported = new Set(['typescript', 'cpp', 'rust', 'python']);
-module.exports = function languageHost(request, dataRoot) {
+module.exports = function languageHost(request, dataRoot, { attachOwnedChild } = {}) {
   const clients = new Map(),
     observers = new Set();
   let watcher;
@@ -94,9 +94,14 @@ module.exports = function languageHost(request, dataRoot) {
   function start(session, auth) {
     observe(path.join(dataRoot, 'runs', 'workbench', 'plugins'));
     if (session.language !== 'typescript') {
-      session.native = new NativeLanguageClient(session.language, auth, () => {
-        if (!session.closed) void stop(session);
-      });
+      session.native = new NativeLanguageClient(
+        session.language,
+        auth,
+        () => {
+          if (!session.closed) void stop(session);
+        },
+        { attachOwnedChild },
+      );
       return;
     }
     const worker = new Worker(path.join(__dirname.replace(/app\.asar$/, 'app.asar.unpacked'), 'typescript-language-worker.cjs'), {

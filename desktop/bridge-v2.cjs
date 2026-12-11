@@ -52,6 +52,7 @@ module.exports = function install({
   dataRoot = root,
   reconnectBackend,
   isQuitting = () => false,
+  attachOwnedChild,
   closeBehavior,
   displayLanguage,
   interfaceZoom,
@@ -245,7 +246,7 @@ module.exports = function install({
     origin(event);
     return request(data);
   });
-  const languages = require('./workroom-language.cjs')(request, dataRoot);
+  const languages = require('./workroom-language.cjs')(request, dataRoot, { attachOwnedChild });
   ipcMain.handle('workbench:language', (event, command) => {
     origin(event);
     return languages.run(event.sender, command);
