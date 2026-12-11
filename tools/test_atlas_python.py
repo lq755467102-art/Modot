@@ -180,6 +180,48 @@ class PythonExtractorTests(unittest.TestCase):
         self.assertEqual([], facts["edges"])
         self.assertEqual("unsupported", facts["unresolved"][0]["reason"])
 
+    def test_extracts_first_line_docstrings_for_modules_classes_and_functions(self):
+        facts = PythonExtractor().extract({
+            "service.py": (
+                '"""Handle order checkout.\n\nSecond paragraph omitted."""\n'
+                'class OrderService:\n'
+                '    """Manage persisted orders."""\n'
+                '    def submit(self):\n'
+                '        """Submit the order to fulfillment."""\n'
+                '        return True\n'
+            ),
+        })
+        nodes = {item["id"]: item for item in facts["nodes"]}
+        self.assertEqual("Handle order checkout.", nodes["service.py#<module>"]["doc"])
+        self.assertEqual("Manage persisted orders.", nodes["service.py#OrderService"]["doc"])
+        self.assertEqual("Submit the order to fulfillment.", nodes["service.py#OrderService.submit"]["doc"])
+
+    def test_resolves_monorepo_subroot_packages_without_false_externals(self):
+        facts = PythonExtractor().extract({
+            "pkg-core/core_lib/__init__.py": "",
+            "pkg-core/core_lib/math_ops.py": "def add(a, b):\n    return a + b\n",
+            "pkg-app/app_srv/__init__.py": "",
+            "pkg-app/app_srv/main.py": "from core_lib.math_ops import add\ndef run():\n    return add(1, 2)\n",
+        })
+        self.assertIn(("pkg-app/app_srv/main.py#run", "pkg-core/core_lib/math_ops.py#add"), _call_pairs(facts))
+
+    def test_deduplicates_repeated_top_level_variable_reassignments(self):
+        base_src = (
+            "def mk(x):\n"
+            "    return x\n"
+            "w = mk(1)\n"
+            "w = mk(2)\n"
+            "w = mk(3)\n"
+        )
+        facts1 = PythonExtractor().extract({"script.py": base_src})
+        var_ids = [n["id"] for n in facts1["nodes"] if n["kind"] == "variable"]
+        self.assertEqual(["script.py#w"], var_ids)
+
+        facts2 = PythonExtractor().extract({"script.py": base_src.replace("mk(3)", "mk(99)")})
+        fp1 = next(n["fingerprint"] for n in facts1["nodes"] if n["id"] == "script.py#w")
+        fp2 = next(n["fingerprint"] for n in facts2["nodes"] if n["id"] == "script.py#w")
+        self.assertNotEqual(fp1, fp2)
+
 
 if __name__ == "__main__":
     unittest.main()

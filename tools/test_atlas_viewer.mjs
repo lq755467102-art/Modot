@@ -431,7 +431,7 @@ test("native Atlas requests precise annotation targets and keeps the inspected n
   ];
   const viewer = mountAtlasViewer({
     root,
-    hostLocale: "en",
+    locale: "en",
     onSelectScope: scope => { scopes.push(scope); },
     onAnnotate: async target => {
       targets.push(target);
@@ -444,7 +444,7 @@ test("native Atlas requests precise annotation targets and keeps the inspected n
     assert.equal(root.querySelector('[data-atlas-refresh="1"]').textContent, "Refresh");
     root.querySelector('[data-atlas-mode="arch"]').click();
     const annotateLayer = root.querySelector('[data-atlas-ai-prompt-btn="4d"]');
-    assert.equal(annotateLayer.textContent, "Annotate functional layer");
+    assert.equal(annotateLayer.textContent, "Annotate Functional (4D)");
     annotateLayer.click();
     root.querySelector('[data-atlas-annotate-all="1"]').click();
     root.querySelector('[data-atlas-module="api"]').click();
@@ -1089,4 +1089,220 @@ test("Batch 4 polish: plain-Chinese 1D fallback, source badges, peripheral flow 
   await new Promise(r => setTimeout(r, 40));
   assert.equal(notice.classList.contains("is-visible"), false);
   assert.ok(posted.some(m => m.method === "tools/call" && m.params.name === "atlas_read_graph_page" && m.params.arguments.revision === "r-ann-2"));
+});
+
+test("Bilingual ZH/EN switcher: host locale sync, manual toggle lock, and strict zero-CJK English UI chrome across all views", async () => {
+  const { doc } = createDom();
+  const root = doc.createElement("div");
+
+  // Build an English-titled payload that still carries backend Chinese static defaults (as produced by graph.py)
+  const payload = samplePayload({ scale: "architectural", withTurn: true });
+  payload.projectName = "orders-app";
+  payload.overview.turn = {
+    title: "Switch submit button to direct approval",
+    topicTitle: "Order submission flow",
+    kind: "behavior",
+    summary: "Skip draft save and submit directly",
+    beforeAfter: { before: "Save local draft on click", after: "Submit directly to approval" },
+    turnCount: 1,
+  };
+  payload.overview.modules = [
+    {
+      id: "ui", layerId: "layer:entry", name: "ui", scope: "ui/",
+      summary: "含 submit · 涉及网络通信", autoSummary: "含 submit · 涉及网络通信",
+      capabilities: ["submitForm"], annotationSource: "facts", stale: false,
+      facts: ["submitForm"], change: "modified", fileCount: 2, changedCount: 1,
+      hasSubmodules: false, submoduleCount: 0, paths: ["ui/form.ts", "ui/view.ts"],
+    },
+    {
+      id: "api", layerId: "layer:core", name: "api", scope: "api/",
+      summary: "含 submit · 被 ui 调用", autoSummary: "含 submit · 被 ui 调用",
+      capabilities: ["orders"], annotationSource: "facts", stale: false,
+      facts: ["submit"], change: "modified", fileCount: 2, changedCount: 1,
+      hasSubmodules: true, submoduleCount: 2, paths: ["api/orders.py", "api/base.py"],
+    },
+  ];
+  payload.overview.relations = [
+    { from: "ui", to: "api", label: "", calls: 3, imports: 1, weight: 10, primary: true, samples: ["ui/form.ts -> api/orders.py"], change: "modified" },
+  ];
+  payload.overview.submodules = [
+    {
+      id: "api::orders", moduleId: "api", name: "orders", summary: "含 submit", autoSummary: "含 submit",
+      annotationSource: "facts", stale: false, isHub: false, isTest: false, change: "modified",
+      fileCount: 1, changedCount: 1, paths: ["api/orders.py"], facts: ["submit"],
+      externalIn: [{ moduleId: "ui", calls: 2, imports: 1, weight: 7, samples: ["ui/form.ts#onSubmit -> submit"] }],
+      externalOut: [],
+    },
+    {
+      id: "api::base", moduleId: "api", name: "base", summary: "含 util", autoSummary: "含 util",
+      annotationSource: "facts", stale: false, isHub: true, isTest: false, change: "unchanged",
+      fileCount: 1, changedCount: 0, paths: ["api/base.py"], facts: ["util"],
+      externalIn: [], externalOut: [],
+    },
+  ];
+  payload.overview.files = [
+    { path: "ui/form.ts", moduleId: "ui", submoduleId: null, dir: "ui", summary: "依赖 1 个文件", autoSummary: "依赖 1 个文件", annotationSource: "facts", stale: false, facts: ["onSubmit"], change: "modified", inCount: 0, outCount: 1 },
+    { path: "api/orders.py", moduleId: "api", submoduleId: "api::orders", dir: "api", summary: "被 1 处引用", autoSummary: "被 1 处引用", annotationSource: "facts", stale: false, facts: ["submit"], change: "modified", inCount: 1, outCount: 0 },
+    { path: "api/base.py", moduleId: "api", submoduleId: "api::base", dir: "api", summary: "独立源码文件", autoSummary: "独立源码文件", annotationSource: "facts", stale: false, facts: ["util"], change: "unchanged", inCount: 0, outCount: 0 },
+  ];
+  payload.overview.changeFlows = [
+    {
+      id: "flow-1", title: "submit 变更链路", trigger: "起点：api/orders.py#submit", source: "static",
+      steps: [
+        { path: "ui/form.ts", symbolId: "ui/form.ts#onSubmit", symbolName: "onSubmit", moduleId: "ui", label: "onSubmit", changeNote: "逻辑改动", change: "modified", verifiedLink: "start", riskCount: 0 },
+        { path: "api/orders.py", symbolId: "api/orders.py#submit", symbolName: "submit", moduleId: "api", submoduleId: "api::orders", label: "submit", changeNote: "新增符号", change: "added", verifiedLink: "direct", riskCount: 1, highRisk: true },
+      ],
+    },
+  ];
+  payload.overview.risks = [
+    {
+      kind: "bypass", severity: "high", path: "api/orders.py", symbolId: "api/orders.py#submit", source: "static",
+      note: "修改了 submit，但未修改的旁路调用方（onSubmit）也在依赖它",
+      callers: [{ id: "ui/form.ts#onSubmit", path: "ui/form.ts", name: "onSubmit", moduleId: "ui" }],
+    },
+  ];
+  payload.symbols = {
+    nodes: [
+      { id: "ui/form.ts#onSubmit", path: "ui/form.ts", moduleId: "ui", name: "onSubmit", qualifiedName: "onSubmit", kind: "function", startLine: 1, endLine: 4, exported: true, change: "modified", inCount: 0, outCount: 1, orphan: false },
+      { id: "api/orders.py#submit", path: "api/orders.py", moduleId: "api", submoduleId: "api::orders", name: "submit", qualifiedName: "submit", kind: "function", startLine: 1, endLine: 4, exported: true, change: "added", inCount: 1, outCount: 1, orphan: false, doc: "Submit order directly" },
+      { id: "api/orders.py#validate", path: "api/orders.py", moduleId: "api", submoduleId: "api::orders", name: "validate", qualifiedName: "validate", kind: "function", startLine: 6, endLine: 9, exported: false, change: "unchanged", inCount: 1, outCount: 0, orphan: false },
+    ],
+    internalEdges: [{ path: "api/orders.py", source: "api/orders.py#submit", target: "api/orders.py#validate", kind: "call", line: 3, change: "unchanged" }],
+    externalEdges: [{ source: "ui/form.ts#onSubmit", target: "api/orders.py#submit", sourcePath: "ui/form.ts", targetPath: "api/orders.py", sourceName: "onSubmit", targetName: "submit", kind: "call", line: 2, change: "unchanged" }],
+    blastRadius: [],
+    unresolvedCount: 0,
+  };
+  payload.timeline.baseline = { id: "b1", title: "已封存干净基线", createdAt: "2026-12-10", revision: "rev-b1" };
+  payload.timeline.hasSinceBaseline = true;
+  payload.timeline.batches = [
+    {
+      id: "topic-1", title: "Order refactor", turnCount: 2, latestSeq: 2, latestAt: "2026-12-10",
+      latestKind: "behavior", scale: "architectural", scaleLabel: "架构变更", changedCount: 2,
+      turns: [
+        { id: "t1", seq: 1, topicId: "topic-1", topicTitle: "Order refactor", title: "Step 1", kind: "behavior", summary: "", createdAt: "2026-12-10", changedCount: 1, scale: "local", scaleLabel: "版内变更" },
+        { id: "t2", seq: 2, topicId: "topic-1", topicTitle: "Order refactor", title: "Step 2", kind: "fix", summary: "", createdAt: "2026-12-10", changedCount: 2, scale: "architectural", scaleLabel: "架构变更" },
+      ],
+    },
+  ];
+
+  // Helper to collect all user-visible text/attributes while ignoring the "中" locale toggle button itself
+  const collectChromeText = node => {
+    const out = [];
+    const walk = el => {
+      if (!el) return;
+      if (el.dataset?.atlasLocaleToggle === "1") return;
+      if (el.tag === "#text") { out.push(el.textContent || ""); return; }
+      for (const attr of ["placeholder", "title", "aria-label"]) {
+        const v = el.getAttribute?.(attr);
+        if (v) out.push(v);
+      }
+      for (const ch of el.childNodes || []) walk(ch);
+    };
+    walk(node);
+    return out.join("\n");
+  };
+  const assertNoCjk = label => {
+    const text = collectChromeText(root);
+    const hit = text.match(/[\u4e00-\u9fff]+/);
+    assert.equal(hit, null, `[EN mode ${label}] found stray CJK text: "${hit?.[0]}"`);
+  };
+
+  const viewer = mountAtlasViewer({
+    root,
+    loadSource: async () => ({ path: "api/orders.py", startLine: 1, endLine: 2, text: "def submit():\n  return True" }),
+    loadDiff: async () => ({ path: "api/orders.py", text: "+def submit():\n+  return True" }),
+    loadSymbolDiff: async () => ({ path: "api/orders.py", text: "+def submit():\n+  return True" }),
+    onPinBaseline: async () => {},
+  });
+  assert.equal(viewer.getLocale(), "zh");
+  viewer.setGraph(payload);
+
+  // 1. Toggle to English via header button [data-atlas-locale-toggle="1"]
+  const localeBtn = root.querySelector('[data-atlas-locale-toggle="1"]');
+  assert.ok(localeBtn);
+  assert.equal(localeBtn.textContent, "EN");
+  localeBtn.click();
+  assert.equal(viewer.getLocale(), "en");
+  assert.equal(localeBtn.textContent, "中");
+  assert.equal(root.querySelector(".av-shell").dataset.locale, "en");
+  assert.equal(doc.documentElement.dataset.atlasLocale, "en");
+
+  // 2. Change Flow + Inspector + Scope Popover + Search Popover must have ZERO CJK!
+  assertNoCjk("Change Flow + Step Inspector");
+  root.querySelector('[data-atlas-scope-btn="1"]').click();
+  assertNoCjk("Scope Popover");
+  root.querySelector('[data-atlas-scope-btn="1"]').click();
+  const searchEl = root.querySelector('[data-atlas-search="1"]');
+  searchEl.dispatchEvent({ type: "focus" });
+  assertNoCjk("Search Popover");
+
+  // 3. 4D Overview + Module Inspector + Annotate Modal must have ZERO CJK!
+  root.querySelector('[data-atlas-mode="arch"]').click();
+  root.querySelector('[data-atlas-module="api"]').click();
+  assertNoCjk("4D Overview + Module Inspector");
+  root.querySelector('[data-atlas-ai-prompt-btn="4d"]').click();
+  assertNoCjk("4D Annotate Modal");
+  root.querySelector('[data-atlas-annotate-modal="1"]').click();
+
+  // 4. 3D Submodule + Hub Bus + Exterior Portals must have ZERO CJK!
+  root.querySelector('[data-atlas-drill-mod="api"]').click();
+  root.querySelector('[data-atlas-submodule="api::orders"]').click();
+  assertNoCjk("3D Container + Submodule Inspector");
+
+  // 5. 2D Code Layer + File Inspector must have ZERO CJK!
+  root.querySelector('[data-atlas-drill-sub="api::orders"]').click();
+  root.querySelector('[data-atlas-file="api/orders.py"]').click();
+  assertNoCjk("2D Code Layer + File Inspector");
+
+  // 6. 1D Function Layer + Symbol Inspector + Expanded Traceback Ladder must have ZERO CJK!
+  viewer.focusFile("api/orders.py");
+  await new Promise(r => setTimeout(r, 10));
+  root.querySelector('[data-atlas-symbol="api/orders.py#submit"]').click();
+  root.querySelector('[data-atlas-tb4d="ui"]').click();
+  assertNoCjk("1D Function Layer + Traceback Ladder");
+
+  // 7. Toggle back to Chinese cleanly restores Chinese labels!
+  localeBtn.click();
+  assert.equal(viewer.getLocale(), "zh");
+  assert.match(root.textContent, /改动流程/);
+  assert.match(root.textContent, /架构总览/);
+  viewer.destroy();
+
+  // 8. MCP App hostContext.locale="en-US" auto-switches UI & displayMode button, and manual click pins against host updates!
+  const appRoot = doc.createElement("div");
+  const listeners = [];
+  const fakeParent = {
+    postMessage(msg) {
+      if (msg.method === "ui/initialize") {
+        queueMicrotask(() => dispatch({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: "2026-01-26",
+            hostContext: { locale: "en-US", displayMode: "inline", availableDisplayModes: ["inline", "fullscreen"] },
+            hostCapabilities: {},
+          },
+        }));
+      }
+    },
+  };
+  const dispatch = data => { for (const fn of [...listeners]) fn({ source: fakeParent, data }); };
+  globalThis.window = {
+    parent: fakeParent,
+    addEventListener: (t, fn) => { if (t === "message") listeners.push(fn); },
+    removeEventListener: (t, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+  };
+  globalThis.document = doc;
+  const appViewer = mountAtlasMcpApp(appRoot, { mountViewer: mountAtlasViewer });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(appViewer.getLocale(), "en");
+  assert.equal(appRoot.querySelector('[data-atlas-display-mode="1"]').textContent, "Fullscreen");
+
+  // User clicks 中 -> switches to Chinese & pins so later host locale notification cannot overwrite it!
+  appRoot.querySelector('[data-atlas-locale-toggle="1"]').click();
+  assert.equal(appViewer.getLocale(), "zh");
+  assert.equal(appRoot.querySelector('[data-atlas-display-mode="1"]').textContent, "全屏");
+  dispatch({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en-US" } });
+  assert.equal(appViewer.getLocale(), "zh");
+  appViewer.destroy();
 });

@@ -152,6 +152,8 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   onFocusApplied?: (serial: number) => void;
 }) {
   const { locale, t } = useUiLanguage();
+  const language = useRef({ locale, t });
+  language.current = { locale, t };
   const { conversationId, resourceId, scopeRevision } = owner;
   const ownerKey = JSON.stringify([conversationId, resourceId, scopeRevision]);
   const host = useRef<HTMLDivElement>(null);
@@ -207,11 +209,11 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       const operation = signal ? AbortSignal.any([mounted.signal, signal]) : mounted.signal;
       const active = binding.current;
       if (!active) {
-        throw Error(t(sharedProject.current ? "已打开共享图谱，正在核对当前检出目录…" : "图谱范围已变化，请重新读取。"));
+        throw Error(language.current.t(sharedProject.current ? "已打开共享图谱，正在核对当前检出目录…" : "图谱范围已变化，请重新读取。"));
       }
       const result = await read(active, operation);
       operation.throwIfAborted();
-      if (binding.current !== active) throw Error(t("图谱范围已变化，请重新读取。"));
+      if (binding.current !== active) throw Error(language.current.t("图谱范围已变化，请重新读取。"));
       return result;
     }
 
@@ -219,7 +221,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       readGraphPart(signal, (active, operation) => loadAtlasSection<T>(owner, { section, ...active, ...query }, operation));
 
     const instance = mountAtlasViewer({
-      root, css: viewerCSS, hostTheme: appTheme(), hostLocale: locale,
+      root, css: viewerCSS, theme: appTheme(), locale: language.current.locale,
       onRefresh: () => {
         setRefresh(value => value + 1);
         void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
@@ -263,16 +265,15 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       loadSymbolDiff: (symbolId, signal) => loadSection<AtlasDiff>("symbolDiff", signal, { symbolId }),
       loadSource: (symbolId, signal) => readGraphPart(signal,
         (active, operation) => readSource(owner, active, symbolId, operation)),
-      onOpenSource: (symbolId, displayed, signal) => readGraphPart(signal, async (active, operation) => {
+      onOpenExternalSource: (symbolId, displayed, signal) => readGraphPart(signal, async (active, operation) => {
         const checked = await readSource(owner, active, symbolId, operation);
         if (binding.current !== active || checked.historical || displayed.historical ||
             checked.path !== displayed.path || checked.startLine !== displayed.startLine ||
             checked.sha256 !== displayed.sha256) {
-          throw Error(t("源码定位已变化，请重新读取图谱。"));
+          throw Error(language.current.t("源码定位已变化，请重新读取图谱。"));
         }
         openFile.current({ ...owner, path: checked.path, line: checked.startLine, revision: checked.sha256 });
       }),
-      sourceLabels: { open: t("在工作间打开源码"), historical: t("保留源码 · 只读") },
     });
     viewer.current = instance;
     const theme = new MutationObserver(() => instance.setTheme?.(appTheme(), { fromHost: true }));
@@ -286,7 +287,11 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       viewer.current = undefined;
       instance.destroy();
     };
-  }, [conversationId, resourceId, scopeRevision, ownerKey, queryClient, locale, t]);
+  }, [conversationId, resourceId, scopeRevision, ownerKey, queryClient]);
+
+  useLayoutEffect(() => {
+    viewer.current?.setLocale?.(locale, { fromHost: true });
+  }, [locale]);
 
   useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
@@ -298,7 +303,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     const request = new AbortController();
     setGraphBinding(undefined);
     instance.setBusy(true);
-    instance.setStatus(t("正在读取图谱…"));
+    instance.setStatus(language.current.t("正在读取图谱…"));
     const owner = { conversationId, resourceId, scopeRevision };
     const loadGraph = async () => {
       if (canOpenSaved.current && scope === "working") {
@@ -310,7 +315,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
             request.signal.throwIfAborted();
             sharedProject.current = shared;
             instance.setGraph({ ...saved, runId: conversationId, activeScope: "working" });
-            instance.setStatus(t("已打开共享图谱，正在核对当前检出目录…"));
+            instance.setStatus(language.current.t("已打开共享图谱，正在核对当前检出目录…"));
             instance.setBusy(false);
           }
         } catch (error) {
@@ -324,7 +329,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       .then(graph => {
         if (request.signal.aborted) return;
         if (graph.runId !== conversationId || graph.activeScope !== scope || !sha256.test(graph.revision)) {
-          throw new APIError(409, "atlas_changed", t("图谱范围已变化，请重新读取。"));
+          throw new APIError(409, "atlas_changed", language.current.t("图谱范围已变化，请重新读取。"));
         }
         const active = { scope, revision: graph.revision };
         binding.current = active;
@@ -342,7 +347,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       })
       .finally(() => { if (!request.signal.aborted) instance.setBusy(false); });
     return () => request.abort();
-  }, [conversationId, resourceId, scopeRevision, fileRevision, refresh, scope, t]);
+  }, [conversationId, resourceId, scopeRevision, fileRevision, refresh, scope]);
 
   useEffect(() => {
     if (!graphBinding || !viewer.current || !focusRequest?.path) return;

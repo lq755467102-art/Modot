@@ -8,24 +8,17 @@ import os
 from pathlib import Path
 import stat
 
-from .contracts import ContractError, validate_boundary_config
-
 
 CONFIG_NAME = "atlas.boundaries.json"
-DEFAULT_RULES = {
-    "sensitive_direct_dependency": "新增对敏感凭据或登录态代码的直连",
-    "readonly_side_effect": "只读业务步骤存在写入或对外调用",
-    "orphan_export": "新增导出未发现接入",
-    "unwired_step": "业务步骤缺少对应代码接线",
-    "stale_verification": "核验后锚定代码或下游依赖发生变化",
-}
+_TOP_KEYS = frozenset({"modules", "allow", "deny", "sensitive"})
 _IGNORED = frozenset({
-    ".git", ".hg", ".svn", "node_modules", "dist", "__pycache__",
+    ".git", ".hg", ".svn", "node_modules", "dist", "__pycache__", "vendor",
     "credentials", "secrets", "api-token", "api_token", "id_rsa", "id_dsa",
     "id_ecdsa", "id_ed25519", "credentials.json", "secrets.json", "token.json",
     "private-key.json", ".netrc", "_netrc", ".git-credentials", ".npmrc",
     ".pypirc", ".dockercfg", ".dockerconfigjson",
 })
+_MINIFIED_BUNDLE_SUFFIXES = (".min.js", ".min.mjs", ".min.cjs", ".bundle.js", ".bundle.mjs", ".bundle.cjs")
 _PRIVATE_SUFFIXES = frozenset({".pem", ".key", ".pfx", ".p12", ".ppk", ".jks", ".kdbx"})
 _CREDENTIAL_DATA = frozenset({".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".txt", ".xml", ".properties"})
 _CREDENTIAL_STEMS = frozenset({"credential", "credentials", "secret", "secrets", "private-key", "private_key"})
@@ -57,7 +50,7 @@ def is_excluded(relative):
         name = part.casefold()
         suffix = Path(name).suffix
         stem = name.removesuffix(suffix)
-        if name in _IGNORED or name.startswith(".env") or suffix in _PRIVATE_SUFFIXES:
+        if name in _IGNORED or name.startswith(".env") or suffix in _PRIVATE_SUFFIXES or name.endswith(_MINIFIED_BUNDLE_SUFFIXES):
             return True
         if suffix in _CREDENTIAL_DATA and (
             stem.split(".", 1)[0] in _CREDENTIAL_STEMS
@@ -165,6 +158,27 @@ def _invalid_json_number(value):
     raise BoundaryError(f"Non-JSON number in {CONFIG_NAME}: {value}")
 
 
+def _nonempty_str(value, label):
+    if not isinstance(value, str) or not value.strip():
+        raise BoundaryError(f"{CONFIG_NAME}: {label} must be a non-empty string.")
+    return value.strip()
+
+
+def _unique_paths(values, label):
+    if not isinstance(values, list) or not values:
+        raise BoundaryError(f"{CONFIG_NAME}: {label} must be a non-empty list of paths.")
+    cleaned = []
+    seen = set()
+    for item in values:
+        if not isinstance(item, str) or not item:
+            raise BoundaryError(f"{CONFIG_NAME}: {label} entries must be non-empty strings.")
+        if item in seen:
+            raise BoundaryError(f"{CONFIG_NAME}: duplicate path in {label}: {item}")
+        seen.add(item)
+        cleaned.append(item)
+    return cleaned
+
+
 def load_boundaries(root, *, byte_limit=None):
     """Load explicit configuration. Only an absent file selects the defaults."""
     root = project_root(root)
@@ -187,16 +201,23 @@ def load_boundaries(root, *, byte_limit=None):
 def parse_boundaries(raw, *, root=None, links=()):
     """Validate explicit configuration from disk, a Git tree, or snapshot bytes."""
     if raw is None:
-        return {"modules": {}, "allow": None, "deny": [], "sensitive": []}
+        return {"modules": {}, "descriptions": {}, "allow": None, "deny": [], "sensitive": []}
     try:
         value = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_object,
             parse_constant=_invalid_json_number,
         )
-        validate_boundary_config(value)
-    except (UnicodeError, json.JSONDecodeError, ContractError) as error:
+    except (UnicodeError, json.JSONDecodeError) as error:
         raise BoundaryError(f"{CONFIG_NAME}: {error}") from error
+
+    if not isinstance(value, dict):
+        raise BoundaryError(f"{CONFIG_NAME}: root must be a JSON object.")
+    unknown = set(value) - _TOP_KEYS
+    if unknown:
+        raise BoundaryError(f"{CONFIG_NAME}: unrecognized keys: {', '.join(sorted(unknown))}")
+    if "modules" not in value or not isinstance(value["modules"], dict):
+        raise BoundaryError(f"{CONFIG_NAME}: 'modules' object is required.")
 
     def verify(path):
         project_path_parts(path)
@@ -205,25 +226,79 @@ def parse_boundaries(raw, *, root=None, links=()):
         if any(path_matches(path, link) for link in links):
             raise BoundaryError(f"{CONFIG_NAME}: linked path is excluded: {path}")
 
-    rules = {"allow": None, "deny": [], "sensitive": [], **value}
-    modules = rules["modules"]
+    modules = {}
+    descriptions = {}
     owners = {}
-    for name, prefixes in modules.items():
+    for name, entry in value["modules"].items():
+        if not isinstance(name, str) or not name:
+            raise BoundaryError(f"{CONFIG_NAME}: module names must be non-empty strings.")
+        if isinstance(entry, list):
+            prefixes = _unique_paths(entry, f"modules.{name}")
+        elif isinstance(entry, dict):
+            extra = set(entry) - {"paths", "description"}
+            if extra or "paths" not in entry:
+                raise BoundaryError(f"{CONFIG_NAME}: modules.{name} allows only 'paths' and optional 'description'.")
+            prefixes = _unique_paths(entry["paths"], f"modules.{name}.paths")
+            if "description" in entry:
+                descriptions[name] = _nonempty_str(entry["description"], f"modules.{name}.description")[:160]
+        else:
+            raise BoundaryError(f"{CONFIG_NAME}: modules.{name} must be a path list or module object.")
         for path in prefixes:
             verify(path)
             key = os.path.normcase(path)
             if key in owners and owners[key] != name:
                 raise BoundaryError(f"{CONFIG_NAME}: ambiguous module prefix: {path}")
             owners[key] = name
-    for rule in (*(rules["allow"] or ()), *rules["deny"]):
-        if rule["from"] not in modules or ("to" in rule and rule["to"] not in modules):
-            raise BoundaryError(f"{CONFIG_NAME}: unknown module in dependency rule.")
-        if "toPath" in rule:
-            verify(rule["toPath"])
-    for rule in rules["sensitive"]:
-        for path in rule["paths"]:
-            verify(path)
-    return rules
+        modules[name] = prefixes
+
+    allow = None
+    if "allow" in value:
+        if not isinstance(value["allow"], list):
+            raise BoundaryError(f"{CONFIG_NAME}: 'allow' must be a list.")
+        allow = []
+        for idx, rule in enumerate(value["allow"]):
+            if not isinstance(rule, dict) or set(rule) != {"from", "to"}:
+                raise BoundaryError(f"{CONFIG_NAME}: allow[{idx}] must have only 'from' and 'to'.")
+            src = _nonempty_str(rule["from"], f"allow[{idx}].from")
+            dst = _nonempty_str(rule["to"], f"allow[{idx}].to")
+            if src not in modules or dst not in modules:
+                raise BoundaryError(f"{CONFIG_NAME}: unknown module in dependency rule.")
+            allow.append({"from": src, "to": dst})
+
+    deny = []
+    if "deny" in value:
+        if not isinstance(value["deny"], list):
+            raise BoundaryError(f"{CONFIG_NAME}: 'deny' must be a list.")
+        for idx, rule in enumerate(value["deny"]):
+            if not isinstance(rule, dict) or set(rule) not in ({"from", "to"}, {"from", "toPath"}):
+                raise BoundaryError(f"{CONFIG_NAME}: deny[{idx}] must specify 'from' and either 'to' or 'toPath'.")
+            src = _nonempty_str(rule["from"], f"deny[{idx}].from")
+            if src not in modules:
+                raise BoundaryError(f"{CONFIG_NAME}: unknown module in dependency rule.")
+            if "to" in rule:
+                dst = _nonempty_str(rule["to"], f"deny[{idx}].to")
+                if dst not in modules:
+                    raise BoundaryError(f"{CONFIG_NAME}: unknown module in dependency rule.")
+                deny.append({"from": src, "to": dst})
+            else:
+                to_path = _nonempty_str(rule["toPath"], f"deny[{idx}].toPath")
+                verify(to_path)
+                deny.append({"from": src, "toPath": to_path})
+
+    sensitive = []
+    if "sensitive" in value:
+        if not isinstance(value["sensitive"], list):
+            raise BoundaryError(f"{CONFIG_NAME}: 'sensitive' must be a list.")
+        for idx, rule in enumerate(value["sensitive"]):
+            if not isinstance(rule, dict) or set(rule) != {"label", "paths"}:
+                raise BoundaryError(f"{CONFIG_NAME}: sensitive[{idx}] must have only 'label' and 'paths'.")
+            label = _nonempty_str(rule["label"], f"sensitive[{idx}].label")
+            paths = _unique_paths(rule["paths"], f"sensitive[{idx}].paths")
+            for path in paths:
+                verify(path)
+            sensitive.append({"label": label, "paths": paths})
+
+    return {"modules": modules, "descriptions": descriptions, "allow": allow, "deny": deny, "sensitive": sensitive}
 
 
 def path_matches(path, prefix):
@@ -242,3 +317,7 @@ def module_for(rules, path):
         if path_matches(path, prefix)
     ]
     return min(matches, key=lambda match: (-match[0], match[1]))[1] if matches else None
+
+
+def module_description(rules, name):
+    return rules.get("descriptions", {}).get(name)

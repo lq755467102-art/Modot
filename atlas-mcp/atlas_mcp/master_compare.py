@@ -5,9 +5,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from atlas_preview_core.boundaries import checked_path, is_excluded, open_source, project_root
-from atlas_preview_core.engine import _source_text, source_digest
-from atlas_preview_core.git_compare import local_master_revision, unified_source_diff
+from atlas_core.boundaries import checked_path, is_excluded, open_source, project_root
+from atlas_core.engine import _source_text, source_digest
+from atlas_core.git_compare import local_master_revision, unified_source_diff
 
 from .git_cli import run_git
 

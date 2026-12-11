@@ -8,12 +8,11 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-# Modot ships the same graph engine for the native canvas and the standalone app.
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "atlas-core"))
 
-from atlas_preview_core.engine import AtlasEngine, ScanLimits
-from atlas_preview_core.shared_projects import SharedProjects, shared_cache_root
-from atlas_preview_core.ts_extractor import TypeScriptExtractor
+from atlas_core.engine import AtlasEngine, ScanLimits
+from atlas_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_core.ts_extractor import TypeScriptExtractor
 
 from .antigravity_catalog import AntigravityCatalog
 from .app import AtlasApp

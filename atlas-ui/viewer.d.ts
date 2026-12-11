@@ -345,17 +345,18 @@ export type AtlasAnnotationTarget =
   | { scope: "layer"; layer: AtlasAnnotationLayer }
   | { scope: "node"; layer: AtlasAnnotationLayer; targetId: string };
 
+export type AtlasLocale = "zh" | "en";
+
 export interface AtlasViewerOptions {
   root: HTMLElement | ShadowRoot;
   css?: string;
-  hostTheme?: "dark" | "light";
-  hostLocale?: "zh-CN" | "en";
+  theme?: "dark" | "light";
+  locale?: AtlasLocale | string;
   loadSymbols?: (signal: AbortSignal) => Promise<AtlasSymbolsPayload>;
   loadFileSymbols?: (path: string, signal: AbortSignal) => Promise<AtlasSymbolsPayload & { path?: string; peerNodes?: AtlasSymbolNode[] }>;
   searchGraph?: (query: string, filter: "all" | "changed" | "orphan", signal: AbortSignal) => Promise<{ results: Array<{ kind: string; tag: string; id: string; name: string; sub?: string; path?: string; moduleId?: string; submoduleId?: string }>; totalMatched: number }>;
   loadSource?: (symbolId: string, signal: AbortSignal) => Promise<AtlasViewerSource>;
-  onOpenSource?: (symbolId: string, source: AtlasViewerSource, signal: AbortSignal) => Promise<void>;
-  sourceLabels?: { open: string; historical: string };
+  onOpenExternalSource?: (symbolId: string, source: AtlasViewerSource, signal: AbortSignal) => Promise<void>;
   loadDiff?: (path: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   loadSymbolDiff?: (symbolId: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   onSelectScope?: (scope: string) => void | Promise<void>;
@@ -363,6 +364,7 @@ export interface AtlasViewerOptions {
   onRefresh?: () => void | Promise<void>;
   onAnnotate?: (target: AtlasAnnotationTarget) => Promise<{ ok: boolean; error?: string }>;
   onDispatchAgent?: (prompt: string, opts?: { target?: "current" | "new" }) => Promise<{ ok: boolean; unsupported?: boolean; conversationId?: string; error?: string }>;
+  onLocaleChange?: (locale: AtlasLocale) => void;
 }
 
 export interface AtlasUpdateNotice {
@@ -377,7 +379,9 @@ export interface AtlasViewerController {
   setStatus(text: string, tone?: "info" | "warn" | "error"): void;
   setProgress?(progress: AtlasProgress | null): void;
   setUpdateNotice?(notice: AtlasUpdateNotice | null): void;
-  setTheme?(theme: "dark" | "light", options?: { fromHost?: boolean }): void;
+  setTheme?(theme: "dark" | "light", opts?: { fromHost?: boolean }): void;
+  setLocale?(locale: AtlasLocale | string, opts?: { fromHost?: boolean }): void;
+  getLocale?(): AtlasLocale;
   setBusy(busy: boolean): void;
   setHostCapabilities?(caps: { canDispatchAgent?: boolean; canDispatchBackground?: boolean }): void;
   setDisplayModeAction(spec: { label: string; onClick: () => void } | null): void;
@@ -385,4 +389,5 @@ export interface AtlasViewerController {
   destroy(): void;
 }
 
+export function normalizeAtlasLocale(raw?: string): AtlasLocale;
 export function mountAtlasViewer(options: AtlasViewerOptions): AtlasViewerController;

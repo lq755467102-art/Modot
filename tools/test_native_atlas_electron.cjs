@@ -367,7 +367,25 @@ async function run() {
       await driver.page.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-color-scheme",value:alternateTheme}]});
       await expect("document.documentElement.dataset.theme===" + q(alternateTheme) +
         " && " + shell + "?.dataset.theme===" + q(alternateTheme), "Follow the alternate application theme");
+      await click(atlas("[data-atlas-theme-toggle]"), "Pin the Atlas theme");
+      await expect("document.documentElement.dataset.theme===" + q(alternateTheme) +
+        " && " + shell + "?.dataset.theme===" + q(initialTheme), "Keep the manually chosen theme inside Atlas");
+      await driver.page.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-color-scheme",value:initialTheme}]});
+      await expect("document.documentElement.dataset.theme===" + q(initialTheme), "Apply the first theme to Modot");
+      await driver.page.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-color-scheme",value:alternateTheme}]});
+      await expect("document.documentElement.dataset.theme===" + q(alternateTheme) +
+        " && " + shell + "?.dataset.theme===" + q(initialTheme), "Keep the pin when the host theme changes");
       await driver.page.call("Emulation.setEmulatedMedia", {features:[]});
+
+      await js("window.workbench.displayLanguage('en').then(() => window.dispatchEvent(new Event('languagechange')))");
+      await expect("document.documentElement.lang==='en' && " + shell + "?.dataset.locale==='en'",
+        "Follow the application language without remounting");
+      await click(atlas("[data-atlas-locale-toggle]"), "Pin Chinese inside Atlas");
+      await expect("document.documentElement.lang==='en' && " + shell + "?.dataset.locale==='zh'",
+        "Keep the canvas language separate from the application");
+      await js("window.workbench.displayLanguage('zh-CN').then(() => window.dispatchEvent(new Event('languagechange')))");
+      await expect("document.documentElement.lang==='zh-CN'", "Restore the desktop language");
+
       await click(atlas("[data-atlas-scope-btn]"), "Open the Atlas scope menu");
       await click(atlas('[data-atlas-scope-option="master"]'), "Compare the actual checkout against master");
       await expect(atlas(".av-scope-label") + "?.textContent.toLowerCase().includes('master')", "Load the master view");
@@ -378,7 +396,7 @@ async function run() {
       await click(atlas("[data-atlas-scope-btn]"), "Return to the scope menu");
       await click(atlas('[data-atlas-scope-option="working"]'), "Return to the working tree");
       await expect(atlas(".av-scope-label") + "?.textContent.includes('工作区')", "Restore the working view");
-      return {themes:["light","dark"], compared:"master"};
+      return {themes:["light","dark"], locales:["zh","en"], compared:"master"};
     });
 
     await check("Folders without Git and folders without supported sources return the right overview", async () => {

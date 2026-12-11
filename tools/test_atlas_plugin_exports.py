@@ -60,8 +60,17 @@ class AtlasPluginExportTests(unittest.TestCase):
 
         codex = stage("codex", "--project", str(project)) / "plugins" / "modot-atlas"
         agy = stage("antigravity")
-        self.assertTrue((agy / "source" / "atlas_preview_core" / "shared_projects.py").is_file())
-        self.assertFalse((agy / "source" / "atlas-core").exists())
+        bundled_core = agy / "source" / "atlas-core" / "atlas_core"
+        self.assertEqual(
+            (ROOT / "atlas-core" / "atlas_core" / "shared_projects.py").read_bytes(),
+            (bundled_core / "shared_projects.py").read_bytes(),
+        )
+        codex_manifest = json.loads(
+            (codex / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"),
+        )
+        agy_manifest = json.loads((agy / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(("modot-atlas", "0.3.1"), (codex_manifest["name"], codex_manifest["version"]))
+        self.assertEqual(("modot-atlas-graph", "0.3.1"), (agy_manifest["name"], agy_manifest["version"]))
         opened, note = run_tools(
             codex / ".mcp.json", "modot_atlas_app",
             ("atlas_show_graph", {}),

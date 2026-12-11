@@ -3,12 +3,13 @@
 import unittest
 from unittest.mock import patch
 
-from atlas_preview_core.annotations import AnnotationStore
 from loop import atlas_annotations as annotations, atlas_sidecar, native_atlas, native_atlas_preview, projects
 from loop import workbench as W
 from loop.tools import Registry, reset_call, set_call
 from tools import test_agent_code as fixtures
 from tools.test_conversations import ConversationFixture
+
+from atlas_core.annotations import AnnotationStore
 
 
 class NativeAtlasAnnotationTests(ConversationFixture, unittest.TestCase):

@@ -11,9 +11,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from atlas_preview_core.engine import ATLAS_GRAPH_VERSION
-from atlas_preview_core.shared_projects import SharedProjects
 from loop import native_atlas, native_atlas_preview as preview, workbench, workbench_protocol
+
+from atlas_core.engine import ATLAS_GRAPH_VERSION
+from atlas_core.shared_projects import SharedProjects
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -292,7 +293,7 @@ class NativeAtlasComparisonTests(unittest.TestCase):
 
         with (
             patch("loop.projects.conversation", return_value={"id": _CONVERSATION}),
-            patch("atlas_preview_core.turns._now_iso", return_value="2026-12-10T00:00:00Z"),
+            patch("atlas_core.turns._now_iso", return_value="2026-12-10T00:00:00Z"),
         ):
             saved = atlas_annotations.pin_baseline(self.auth, "起点")
             self.assertTrue(saved["ok"])

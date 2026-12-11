@@ -8,13 +8,13 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "atlas-mcp")]
+sys.path.insert(0, str(ROOT / "atlas-core"))
 
-from atlas_preview_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
-from atlas_preview_core.clustering import _slug
-from atlas_preview_core.engine import AtlasEngine, ScanLimits
-from atlas_preview_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
-from atlas_preview_core.turns import TurnLedger
+from atlas_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
+from atlas_core.clustering import _slug
+from atlas_core.engine import AtlasEngine, ScanLimits
+from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
+from atlas_core.turns import TurnLedger
 
 
 def _write_files(root: Path, mapping: dict[str, str]):

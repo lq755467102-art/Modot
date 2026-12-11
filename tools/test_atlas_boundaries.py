@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
 from atlas_core.boundaries import (  # noqa: E402
-    BoundaryError, DEFAULT_RULES, checked_source, load_boundaries, module_for, open_source,
+    BoundaryError, checked_source, load_boundaries, module_description, module_for, open_source,
     project_root,
 )
 
@@ -24,8 +24,21 @@ class BoundaryTests(unittest.TestCase):
         self.config.write_text(value, encoding="utf-8")
 
     def test_missing_config_activates_defaults(self):
-        self.assertEqual(load_boundaries(self.root)["modules"], {})
-        self.assertEqual(len(DEFAULT_RULES), 5)
+        rules = load_boundaries(self.root)
+        self.assertEqual(rules["modules"], {})
+        self.assertEqual(rules["descriptions"], {})
+
+    def test_module_objects_support_optional_description(self):
+        self.config_text(json.dumps({
+            "modules": {
+                "core": {"paths": ["core"], "description": "核心图谱引擎"},
+                "ui": ["ui"],
+            },
+        }))
+        rules = load_boundaries(self.root)
+        self.assertEqual(module_for(rules, "core/engine.py"), "core")
+        self.assertEqual(module_description(rules, "core"), "核心图谱引擎")
+        self.assertIsNone(module_description(rules, "ui"))
 
     def test_declared_scope_supports_specific_prefix_and_dependency_rules(self):
         self.config_text(json.dumps({

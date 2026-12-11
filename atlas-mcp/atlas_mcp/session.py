@@ -13,12 +13,12 @@ from threading import Lock, RLock
 from time import monotonic
 from uuid import uuid4
 
-from atlas_preview_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
-from atlas_preview_core.boundaries import BoundaryError, is_excluded, is_link, open_source, project_root
-from atlas_preview_core.engine import Snapshot, _source_text, cache_directory, source_digest
-from atlas_preview_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
-from atlas_preview_core.ts_extractor import TypeScriptExtractionError
-from atlas_preview_core.turns import TurnLedger, baseline_is_current, merge_turn_bundle
+from atlas_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
+from atlas_core.boundaries import BoundaryError, is_excluded, is_link, open_source, project_root
+from atlas_core.engine import Snapshot, _source_text, cache_directory, source_digest
+from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
+from atlas_core.ts_extractor import TypeScriptExtractionError
+from atlas_core.turns import TurnLedger, baseline_is_current, merge_turn_bundle
 
 from . import ServiceError
 from .antigravity_hook import persist_worktree_binding

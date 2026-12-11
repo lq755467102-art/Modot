@@ -9,9 +9,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "atlas-mcp")]
+sys.path[:0] = [str(ROOT / "atlas-core"), str(ROOT / "atlas-mcp")]
 
-from atlas_preview_core.engine import AtlasEngine, ScanLimits
+from atlas_core.engine import AtlasEngine, ScanLimits
 from atlas_mcp.master_compare import comparison_diff, comparison_rows, master_snapshot
 
 

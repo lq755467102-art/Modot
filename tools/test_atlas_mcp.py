@@ -15,9 +15,9 @@ from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "atlas-mcp")]
+sys.path[:0] = [str(ROOT / "atlas-core"), str(ROOT / "atlas-mcp")]
 
-from atlas_preview_core.engine import AtlasEngine, ScanLimits
+from atlas_core.engine import AtlasEngine, ScanLimits
 from atlas_mcp.antigravity_hook import bind, handle_event
 from atlas_mcp.app import AtlasApp, GRAPH_URI, PICKER_URI
 from atlas_mcp.codex_catalog import CodexCatalog

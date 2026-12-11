@@ -1,71 +1,77 @@
-/* Modot Atlas v0.3.1 — Left-to-Right Spatial Schematic Canvas, Fractal Outward Containers & 1D Traceback (Zero innerHTML) */
+/* Modot Atlas v0.4.5 — Bilingual (ZH/EN) Dual-Theme Spatial Schematic Canvas & 1D Traceback (Zero innerHTML) */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+export function normalizeAtlasLocale(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "zh";
+  if (s === "en" || s.startsWith("en-") || s.startsWith("en_")) return "en";
+  if (s === "zh" || s.startsWith("zh-") || s.startsWith("zh_")) return "zh";
+  return "en";
+}
+
 const KIND_LABELS = {
-  behavior: "业务变化",
-  fix: "问题修复",
-  architecture: "架构演进",
+  zh: { behavior: "业务变化", fix: "问题修复", architecture: "架构演进" },
+  en: { behavior: "Behavior", fix: "Bug Fix", architecture: "Architecture" },
 };
 
 const SCALE_LABELS = {
-  local: "版内变更",
-  cross_module: "多板块变更",
-  architectural: "架构变更",
+  zh: { local: "版内变更", cross_module: "多板块变更", architectural: "架构变更" },
+  en: { local: "Local", cross_module: "Cross-module", architectural: "Architectural" },
 };
 
 const LINK_LABELS = {
-  direct: "实测调用",
-  indirect: "文件依赖",
-  semantic: "逻辑衔接",
+  zh: { start: "起点", direct: "实测调用", indirect: "文件依赖", semantic: "逻辑衔接" },
+  en: { start: "Start", direct: "Direct call", indirect: "File import", semantic: "Semantic link" },
 };
 
 const LAYER_TITLES = {
-  "4d": "功能层",
-  "3d": "结构层",
-  "2d": "代码层",
-  "1d": "函数层",
+  zh: { "4d": "功能层", "3d": "结构层", "2d": "代码层", "1d": "函数层" },
+  en: { "4d": "Functional (4D)", "3d": "Structural (3D)", "2d": "Code (2D)", "1d": "Function (1D)" },
 };
 
-const ENGLISH_LAYER_TITLES = {
-  "4d": "functional layer",
-  "3d": "structural layer",
-  "2d": "code layer",
-  "1d": "function layer",
+const LAYER_TAG_SHORT = {
+  zh: { "4d": "功能", "3d": "结构", "2d": "代码", "1d": "函数" },
+  en: { "4d": "4D", "3d": "3D", "2d": "2D", "1d": "1D" },
 };
 
-const SYM_KIND_ZH = {
-  function: "函数",
-  method: "方法",
-  class: "类",
-  variable: "变量",
-  constant: "常量",
-  component: "组件",
-  interface: "接口",
-  type: "类型",
-  enum: "枚举",
+const SYM_KIND_I18N = {
+  zh: {
+    function: "函数", method: "方法", class: "类", variable: "变量",
+    constant: "常量", component: "组件", interface: "接口", type: "类型", enum: "枚举",
+  },
+  en: {
+    function: "function", method: "method", class: "class", variable: "variable",
+    constant: "constant", component: "component", interface: "interface", type: "type", enum: "enum",
+  },
 };
 
-const EP_KIND_ZH = {
-  http: "接口入口",
-  cli: "命令入口",
-  mcp: "MCP 工具",
-  ui: "界面入口",
-  script: "脚本入口",
-  ipc: "进程通信",
-  rpc: "远程调用",
-  event: "事件入口",
+const EP_KIND_I18N = {
+  zh: { http: "接口入口", cli: "命令入口", mcp: "MCP 工具", ui: "界面入口", script: "脚本入口", ipc: "进程通信", rpc: "远程调用", event: "事件入口" },
+  en: { http: "HTTP", cli: "CLI", mcp: "MCP tool", ui: "UI", script: "Script", ipc: "IPC", rpc: "RPC", event: "Event" },
 };
 
-const EFFECT_ZH = {
-  file_read: "读文件",
-  file_write: "写文件",
-  network: "网络通信",
-  subprocess: "调用子进程",
-  env: "读环境变量",
-  db: "数据库操作",
-  fs: "文件操作",
-  shell: "执行命令",
+const EFFECT_I18N = {
+  zh: { file_read: "读文件", file_write: "写文件", network: "网络通信", subprocess: "调用子进程", env: "读环境变量", db: "数据库操作", fs: "文件操作", shell: "执行命令" },
+  en: { file_read: "file read", file_write: "file write", network: "network", subprocess: "subprocess", env: "env vars", db: "database", fs: "filesystem", shell: "shell exec" },
+};
+
+const PROGRESS_STAGE_EN = {
+  init: "Preparing project worktree scan…",
+  git: "Checking working tree changes…",
+  scan: "Scanning worktree source files…",
+  parse: "Extracting Python / TS symbols & call graph…",
+  baseline: "Comparing against Git baseline…",
+  graph: "Building 4-layer graph & change flows…",
+  done: "Scan complete",
+};
+
+const STEP_NOTE_EN = {
+  "新增符号": "Added symbol",
+  "逻辑改动": "Logic modified",
+  "上游入口": "Upstream entry",
+  "下游落点": "Downstream sink",
+  "文件内容改动": "File modified",
 };
 
 function shortPill(text, maxLen = 12) {
@@ -74,39 +80,195 @@ function shortPill(text, maxLen = 12) {
   return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + "…";
 }
 
-function symKindLabel(kind) {
-  return SYM_KIND_ZH[kind] || kind || "符号";
+function symKindLabel(kind, locale = "zh") {
+  const map = SYM_KIND_I18N[locale] || SYM_KIND_I18N.zh;
+  return map[kind] || kind || (locale === "en" ? "symbol" : "符号");
 }
 
-function describe1DSymbol(sym, extInCount, extOutCount, intOutCount) {
+function localizeKind(kind, locale = "zh") {
+  return (KIND_LABELS[locale] || KIND_LABELS.zh)[kind] || kind || "";
+}
+
+function localizeScale(scale, fallback, locale = "zh") {
+  const map = SCALE_LABELS[locale] || SCALE_LABELS.zh;
+  if (map[scale]) return map[scale];
+  if (locale === "en") return map.local;
+  return fallback || map.local;
+}
+
+function localizeLink(link, locale = "zh") {
+  const map = LINK_LABELS[locale] || LINK_LABELS.zh;
+  return map[link] || (locale === "en" ? "Flow" : "流转");
+}
+
+function localizeLayer(dim, locale = "zh") {
+  return (LAYER_TITLES[locale] || LAYER_TITLES.zh)[dim] || dim;
+}
+
+function localizeLayerShort(dim, locale = "zh") {
+  return (LAYER_TAG_SHORT[locale] || LAYER_TAG_SHORT.zh)[dim] || dim;
+}
+
+function describe1DSymbol(sym, extInCount, extOutCount, intOutCount, locale = "zh") {
   if (sym.summary) return sym.summary;
   if (sym.doc) return sym.doc;
+  const en = locale === "en";
+  const epMap = EP_KIND_I18N[locale] || EP_KIND_I18N.zh;
+  const effMap = EFFECT_I18N[locale] || EFFECT_I18N.zh;
   const parts = [];
   if (sym.entrypoint) {
-    const epTag = EP_KIND_ZH[String(sym.entrypoint.kind || "").toLowerCase()] || String(sym.entrypoint.kind || "").toUpperCase();
+    const epTag = epMap[String(sym.entrypoint.kind || "").toLowerCase()] || String(sym.entrypoint.kind || "").toUpperCase();
     parts.push(`${epTag} ${sym.entrypoint.name || ""}`.trim());
   }
   if (sym.effects?.length) {
-    parts.push(`涉及${sym.effects.slice(0, 2).map(e => EFFECT_ZH[e] || e).join("、")}`);
+    const list = sym.effects.slice(0, 2).map(e => effMap[e] || e);
+    parts.push(en ? `Effects: ${list.join(", ")}` : `涉及${list.join("、")}`);
   }
-  if (extInCount > 0) parts.push(`被 ${extInCount} 处外部调用`);
-  if (extOutCount > 0) parts.push(`调外部 ${extOutCount} 处`);
-  if (intOutCount > 0 && parts.length < 2) parts.push(`调本文件 ${intOutCount} 处`);
+  if (extInCount > 0) parts.push(en ? `${extInCount} external caller${extInCount > 1 ? "s" : ""}` : `被 ${extInCount} 处外部调用`);
+  if (extOutCount > 0) parts.push(en ? `${extOutCount} external call${extOutCount > 1 ? "s" : ""}` : `调外部 ${extOutCount} 处`);
+  if (intOutCount > 0 && parts.length < 2) parts.push(en ? `${intOutCount} local call${intOutCount > 1 ? "s" : ""}` : `调本文件 ${intOutCount} 处`);
   if (!parts.length) {
-    const kindText = sym.kind === "variable" ? "常量/变量" : symKindLabel(sym.kind);
+    const kindText = sym.kind === "variable" ? (en ? "variable" : "常量/变量") : symKindLabel(sym.kind, locale);
+    if (en) return sym.exported ? `Public ${kindText}` : `Internal ${kindText}`;
     return sym.exported ? `对外公开${kindText}` : `文件内部${kindText}`;
   }
   return parts.join(" · ");
 }
 
-function renderSourceBadge(doc, source, stale = false) {
+function describeModuleSummary(mod, locale = "zh") {
+  if (mod.change === "removed" && mod.annotationSource !== "ai") {
+    return locale === "en" ? "Retired / removed module" : (mod.summary || "本次已退役/移除板块");
+  }
+  if (locale !== "en") return mod.summary || mod.autoSummary || "";
+  if (mod.annotationSource === "ai" || mod.annotationSource === "doc" || mod.annotationSource === "config") {
+    return mod.summary || "";
+  }
+  const parts = [];
+  const caps = (mod.capabilities || []).filter(c => c && !/[\u4e00-\u9fff]/.test(c)).slice(0, 3);
+  if (caps.length) parts.push(`Includes ${caps.join(", ")}`);
+  const facts = (mod.facts || []).filter(f => f && !/[\u4e00-\u9fff]/.test(f)).slice(0, 3);
+  if (!parts.length && facts.length) parts.push(`Exports ${facts.join(", ")}`);
+  parts.push(`${mod.fileCount || 0} source file${mod.fileCount === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
+function describeSubmoduleSummary(sub, locale = "zh") {
+  if (locale !== "en") return sub.summary || sub.autoSummary || `${sub.fileCount} 个核心源码文件`;
+  if (sub.annotationSource === "ai" || sub.annotationSource === "doc" || sub.annotationSource === "config") {
+    return sub.summary || "";
+  }
+  const parts = [];
+  const facts = (sub.facts || []).filter(f => f && !/[\u4e00-\u9fff]/.test(f)).slice(0, 3);
+  if (facts.length) parts.push(`Contains ${facts.join(", ")}`);
+  if (sub.externalIn?.length) parts.push(`Called by ${sub.externalIn[0].moduleId}`);
+  if (sub.externalOut?.length) parts.push(`Uses ${sub.externalOut[0].moduleId}`);
+  return parts.join(" · ") || `${sub.fileCount || 0} core source file${sub.fileCount === 1 ? "" : "s"}`;
+}
+
+function describeFileSummary(f, locale = "zh") {
+  if (locale !== "en") return f.summary || f.autoSummary || "";
+  if (f.annotationSource === "ai" || f.annotationSource === "doc" || f.annotationSource === "config") {
+    return f.summary || "";
+  }
+  const parts = [];
+  if (f.entrypoints?.length) parts.push(`Entry: ${f.entrypoints.slice(0, 2).join(", ")}`);
+  const facts = (f.facts || []).filter(x => x && !/[\u4e00-\u9fff]/.test(x)).slice(0, 3);
+  if (facts.length) parts.push(`Exports ${facts.join(", ")}`);
+  if (f.effects?.length) {
+    parts.push(`Effects: ${f.effects.slice(0, 2).map(e => EFFECT_I18N.en[e] || e).join(", ")}`);
+  }
+  if (!parts.length) {
+    const bits = [];
+    if (f.inCount) bits.push(`${f.inCount} incoming`);
+    if (f.outCount) bits.push(`imports ${f.outCount}`);
+    return bits.join(" · ") || "Standalone source file";
+  }
+  return parts.join(" · ");
+}
+
+function localizeFlowTitle(flow, locale = "zh") {
+  if (locale !== "en" || flow.source === "ai") return flow.title;
+  if (flow.title === "改动文件脉络") return "Changed File Trail";
+  const m = String(flow.title || "").match(/^(.+?)\s*变更链路$/);
+  if (m) return `${m[1]} change chain`;
+  return flow.title;
+}
+
+function localizeFlowTrigger(flow, locale = "zh") {
+  if (locale !== "en" || flow.source === "ai" || !flow.trigger) return flow.trigger;
+  const startMatch = String(flow.trigger).match(/^起点：(.+)$/);
+  if (startMatch) return `Start: ${startMatch[1]}`;
+  const cntMatch = String(flow.trigger).match(/^共\s*(\d+)\s*个文件变更$/);
+  if (cntMatch) return `${cntMatch[1]} file${cntMatch[1] === "1" ? "" : "s"} changed`;
+  return flow.trigger;
+}
+
+function localizeStepChangeNote(step, locale = "zh") {
+  if (locale !== "en" || !step?.changeNote) return step?.changeNote || "";
+  return STEP_NOTE_EN[step.changeNote] || step.changeNote;
+}
+
+function localizeRiskNote(risk, locale = "zh") {
+  if (locale !== "en" || risk.source === "ai") return risk.note;
+  const symName = risk.symbolId ? risk.symbolId.split("#").pop() : basename(risk.path || "");
+  if (risk.kind === "bypass") {
+    const callers = risk.callers || [];
+    const sample = callers.slice(0, 3).map(c => c.name || basename(c.path)).join(", ");
+    const extra = callers.length > 3 ? ` (+${callers.length - 3} more)` : "";
+    return `Modified ${symName}, while untouched caller${callers.length === 1 ? "" : "s"} (${sample}${extra}) still depend${callers.length === 1 ? "s" : ""} on it`;
+  }
+  if (risk.kind === "orphan") {
+    return `Newly exported symbol ${symName} has no static callers yet`;
+  }
+  if (risk.kind === "effect") {
+    const m = String(risk.note || "").match(/：(.+)$/);
+    return m ? `${symName} introduced sensitive side effects: ${m[1]}` : `${symName} introduced sensitive side effects`;
+  }
+  if (risk.kind === "boundary") {
+    if (risk.targetPath) return `New boundary/sensitive dependency: ${risk.path} -> ${risk.targetPath}`;
+    return `New boundary/sensitive dependency from ${risk.path}`;
+  }
+  return risk.note;
+}
+
+function localizeProgressLabel(progress, locale = "zh") {
+  if (!progress) return "";
+  if (locale !== "en") return progress.label || "正在加载图谱…";
+  if (progress.stage && PROGRESS_STAGE_EN[progress.stage]) return PROGRESS_STAGE_EN[progress.stage];
+  if (progress.label && !/[\u4e00-\u9fff]/.test(progress.label)) return progress.label;
+  return "Loading graph…";
+}
+
+function localizeProgressDetail(progress, locale = "zh") {
+  if (!progress?.detail) return locale === "en" ? "Analyzing repository structure…" : "正在分析项目代码结构，请稍候…";
+  if (locale === "en" && /[\u4e00-\u9fff]/.test(progress.detail)) return "";
+  return progress.detail;
+}
+
+function renderSourceBadge(doc, source, stale = false, locale = "zh") {
+  const en = locale === "en";
   if (source === "ai") {
-    return h(doc, "span", { class: stale ? "av-badge-stale" : "av-badge-ai", text: stale ? "AI 注释待更新" : "AI 语义标注" });
+    return h(doc, "span", {
+      class: stale ? "av-badge-stale" : "av-badge-ai",
+      text: stale ? (en ? "AI Note Stale" : "AI 注释待更新") : (en ? "AI Annotated" : "AI 语义标注"),
+    });
   }
   if (source === "doc" || source === "config") {
-    return h(doc, "span", { class: "av-badge-doc", title: "提取自源码文档注释或 README，可点击上方补全按钮生成中文语义摘要", text: "源自文档" });
+    return h(doc, "span", {
+      class: "av-badge-doc",
+      title: en
+        ? "Extracted from source docstrings or README. Click Annotate above for deeper semantic summaries."
+        : "提取自源码文档注释或 README，可点击上方补全按钮生成中文语义摘要",
+      text: en ? "From Docs" : "源自文档",
+    });
   }
-  return h(doc, "span", { class: "av-badge-facts", title: "由静态代码结构自动推导，可点「补全本层」或「全仓四层补全」生成深度解读", text: "静态摘要" });
+  return h(doc, "span", {
+    class: "av-badge-facts",
+    title: en
+      ? "Derived from static AST structure. Click Annotate Layer or Annotate All 4 Layers for richer notes."
+      : "由静态代码结构自动推导，可点「补全本层」或「全仓四层补全」生成深度解读",
+    text: en ? "Static Facts" : "静态摘要",
+  });
 }
 
 function h(doc, tag, attrs, ...children) {
@@ -156,10 +318,11 @@ function basename(path) {
   return idx >= 0 ? path.slice(idx + 1) : path;
 }
 
-function changeLabel(change) {
-  if (change === "added") return "新增";
-  if (change === "modified") return "改动";
-  if (change === "removed") return "已退役";
+function changeLabel(change, locale = "zh") {
+  const en = locale === "en";
+  if (change === "added") return en ? "Added" : "新增";
+  if (change === "modified") return en ? "Modified" : "改动";
+  if (change === "removed") return en ? "Retired" : "已退役";
   return "";
 }
 
@@ -202,22 +365,25 @@ function retainedScopeTitle(scope, locale) {
   return scope.label;
 }
 
-function scopeDisplayTitle(payload, locale) {
+function scopeDisplayTitle(payload, locale = "zh") {
+  const en = locale === "en";
   const scope = payload?.activeScope || payload?.timeline?.activeScope || "working";
   const tl = payload?.timeline;
-  const english = locale === "en";
-  if (scope === "master") return english ? "Compare with local master" : "对比本地 master";
+  if (scope === "master") return en ? "Compare local master" : "对比本地 master";
   if (scope === "baseline") {
     const cnt = payload?.overview?.impact?.changedFileCount ?? 0;
-    const bTitle = tl?.baseline?.title || "已封存基线";
-    if (english) return cnt > 0 ? `📌 ${bTitle} (+${cnt} changes)` : `📌 ${bTitle} (clean baseline)`;
-    return cnt > 0 ? `📌 ${bTitle} (+${cnt} 改动)` : `📌 ${bTitle} (干净起点)`;
+    const rawTitle = tl?.baseline?.title;
+    const bTitle = rawTitle && (!en || !/[\u4e00-\u9fff]/.test(rawTitle)) ? rawTitle : (en ? "Pinned Baseline" : "已封存基线");
+    return cnt > 0
+      ? (en ? `📌 ${bTitle} (+${cnt} changed)` : `📌 ${bTitle} (+${cnt} 改动)`)
+      : (en ? `📌 ${bTitle} (Clean)` : `📌 ${bTitle} (干净起点)`);
   }
-  if (scope === "unrecorded") return english ? "Unrecorded changes" : "未归档工作区改动";
+  if (scope === "unrecorded") return en ? "Unrecorded working edits" : "未归档工作区改动";
   if (scope === "working") {
     const cnt = payload?.overview?.impact?.changedFileCount ?? 0;
-    if (english) return cnt > 0 ? `Working tree changes (HEAD → current · ${cnt})` : "Working tree (no uncommitted changes)";
-    return cnt > 0 ? `工作区改动 (HEAD → 当前 · ${cnt})` : "工作区总览 (无未提交改动)";
+    return cnt > 0
+      ? (en ? `Working Tree (HEAD → Now · ${cnt})` : `工作区改动 (HEAD → 当前 · ${cnt})`)
+      : (en ? "Working Tree (Clean)" : "工作区总览 (无未提交改动)");
   }
   if (scope.startsWith("turn:") && tl?.batches) {
     const id = scope.slice(5);
@@ -229,7 +395,7 @@ function scopeDisplayTitle(payload, locale) {
   if (scope.startsWith("topic:") && tl?.batches) {
     const id = scope.slice(6);
     const batch = tl.batches.find(b => b.id === id);
-    if (batch) return `批次 · ${batch.title} (${batch.turnCount} 轮)`;
+    if (batch) return en ? `Batch · ${batch.title} (${batch.turnCount} turns)` : `批次 · ${batch.title} (${batch.turnCount} 轮)`;
   }
   const retained = tl?.retainedScopes?.find(item => item.id === scope);
   if (retained) return retainedScopeTitle(retained, locale);
@@ -477,14 +643,13 @@ export function mountAtlasViewer(options) {
   const {
     root,
     css,
-    hostTheme,
-    hostLocale,
+    theme,
+    locale,
     loadSymbols,
     loadFileSymbols,
     searchGraph,
     loadSource,
-    onOpenSource,
-    sourceLabels,
+    onOpenExternalSource,
     loadDiff,
     loadSymbolDiff,
     onSelectScope,
@@ -493,12 +658,17 @@ export function mountAtlasViewer(options) {
     onAnnotate,
     onToggleDisplayMode,
     onDispatchAgent,
+    onLocaleChange,
   } = options || {};
-  const english = hostLocale === "en";
   if (!root) throw new Error("mountAtlasViewer requires a root element or ShadowRoot.");
 
   const doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
   if (!doc) throw new Error("Document unavailable.");
+
+  let currentLocale = normalizeAtlasLocale(locale || doc.defaultView?.navigator?.language || "zh");
+  let userPinnedLocale = false;
+  const bi = (zh, en) => (currentLocale === "en" ? en : zh);
+  const langTargetPhrase = () => (currentLocale === "en" ? "in English" : "in my conversation language");
 
   clearNode(root);
   if (css) {
@@ -562,31 +732,35 @@ export function mountAtlasViewer(options) {
   };
 
   // ---------------- Shell DOM ----------------
-  let currentTheme = hostTheme || "dark";
+  let currentTheme = theme === "light" ? "light" : "dark";
   let userPinnedTheme = false;
-  const shell = h(doc, "div", { class: "av-shell", dataset: { theme: currentTheme } });
-  if (!hostTheme && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = currentTheme;
+  const shell = h(doc, "div", { class: "av-shell", dataset: { theme: currentTheme, locale: currentLocale } });
+  if (!root.host && doc.documentElement?.dataset) {
+    doc.documentElement.dataset.atlasTheme = currentTheme;
+    doc.documentElement.dataset.atlasLocale = currentLocale;
+  }
 
-  const titleEl = h(doc, "span", { class: "av-title", text: "Atlas 图谱" });
+  const titleEl = h(doc, "span", { class: "av-title", text: bi("Atlas 图谱", "Modot Atlas") });
   const flowCountEl = h(doc, "span", { class: "av-mode-count" });
   flowCountEl.style.display = "none";
+  const modeFlowLabelEl = h(doc, "span", { text: bi("改动流程", "Change Flow") });
 
   const modeFlowBtn = h(doc, "button", {
     type: "button",
     class: "av-mode-btn",
     dataset: { atlasMode: "flow" },
     onClick: () => switchMode("flow"),
-  }, english ? "Change flow" : "改动流程", flowCountEl);
+  }, modeFlowLabelEl, flowCountEl);
 
   const modeArchBtn = h(doc, "button", {
     type: "button",
     class: "av-mode-btn is-active",
     dataset: { atlasMode: "arch" },
     onClick: () => switchMode("arch"),
-  }, english ? "Architecture" : "架构总览");
+  }, bi("架构总览", "Architecture"));
 
   const scopeDot = h(doc, "span", { class: "av-dot av-dot-local" });
-  const scopeText = h(doc, "span", { class: "av-scope-label", text: english ? "Working tree" : "工作区" });
+  const scopeText = h(doc, "span", { class: "av-scope-label", text: bi("工作区", "Workspace") });
   const scopeBtn = h(doc, "button", {
     type: "button",
     class: "av-scope-btn",
@@ -604,7 +778,7 @@ export function mountAtlasViewer(options) {
   const searchInput = h(doc, "input", {
     type: "search",
     class: "av-search-input",
-    placeholder: english ? "Search modules / files / symbols  /" : "搜索板块 / 文件 / 符号  /",
+    placeholder: bi("搜索板块 / 文件 / 符号  /", "Search modules / files / symbols  /"),
     dataset: { atlasSearch: "1" },
   });
   const searchChips = h(doc, "div", { class: "av-search-chips" });
@@ -615,23 +789,34 @@ export function mountAtlasViewer(options) {
   const refreshBtn = h(doc, "button", {
     type: "button",
     class: "av-icon-btn",
-    text: english ? "Refresh" : "刷新",
+    text: bi("刷新", "Refresh"),
     dataset: { atlasRefresh: "1" },
     onClick: () => { if (onRefresh) void onRefresh(); },
+  });
+  const localeBtn = h(doc, "button", {
+    type: "button",
+    class: "av-icon-btn",
+    text: currentLocale === "en" ? "中" : "EN",
+    title: currentLocale === "en" ? "切换为中文" : "Switch to English",
+    "aria-label": currentLocale === "en" ? "切换为中文" : "Switch UI language to English",
+    dataset: { atlasLocaleToggle: "1" },
+    onClick: () => {
+      userPinnedLocale = true;
+      setLocale(currentLocale === "en" ? "zh" : "en");
+    },
   });
   const themeBtn = h(doc, "button", {
     type: "button",
     class: "av-icon-btn",
-    text: "☀",
-    title: "切换浅色/深色主题",
-    "aria-label": "切换浅色或深色主题",
+    text: currentTheme === "light" ? "☾" : "☀",
+    title: bi("切换浅色/深色主题", "Toggle Light/Dark theme"),
+    "aria-label": bi("切换浅色或深色主题", "Toggle Light or Dark theme"),
     dataset: { atlasThemeToggle: "1" },
     onClick: () => {
       userPinnedTheme = true;
       setTheme(currentTheme === "dark" ? "light" : "dark");
     },
   });
-  if (hostTheme) themeBtn.style.display = "none";
   const displayModeBtn = h(doc, "button", {
     type: "button",
     class: "av-icon-btn",
@@ -648,6 +833,7 @@ export function mountAtlasViewer(options) {
     h(doc, "div", { class: "av-spacer" }),
     searchWrap,
     refreshBtn,
+    localeBtn,
     themeBtn,
     displayModeBtn,
   );
@@ -682,21 +868,30 @@ export function mountAtlasViewer(options) {
 
   async function dispatchToAgent(prompt, target, title) {
     if (!onDispatchAgent) return false;
-    setStatus(`正在派发${target === "new" ? "后台" : "当前对话"} Agent 补全「${title}」…`);
+    setStatus(bi(
+      `正在派发${target === "new" ? "后台" : "当前对话"} Agent 补全「${title}」…`,
+      `Dispatching ${target === "new" ? "background" : "current-chat"} agent for "${title}"…`,
+    ));
     try {
       const res = await onDispatchAgent(prompt, { target });
       if (res?.ok) {
         setStatus(
           target === "new"
-            ? `已派发后台 Agent 补全「${title}」，稍后点右上角「刷新」即可查看新标注。`
-            : `已将「${title}」补全任务发送到当前对话。`,
+            ? bi(
+              `已派发后台 Agent 补全「${title}」，稍后点右上角「刷新」即可查看新标注。`,
+              `Background agent dispatched for "${title}". Click Refresh once it completes.`,
+            )
+            : bi(
+              `已将「${title}」补全任务发送到当前对话。`,
+              `Sent "${title}" annotation prompt to the current chat.`,
+            ),
         );
         return true;
       }
-      setStatus(res?.error || "当前宿主不支持直接派发消息，请复制指令到对话中执行。", "warn");
+      setStatus(res?.error || bi("当前宿主不支持直接派发消息，请复制指令到对话中执行。", "This host does not support direct message dispatch. Please copy the prompt below."), "warn");
       return false;
     } catch (err) {
-      setStatus(`派发失败：${err?.message || "请改用下方复制指令"}`, "warn");
+      setStatus(bi(`派发失败：${err?.message || "请改用下方复制指令"}`, `Dispatch failed: ${err?.message || "use Copy Prompt below"}`), "warn");
       return false;
     }
   }
@@ -711,11 +906,12 @@ export function mountAtlasViewer(options) {
     });
     promptArea.value = prompt;
 
+    const copyLabel = bi("复制指令", "Copy Prompt");
     const copyBtn = h(doc, "button", {
       type: "button",
       class: hostCaps.canDispatchAgent ? "av-btn-ghost" : "av-btn-primary",
       dataset: { atlasAiPromptCopy: "1" },
-      text: "复制指令",
+      text: copyLabel,
     });
 
     const doCopy = async () => {
@@ -737,12 +933,12 @@ export function mountAtlasViewer(options) {
         }
       }
       if (copied) {
-        copyBtn.textContent = "已复制 ✓";
-        setStatus("已复制 AI 补全指令，粘贴到任意对话发送给 Agent 即可。");
-        setTimeout(() => { if (!destroyed) copyBtn.textContent = "复制指令"; }, 1800);
+        copyBtn.textContent = bi("已复制 ✓", "Copied ✓");
+        setStatus(bi("已复制 AI 补全指令，粘贴到任意对话发送给 Agent 即可。", "Prompt copied. Paste it into any agent chat to run."));
+        setTimeout(() => { if (!destroyed) copyBtn.textContent = bi("复制指令", "Copy Prompt"); }, 1800);
       } else {
-        copyBtn.textContent = "已全选，请按 Ctrl+C";
-        setStatus("当前视图沙箱限制自动剪贴板，已为你全选下方指令，直接按 Ctrl+C 复制。", "warn");
+        copyBtn.textContent = bi("已全选，请按 Ctrl+C", "Selected — press Ctrl+C");
+        setStatus(bi("当前视图沙箱限制自动剪贴板，已为你全选下方指令，直接按 Ctrl+C 复制。", "Clipboard access is restricted here. The prompt is selected—press Ctrl+C to copy."), "warn");
       }
     };
     copyBtn.addEventListener("click", ev => { ev.stopPropagation(); void doCopy(); });
@@ -755,7 +951,7 @@ export function mountAtlasViewer(options) {
             type: "button",
             class: "av-btn-violet",
             dataset: { atlasDispatchBg: "1" },
-            text: "⚡ 后台 Agent 自动补全",
+            text: bi("⚡ 后台 Agent 自动补全", "⚡ Run in Background Agent"),
             onClick: async ev => {
               ev.stopPropagation();
               const ok = await dispatchToAgent(prompt, "new", title);
@@ -769,7 +965,7 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: hostCaps.canDispatchBackground ? "av-btn-primary" : "av-btn-violet",
           dataset: { atlasDispatchCur: "1" },
-          text: "💬 发到当前对话补全",
+          text: bi("💬 发到当前对话补全", "💬 Send to Current Chat"),
           onClick: async ev => {
             ev.stopPropagation();
             const ok = await dispatchToAgent(prompt, "current", title);
@@ -783,7 +979,7 @@ export function mountAtlasViewer(options) {
       h(doc, "button", {
         type: "button",
         class: "av-btn-ghost",
-        text: "关闭",
+        text: bi("关闭", "Close"),
         onClick: ev => { ev.stopPropagation(); closeAnnotateModal(); },
       }),
     );
@@ -797,7 +993,10 @@ export function mountAtlasViewer(options) {
       !hostCaps.canDispatchAgent
         ? h(doc, "div", {
           class: "av-modal-tip",
-          text: "提示：在任意对话右侧「+ → Atlas 图谱」侧边窗或对话卡片内打开时，可直接一键派发后台 Agent 自动执行；当前为全局独立页，请复制下方精准指令发给对话里的 Agent。",
+          text: bi(
+            "提示：在任意对话右侧「+ → Atlas 图谱」侧边窗或对话卡片内打开时，可直接一键派发后台 Agent 自动执行；当前为全局独立页，请复制下方精准指令发给对话里的 Agent。",
+            "Tip: When opened inside a chat pane or inline card, Atlas can dispatch an agent in one click. In this standalone global view, copy the prompt below and paste it into a chat.",
+          ),
         })
         : null,
       promptArea,
@@ -810,7 +1009,7 @@ export function mountAtlasViewer(options) {
   }
 
   async function annotateNative(target) {
-    const fallback = english ? "Could not start annotation" : "无法启动图谱标注";
+    const fallback = bi("无法启动图谱标注", "Could not start annotation");
     try {
       const result = await onAnnotate(target);
       if (!result.ok) setStatus(result.error || fallback, "error");
@@ -847,6 +1046,7 @@ export function mountAtlasViewer(options) {
   function buildCurrentDimAnnotateSpec(data) {
     const targetLabel = annotateTargetLabel();
     const runHint = annotateRunHint();
+    const langPhrase = langTargetPhrase();
     if (state.level === "4d") {
       const cov = data.annotationCoverage || { modulesAnnotated: 0, modulesTotal: 0, unannotatedModules: [], unannotatedRelations: [] };
       const mods = cov.unannotatedModules?.length
@@ -856,18 +1056,21 @@ export function mountAtlasViewer(options) {
         ? cov.unannotatedRelations
         : (data.relations || []).filter(r => r.primary).map(r => `${r.from}->${r.to}`).slice(0, 12);
       const prompt = [
-        `Use Atlas's atlas_annotate${runHint} (following the atlas-annotate skill) to annotate the Functional Layer (4D modules & relations) of ${targetLabel} in my conversation language:`,
+        `Use Atlas's atlas_annotate${runHint} (following the atlas-annotate skill) to annotate the Functional Layer (4D modules & relations) of ${targetLabel} ${langPhrase}:`,
         mods.length ? `- Functional modules (name, beginner-friendly summary, 2-4 capabilities): ${mods.join(", ")}` : "",
         rels.length ? `- Cross-module relations ("A relies on B to ..."): ${rels.join(", ")}` : "",
         `- Also provide readable Structural Layer (3D) submodule names/summaries for large modules when helpful.`,
       ].filter(Boolean).join("\n");
       return {
         dim: "4d",
-        dimLabel: LAYER_TITLES["4d"],
+        dimLabel: localizeLayer("4d", currentLocale),
         annotated: cov.modulesAnnotated || 0,
         total: cov.modulesTotal || mods.length,
-        title: `补全功能层板块与关系`,
-        subtitle: `覆盖 ${mods.length} 个功能板块与 ${rels.length} 条跨板块关系（按你的对话语言写入缓存）。`,
+        title: bi("补全功能层板块与关系", "Annotate Functional Layer (4D)"),
+        subtitle: bi(
+          `覆盖 ${mods.length} 个功能板块与 ${rels.length} 条跨板块关系（按你的对话语言写入缓存）。`,
+          `Covers ${mods.length} modules and ${rels.length} cross-module relations (saved to shared cache).`,
+        ),
         prompt,
       };
     }
@@ -880,17 +1083,20 @@ export function mountAtlasViewer(options) {
       const targetSubs = missingSubs.length ? missingSubs : subs;
       const subRels = (data.submoduleRelations || []).filter(r => r.moduleId === state.moduleId && (!r.label || r.labelStale));
       const prompt = [
-        `Use Atlas's atlas_annotate${runHint} to annotate the Structural Layer (3D submodules) inside "${state.moduleId}" (${mod?.name || state.moduleId}) of ${targetLabel} in my conversation language:`,
+        `Use Atlas's atlas_annotate${runHint} to annotate the Structural Layer (3D submodules) inside "${state.moduleId}" (${mod?.name || state.moduleId}) of ${targetLabel} ${langPhrase}:`,
         `- Call atlas_annotate with targetType: "submodule", target: "${state.moduleId}" to give clear beginner-friendly names & summaries to: ${targetSubs.map(s => `${s.name} (${s.fileCount} files)`).join(", ")}`,
         subRels.length ? `- Also annotate intra-module structural relations ("A relies on B to ..."): ${subRels.slice(0, 10).map(r => `${r.from}->${r.to}`).join(", ")}` : "",
       ].filter(Boolean).join("\n");
       return {
         dim: "3d",
-        dimLabel: LAYER_TITLES["3d"],
+        dimLabel: localizeLayer("3d", currentLocale),
         annotated: done,
         total: subs.length,
-        title: `补全「${mod?.name || state.moduleId}」结构层子模块`,
-        subtitle: `当前板块下共 ${subs.length} 个子模块，已补 ${done}/${subs.length}（含内部协作关系）。`,
+        title: bi(`补全「${mod?.name || state.moduleId}」结构层子模块`, `Annotate Structural Layer of "${mod?.name || state.moduleId}"`),
+        subtitle: bi(
+          `当前板块下共 ${subs.length} 个子模块，已补 ${done}/${subs.length}（含内部协作关系）。`,
+          `${subs.length} submodules in this module (${done}/${subs.length} annotated, including internal relations).`,
+        ),
         prompt,
       };
     }
@@ -910,7 +1116,7 @@ export function mountAtlasViewer(options) {
         .slice(0, 10);
       const scopeName = sub?.name || mod?.name || payload?.projectName || "this repo";
       const prompt = [
-        `Use Atlas's atlas_annotate${runHint} to annotate the Code Layer (2D files & key file relations) in "${scopeName}" of ${targetLabel} in my conversation language:`,
+        `Use Atlas's atlas_annotate${runHint} to annotate the Code Layer (2D files & key file relations) in "${scopeName}" of ${targetLabel} ${langPhrase}:`,
         `- Inspect these ${batch.length} files and call atlas_annotate with targetType: "file" (concise beginner-friendly summary for each):`,
         ...batch.map(f => `  - ${f.path}`),
         coreFileEdges.length ? `- Also describe these key intra-container file relations (targetType: "relation", "A relies on B to ..."):` : "",
@@ -919,11 +1125,14 @@ export function mountAtlasViewer(options) {
       ].filter(Boolean).join("\n");
       return {
         dim: "2d",
-        dimLabel: LAYER_TITLES["2d"],
+        dimLabel: localizeLayer("2d", currentLocale),
         annotated: done,
         total: files.length,
-        title: `补全「${scopeName}」代码层文件与关系`,
-        subtitle: `当前容器共 ${files.length} 个文件（已补 ${done}/${files.length}）${coreFileEdges.length ? `，附带 ${coreFileEdges.length} 条核心文件协作关系` : ""}。`,
+        title: bi(`补全「${scopeName}」代码层文件与关系`, `Annotate Code Layer of "${scopeName}"`),
+        subtitle: bi(
+          `当前容器共 ${files.length} 个文件（已补 ${done}/${files.length}）${coreFileEdges.length ? `，附带 ${coreFileEdges.length} 条核心文件协作关系` : ""}。`,
+          `${files.length} files in this container (${done}/${files.length} annotated)${coreFileEdges.length ? `, plus ${coreFileEdges.length} core file edges` : ""}.`,
+        ),
         prompt,
       };
     }
@@ -935,7 +1144,7 @@ export function mountAtlasViewer(options) {
     const missing = fileSyms.filter(s => s.annotationSource !== "ai" || s.stale);
     const batch = (missing.length ? missing : fileSyms).slice(0, 30);
     const prompt = [
-      `Use Atlas's atlas_annotate${runHint} to annotate the Function Layer (file & 1D symbols) of "${path}" in ${targetLabel} in my conversation language:`,
+      `Use Atlas's atlas_annotate${runHint} to annotate the Function Layer (file & 1D symbols) of "${path}" in ${targetLabel} ${langPhrase}:`,
       `- Read "${path}" and batch-call atlas_annotate:`,
       `  1) targetType: "file", target: "${path}" (concise summary of this file's responsibility)`,
       batch.length ? `  2) targetType: "symbol" for these functions/classes (${batch.length} items):` : "",
@@ -943,11 +1152,14 @@ export function mountAtlasViewer(options) {
     ].filter(Boolean).join("\n");
     return {
       dim: "1d",
-      dimLabel: LAYER_TITLES["1d"],
+      dimLabel: localizeLayer("1d", currentLocale),
       annotated: done,
       total: fileSyms.length,
-      title: `补全「${basename(path)}」函数层注释`,
-      subtitle: `当前文件共 ${fileSyms.length} 个函数/类，已补 ${done}/${fileSyms.length}（单条调用语义可点连线或溯源按需补全）。`,
+      title: bi(`补全「${basename(path)}」函数层注释`, `Annotate Function Layer of "${basename(path)}"`),
+      subtitle: bi(
+        `当前文件共 ${fileSyms.length} 个函数/类，已补 ${done}/${fileSyms.length}（单条调用语义可点连线或溯源按需补全）。`,
+        `${fileSyms.length} symbols in this file (${done}/${fileSyms.length} annotated). Click any edge or traceback item for call-level semantics.`,
+      ),
       prompt,
     };
   }
@@ -955,21 +1167,25 @@ export function mountAtlasViewer(options) {
   function buildFullRepoAnnotateSpec(data) {
     const targetLabel = annotateTargetLabel();
     const runHint = annotateRunHint();
+    const langPhrase = langTargetPhrase();
     const allMods = (data.modules || []).filter(m => m.change !== "removed");
     const totalFiles = (data.files || []).length;
     const prompt = [
-      `Follow the atlas-annotate-all skill to run a complete, resumable 4-layer Atlas annotation pass (功能层 → 结构层 → 代码层 → 核心函数层) for ${targetLabel} in my conversation language:`,
+      `Follow the atlas-annotate-all skill to run a complete, resumable 4-layer Atlas annotation pass (Functional 4D → Structural 3D → Code 2D → Core Function 1D) for ${targetLabel} ${langPhrase}:`,
       `- Step 0: Call atlas_annotation_plan${runHint} with { "layer": "all", "includeTests": true, "symbolScope": "core", "onlyMissing": true, "limit": 80 } to get exact verified target IDs and per-module counts.`,
-      `- Stage 1 (功能层): Annotate all missing/stale modules (including test & helper modules) via targetType: "module" (name, beginner-friendly summary, 2-4 capabilities) and cross-module relations ("A relies on B to ...") via targetType: "relation".`,
-      `- Stage 2 (结构层): Annotate all missing/stale submodules (targetType: "submodule") and intra-module structural relations (targetType: "relation").`,
-      `- Stage 3 & 4 (代码层 + 核心函数层): Annotate all files (targetType: "file"), key intra-container file relations (targetType: "relation"), and core exported/externally-referenced functions & core call relations (targetType: "symbol" & "relation") in incremental batches of 20-40 entries via atlas_annotate${runHint}. If remaining files > 40 and subagents are supported, partition by moduleId and run parallel workers.`,
+      `- Stage 1 (Functional 4D): Annotate all missing/stale modules (including test & helper modules) via targetType: "module" (name, beginner-friendly summary, 2-4 capabilities) and cross-module relations ("A relies on B to ...") via targetType: "relation".`,
+      `- Stage 2 (Structural 3D): Annotate all missing/stale submodules (targetType: "submodule") and intra-module structural relations (targetType: "relation").`,
+      `- Stage 3 & 4 (Code 2D + Core Function 1D): Annotate all files (targetType: "file"), key intra-container file relations (targetType: "relation"), and core exported/externally-referenced functions & core call relations (targetType: "symbol" & "relation") in incremental batches of 20-40 entries via atlas_annotate${runHint}. If remaining files > 40 and subagents are supported, partition by moduleId and run parallel workers.`,
       `- Final check: Call atlas_annotation_plan${runHint} with { "layer": "all", "includeTests": true, "symbolScope": "core", "onlyMissing": true, "limit": 1 } and report 4-layer completion progress.`,
     ].join("\n");
     return {
       dim: "all",
-      dimLabel: "全仓四层",
-      title: "全仓四层一键补全（功能层 → 函数层）",
-      subtitle: `覆盖全部 ${allMods.length} 个板块（含测试与辅助脚本）、${totalFiles} 个文件及核心函数与跨层关系；自动跳过已标注项，支持断点续跑。`,
+      dimLabel: bi("全仓四层", "All 4 Layers"),
+      title: bi("全仓四层一键补全（功能层 → 函数层）", "Annotate Full Repo (4D → 1D)"),
+      subtitle: bi(
+        `覆盖全部 ${allMods.length} 个板块（含测试与辅助脚本）、${totalFiles} 个文件及核心函数与跨层关系；自动跳过已标注项，支持断点续跑。`,
+        `Covers all ${allMods.length} modules (including tests), ${totalFiles} files, core symbols & relations. Skips already-annotated items and supports resuming.`,
+      ),
       prompt,
     };
   }
@@ -1195,12 +1411,12 @@ export function mountAtlasViewer(options) {
 
     const addOption = (scopeId, title, { kind, scale, sub, indent = false } = {}) => {
       const top = h(doc, "div", { class: "av-scope-item-top" });
-      if (kind && KIND_LABELS[kind]) {
-        top.append(h(doc, "span", { class: `av-pill av-kind-${kind}`, text: KIND_LABELS[kind] }));
+      if (kind && localizeKind(kind, currentLocale)) {
+        top.append(h(doc, "span", { class: `av-pill av-kind-${kind}`, text: localizeKind(kind, currentLocale) }));
       }
       top.append(h(doc, "span", { class: "av-scope-item-title", text: title }));
-      if (scale && SCALE_LABELS[scale]) {
-        top.append(h(doc, "span", { class: `av-pill av-scale-${scale}`, text: SCALE_LABELS[scale] }));
+      if (scale) {
+        top.append(h(doc, "span", { class: `av-pill av-scale-${scale}`, text: localizeScale(scale, null, currentLocale) }));
       }
       const btn = h(doc, "button", {
         type: "button",
@@ -1227,38 +1443,46 @@ export function mountAtlasViewer(options) {
           void onPinBaseline();
         },
       },
-        h(doc, "span", { text: "📌 封存当前为干净基线" }),
-        h(doc, "span", { class: "av-scope-pin-sub", text: "不动 Git" }),
+        h(doc, "span", { text: bi("📌 封存当前为干净基线", "📌 Pin Current State as Clean Baseline") }),
+        h(doc, "span", { class: "av-scope-pin-sub", text: bi("不动 Git", "No Git commit") }),
       ));
     }
 
     if (tl?.baseline) {
-      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Vibe 封存基线" }));
-      addOption("baseline", `📌 ${tl.baseline.title}`, {
-        sub: tl.hasSinceBaseline ? "查看自封存基线以来的全部变动" : "当前与封存基线完全一致（0 改动）",
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Vibe 封存基线", "Pinned Baseline") }));
+      const rawBaseTitle = tl.baseline.title;
+      const baseTitle = rawBaseTitle && (currentLocale !== "en" || !/[\u4e00-\u9fff]/.test(rawBaseTitle))
+        ? rawBaseTitle
+        : bi("已封存基线", "Pinned Baseline");
+      addOption("baseline", `📌 ${baseTitle}`, {
+        sub: tl.hasSinceBaseline
+          ? bi("查看自封存基线以来的全部变动", "View all edits since pinned baseline")
+          : bi("当前与封存基线完全一致（0 改动）", "Matches pinned baseline (0 changes)"),
       });
     }
 
     if (tl?.hasUnrecorded && tl?.batches?.length) {
-      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "实时工作区" }));
-      addOption("unrecorded", "未归档工作区改动", { sub: "自上一轮记录以来的最新修改" });
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("实时工作区", "Live Working Tree") }));
+      addOption("unrecorded", bi("未归档工作区改动", "Unrecorded working edits"), {
+        sub: bi("自上一轮记录以来的最新修改", "Edits made since the latest recorded turn"),
+      });
     }
 
     if (tl?.batches?.length) {
-      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Agent 改动批次与轮次" }));
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Agent 改动批次与轮次", "Agent Batches & Turns") }));
       for (const batch of tl.batches) {
         if (batch.turnCount > 1) {
-          addOption(`topic:${batch.id}`, `批次 · ${batch.title}`, {
+          addOption(`topic:${batch.id}`, bi(`批次 · ${batch.title}`, `Batch · ${batch.title}`), {
             kind: batch.latestKind,
             scale: batch.scale,
-            sub: `合并 ${batch.turnCount} 轮 · 共 ${batch.changedCount} 文件变动`,
+            sub: bi(`合并 ${batch.turnCount} 轮 · 共 ${batch.changedCount} 文件变动`, `${batch.turnCount} turns · ${batch.changedCount} files changed`),
           });
         }
         for (const turn of batch.turns) {
           addOption(`turn:${turn.id}`, `#${turn.seq} ${turn.title}`, {
             kind: turn.kind,
             scale: turn.scale,
-            sub: `${turn.changedCount} 文件变动`,
+            sub: bi(`${turn.changedCount} 文件变动`, `${turn.changedCount} file${turn.changedCount === 1 ? "" : "s"} changed`),
             indent: batch.turnCount > 1,
           });
         }
@@ -1268,23 +1492,32 @@ export function mountAtlasViewer(options) {
     if (tl?.retainedScopes?.length) {
       scopePopover.append(h(doc, "div", {
         class: "av-scope-sec",
-        text: english ? "Retained runs" : "保留运行",
+        text: bi("保留运行", "Retained runs"),
       }));
-      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, hostLocale));
+      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, currentLocale));
     }
 
-    scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: "Git 对照基准" }));
-    addOption("working", "全部未提交改动 (HEAD → 当前)", {
-      sub: tl ? `工作区 ${tl.workingChangedCount} 个代码文件改动` : "当前工作区相对基线",
+    scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Git 对照基准", "Git Reference") }));
+    addOption("working", bi("全部未提交改动 (HEAD → 当前)", "All uncommitted changes (HEAD → Now)"), {
+      sub: tl
+        ? bi(`工作区 ${tl.workingChangedCount} 个代码文件改动`, `${tl.workingChangedCount} modified source file${tl.workingChangedCount === 1 ? "" : "s"}`)
+        : bi("当前工作区相对基线", "Current working tree vs baseline"),
     });
     if (tl?.canCompareMaster || payload.canCompareMaster) {
-      addOption("master", "与本地 master 对比", { sub: "当前工作区相对本地 master 提交" });
+      addOption("master", bi("与本地 master 对比", "Compare with local master"), {
+        sub: bi("当前工作区相对本地 master 提交", "Working tree vs local master commit"),
+      });
     }
   }
 
   function renderSearchPopover() {
     clearNode(searchChips);
-    for (const [key, label] of [["all", "全部"], ["changed", "仅改动"], ["orphan", "孤立符号"]]) {
+    const filterChoices = [
+      ["all", bi("全部", "All")],
+      ["changed", bi("仅改动", "Changed")],
+      ["orphan", bi("孤立符号", "Orphans")],
+    ];
+    for (const [key, label] of filterChoices) {
       searchChips.append(h(doc, "button", {
         type: "button",
         class: `av-chip-btn${state.searchFilter === key ? " is-active" : ""}`,
@@ -1301,23 +1534,26 @@ export function mountAtlasViewer(options) {
     if (state.searchFilter !== "orphan") {
       for (const m of ov().modules || []) {
         if (state.searchFilter === "changed" && m.change === "unchanged") continue;
+        const sum = describeModuleSummary(m, currentLocale);
         const hay = `${m.id} ${m.name} ${m.summary} ${(m.capabilities || []).join(" ")}`.toLowerCase();
         if (!q || hay.includes(q)) {
-          results.push({ tag: "功能", name: m.name, sub: m.summary || m.scope, go: () => { state.mode = "arch"; drillIntoModule(m.id); } });
+          results.push({ tag: localizeLayerShort("4d", currentLocale), name: m.name, sub: sum || m.scope, go: () => { state.mode = "arch"; drillIntoModule(m.id); } });
         }
       }
       for (const s of ov().submodules || []) {
         if (state.searchFilter === "changed" && s.change === "unchanged") continue;
+        const sum = describeSubmoduleSummary(s, currentLocale);
         const hay = `${s.name} ${s.moduleId} ${s.summary}`.toLowerCase();
         if (!q || hay.includes(q)) {
-          results.push({ tag: "结构", name: `${s.moduleId} / ${s.name}`, sub: s.summary || `${s.fileCount} 文件`, go: () => { state.mode = "arch"; drillIntoSubmodule(s.moduleId, s.id); } });
+          results.push({ tag: localizeLayerShort("3d", currentLocale), name: `${s.moduleId} / ${s.name}`, sub: sum, go: () => { state.mode = "arch"; drillIntoSubmodule(s.moduleId, s.id); } });
         }
       }
       for (const f of ov().files || []) {
         if (state.searchFilter === "changed" && f.change === "unchanged") continue;
+        const sum = describeFileSummary(f, currentLocale);
         const hay = `${f.path} ${f.summary} ${(f.facts || []).join(" ")}`.toLowerCase();
         if (!q || hay.includes(q)) {
-          results.push({ tag: "代码", name: basename(f.path), sub: f.summary ? `${f.path} · ${f.summary}` : f.path, go: () => drillIntoFile(f.path) });
+          results.push({ tag: localizeLayerShort("2d", currentLocale), name: basename(f.path), sub: sum ? `${f.path} · ${sum}` : f.path, go: () => drillIntoFile(f.path) });
         }
       }
     }
@@ -1326,8 +1562,15 @@ export function mountAtlasViewer(options) {
     if (!symbolsData && searchGraph) {
       const cached = serverSearchCache.get(cacheKey);
       if (cached) {
+        const rowTag = row => {
+          if (row.kind === "module") return localizeLayerShort("4d", currentLocale);
+          if (row.kind === "submodule") return localizeLayerShort("3d", currentLocale);
+          if (row.kind === "file") return localizeLayerShort("2d", currentLocale);
+          if (row.kind === "symbol") return localizeLayerShort("1d", currentLocale);
+          return row.tag || "";
+        };
         const mapped = cached.map(row => ({
-          tag: row.tag,
+          tag: rowTag(row),
           name: row.name,
           sub: row.sub || "",
           go: () => {
@@ -1338,7 +1581,7 @@ export function mountAtlasViewer(options) {
           },
         }));
         if (!mapped.length) {
-          searchList.append(h(doc, "div", { class: "av-empty", text: "没有匹配的板块、文件或符号" }));
+          searchList.append(h(doc, "div", { class: "av-empty", text: bi("没有匹配的板块、文件或符号", "No matching modules, files, or symbols") }));
           return;
         }
         for (const item of mapped.slice(0, 40)) {
@@ -1379,7 +1622,7 @@ export function mountAtlasViewer(options) {
         const hay = `${sym.name} ${sym.qualifiedName} ${sym.path} ${sym.doc || ""}`.toLowerCase();
         if (!q || hay.includes(q)) {
           results.push({
-            tag: "函数",
+            tag: localizeLayerShort("1d", currentLocale),
             name: sym.qualifiedName || sym.name,
             sub: `${sym.path}:${sym.startLine}${sym.doc ? " · " + sym.doc : ""}`,
             go: () => drillIntoFile(sym.path, sym.id),
@@ -1391,7 +1634,7 @@ export function mountAtlasViewer(options) {
     }
 
     if (!results.length) {
-      searchList.append(h(doc, "div", { class: "av-empty", text: "没有匹配的板块、文件或符号" }));
+      searchList.append(h(doc, "div", { class: "av-empty", text: bi("没有匹配的板块、文件或符号", "No matching modules, files, or symbols") }));
       return;
     }
     for (const item of results.slice(0, 40)) {
@@ -1597,18 +1840,21 @@ export function mountAtlasViewer(options) {
     }, { passive: false });
 
     const hud = h(doc, "div", { class: "av-canvas-hud", onClick: ev => ev.stopPropagation() },
-      h(doc, "button", { type: "button", class: "av-hud-btn", text: "−", title: "缩小", onClick: () => zoomBy(0.86) }),
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: "−", title: bi("缩小", "Zoom out"), onClick: () => zoomBy(0.86) }),
       zoomReadout,
-      h(doc, "button", { type: "button", class: "av-hud-btn", text: "+", title: "放大", onClick: () => zoomBy(1.16) }),
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: "+", title: bi("放大", "Zoom in"), onClick: () => zoomBy(1.16) }),
       h(doc, "span", { class: "av-hud-sep" }),
-      h(doc, "button", { type: "button", class: "av-hud-btn", text: "自适应", title: "自适应画布居中", onClick: () => fit(true) }),
+      h(doc, "button", { type: "button", class: "av-hud-btn", text: bi("自适应", "Fit"), title: bi("自适应画布居中", "Fit canvas to view"), onClick: () => fit(true) }),
       budgetHintEl,
     );
     viewport.append(hud);
 
     const setBudgetHint = (visibleCount, totalCount) => {
       if (totalCount > visibleCount) {
-        budgetHintEl.textContent = `· 主干连线 ${visibleCount}/${totalCount}（悬停显全量）`;
+        budgetHintEl.textContent = bi(
+          `· 主干连线 ${visibleCount}/${totalCount}（悬停显全量）`,
+          `· Trunk edges ${visibleCount}/${totalCount} (hover for all)`,
+        );
         budgetHintEl.style.display = "inline";
       } else {
         budgetHintEl.style.display = "none";
@@ -1876,13 +2122,13 @@ export function mountAtlasViewer(options) {
     clearStage();
     const data = ov();
     if (!data) {
-      stage.append(h(doc, "div", { class: "av-empty", text: "正在等待图谱数据…" }));
+      stage.append(h(doc, "div", { class: "av-empty", text: bi("正在等待图谱数据…", "Waiting for graph data…") }));
       return;
     }
     const scroll = h(doc, "div", { class: "av-stage-scroll" });
     stage.append(scroll);
 
-    const impact = data.impact || { scale: "local", label: "版内变更", changedFileCount: 0, changedModuleCount: 0 };
+    const impact = data.impact || { scale: "local", label: localizeScale("local", null, currentLocale), changedFileCount: 0, changedModuleCount: 0 };
     const turn = data.turn;
 
     const allFlows = data.changeFlows || [];
@@ -1892,17 +2138,17 @@ export function mountAtlasViewer(options) {
 
     const banner = h(doc, "section", { class: "av-flow-banner", dataset: { atlasFlowBanner: "1" } });
     const topRow = h(doc, "div", { class: "av-flow-banner-top" });
-    if (turn?.kind && KIND_LABELS[turn.kind]) {
-      topRow.append(h(doc, "span", { class: `av-pill av-kind-${turn.kind}`, text: KIND_LABELS[turn.kind] }));
+    if (turn?.kind && localizeKind(turn.kind, currentLocale)) {
+      topRow.append(h(doc, "span", { class: `av-pill av-kind-${turn.kind}`, text: localizeKind(turn.kind, currentLocale) }));
     }
     topRow.append(h(doc, "span", {
       class: `av-pill av-scale-${impact.scale}`,
       dataset: { atlasImpactScale: impact.scale },
-      text: impact.label || SCALE_LABELS[impact.scale] || "版内变更",
+      text: localizeScale(impact.scale, impact.label, currentLocale),
     }));
     topRow.append(h(doc, "div", {
       class: "av-flow-banner-title",
-      text: turn?.title || scopeDisplayTitle(payload, hostLocale),
+      text: turn?.title || scopeDisplayTitle(payload, currentLocale),
     }));
 
     const changedMods = (data.modules || []).filter(m => m.change !== "unchanged");
@@ -1917,11 +2163,11 @@ export function mountAtlasViewer(options) {
           renderAll();
         },
       });
-      sel.append(h(doc, "option", { value: "", text: `全部改动板块 (${changedMods.length})`, selected: !state.flowModuleFilter }));
+      sel.append(h(doc, "option", { value: "", text: bi(`全部改动板块 (${changedMods.length})`, `All changed modules (${changedMods.length})`), selected: !state.flowModuleFilter }));
       for (const m of changedMods) {
         sel.append(h(doc, "option", {
           value: m.id,
-          text: `${m.name} (${m.changedCount} 文件)`,
+          text: bi(`${m.name} (${m.changedCount} 文件)`, `${m.name} (${m.changedCount} files)`),
           selected: state.flowModuleFilter === m.id,
         }));
       }
@@ -1932,12 +2178,12 @@ export function mountAtlasViewer(options) {
     if (turn?.beforeAfter) {
       banner.append(h(doc, "div", { class: "av-ba-grid" },
         h(doc, "div", { class: "av-ba-box" },
-          h(doc, "div", { class: "av-ba-kicker", text: "改前（Before）" }),
+          h(doc, "div", { class: "av-ba-kicker", text: bi("改前（Before）", "Before") }),
           h(doc, "div", { text: turn.beforeAfter.before }),
         ),
         h(doc, "div", { class: "av-ba-arrow", text: "→" }),
         h(doc, "div", { class: "av-ba-box" },
-          h(doc, "div", { class: "av-ba-kicker", text: "改后（After）" }),
+          h(doc, "div", { class: "av-ba-kicker", text: bi("改后（After）", "After") }),
           h(doc, "div", { text: turn.beforeAfter.after }),
         ),
       ));
@@ -1949,25 +2195,28 @@ export function mountAtlasViewer(options) {
       const skel = h(doc, "div", { class: "av-skeleton-bar", dataset: { atlasReviewSkeleton: "1" } });
       skel.append(h(doc, "span", {
         class: "av-skel-chip",
-        text: `波及 ${impact.changedModuleCount} 个板块 · ${impact.changedFileCount} 文件`,
+        text: bi(
+          `波及 ${impact.changedModuleCount} 个板块 · ${impact.changedFileCount} 文件`,
+          `${impact.changedModuleCount} module${impact.changedModuleCount === 1 ? "" : "s"} · ${impact.changedFileCount} file${impact.changedFileCount === 1 ? "" : "s"}`,
+        ),
       }));
       if (impact.addedModules?.length) {
-        skel.append(h(doc, "span", { class: "av-skel-chip", text: `+新增板块: ${impact.addedModules.join(", ")}` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip", text: bi(`+新增板块: ${impact.addedModules.join(", ")}`, `+Added: ${impact.addedModules.join(", ")}`) }));
       }
       if (impact.retiredModules?.length) {
-        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: `-退役板块: ${impact.retiredModules.join(", ")}` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: bi(`-退役板块: ${impact.retiredModules.join(", ")}`, `-Retired: ${impact.retiredModules.join(", ")}`) }));
       }
       if (impact.bypassCallerCount > 0) {
-        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `⚠ 旁路波及 ${impact.bypassCallerCount} 处未改动调用方` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: bi(`⚠ 旁路波及 ${impact.bypassCallerCount} 处未改动调用方`, `⚠ ${impact.bypassCallerCount} untouched caller${impact.bypassCallerCount === 1 ? "" : "s"}`) }));
       }
       if (impact.boundaryViolationCount > 0) {
-        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: `⚠ 越界/敏感依赖 ${impact.boundaryViolationCount}` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip is-danger", text: bi(`⚠ 越界/敏感依赖 ${impact.boundaryViolationCount}`, `⚠ Boundary / sensitive ${impact.boundaryViolationCount}`) }));
       }
       if (impact.orphanCount > 0) {
-        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `孤儿导出 ${impact.orphanCount}` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: bi(`孤儿导出 ${impact.orphanCount}`, `Orphan exports ${impact.orphanCount}`) }));
       }
       if (impact.newEffectCount > 0) {
-        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: `新增副作用 ${impact.newEffectCount}` }));
+        skel.append(h(doc, "span", { class: "av-skel-chip is-warn", text: bi(`新增副作用 ${impact.newEffectCount}`, `New side effects ${impact.newEffectCount}`) }));
       }
       banner.append(skel);
     }
@@ -1975,11 +2224,11 @@ export function mountAtlasViewer(options) {
 
     if (!filteredFlows.length) {
       scroll.append(h(doc, "div", { class: "av-empty" },
-        h(doc, "div", { text: "当前时间片暂无代码改动，可直接浏览整仓功能层→函数层架构总览。" }),
+        h(doc, "div", { text: bi("当前时间片暂无代码改动，可直接浏览整仓功能层→函数层架构总览。", "No code changes in this scope. Switch to the 4D → 1D Architecture view to explore the repo.") }),
         h(doc, "button", {
           type: "button",
           class: "av-btn-primary",
-          text: "进入功能层总览 →",
+          text: bi("进入功能层总览 →", "Open Functional Overview (4D) →"),
           onClick: () => switchMode("arch"),
         }),
       ));
@@ -2000,14 +2249,16 @@ export function mountAtlasViewer(options) {
     const flowsList = h(doc, "div", { class: "av-flows-list" });
     filteredFlows.forEach((flow, fIdx) => {
       const group = h(doc, "section", { class: "av-flow-group", dataset: { atlasFlow: flow.id } });
+      const fTitle = localizeFlowTitle(flow, currentLocale);
+      const fTrigger = localizeFlowTrigger(flow, currentLocale);
       group.append(h(doc, "div", { class: "av-flow-group-head" },
         h(doc, "div", null,
-          h(doc, "div", { class: "av-flow-group-title", text: flow.title }),
-          flow.trigger ? h(doc, "div", { class: "av-flow-group-trigger", text: flow.trigger }) : null,
+          h(doc, "div", { class: "av-flow-group-title", text: fTitle }),
+          fTrigger ? h(doc, "div", { class: "av-flow-group-trigger", text: fTrigger }) : null,
         ),
         h(doc, "span", {
           class: flow.source === "ai" ? "av-badge-ai" : "av-search-tag",
-          text: flow.source === "ai" ? "AI 语义流程" : "静态调用推导",
+          text: flow.source === "ai" ? bi("AI 语义流程", "AI Flow") : bi("静态调用推导", "Static Call Chain"),
         }),
       ));
 
@@ -2016,7 +2267,7 @@ export function mountAtlasViewer(options) {
         if (sIdx > 0) {
           ribbon.append(h(doc, "div", { class: "av-step-arrow-col" },
             h(doc, "span", { class: "av-step-arrow-glyph", text: "→" }),
-            h(doc, "span", { text: LINK_LABELS[step.verifiedLink] || "流转" }),
+            h(doc, "span", { text: localizeLink(step.verifiedLink, currentLocale) }),
           ));
         }
         const isSel = state.selected?.kind === "step" && state.selected.id === `${flow.id}:${sIdx}`;
@@ -2038,11 +2289,12 @@ export function mountAtlasViewer(options) {
           state.selected = { kind: "step", id: `${flow.id}:${sIdx}`, data: { flow, step, stepIdx: sIdx } };
           renderAll();
         };
+        const stepNote = localizeStepChangeNote(step, currentLocale);
         ribbon.append(h(doc, "div", {
           class: cardCls,
           tabindex: "0",
           role: "button",
-          "aria-label": `步骤 ${sIdx + 1}：${step.label}`,
+          "aria-label": bi(`步骤 ${sIdx + 1}：${step.label}`, `Step ${sIdx + 1}: ${step.label}`),
           "aria-selected": isSel ? "true" : "false",
           dataset: { atlasFlowStep: `${fIdx}:${sIdx}` },
           onClick: selectStep,
@@ -2057,15 +2309,15 @@ export function mountAtlasViewer(options) {
             h(doc, "span", { class: "av-step-num", text: String(sIdx + 1) }),
             h(doc, "span", { class: "av-step-label", text: step.label, title: step.label }),
             step.change && step.change !== "unchanged"
-              ? h(doc, "span", { class: `av-pill av-chg-${step.change}`, text: changeLabel(step.change) })
+              ? h(doc, "span", { class: `av-pill av-chg-${step.change}`, text: changeLabel(step.change, currentLocale) })
               : null,
           ),
           h(doc, "div", { class: "av-step-loc", text: coordText, title: `${step.path}${step.symbolName ? "#" + step.symbolName : ""} (${[mod?.name || step.moduleId, sub?.name].filter(Boolean).join(" › ")})` }),
           step.summary ? h(doc, "div", { class: "av-step-sub", text: step.summary, title: step.summary }) : null,
-          step.changeNote ? h(doc, "div", { class: "av-step-note", text: step.changeNote }) : null,
+          stepNote ? h(doc, "div", { class: "av-step-note", text: stepNote }) : null,
           step.riskCount > 0
             ? h(doc, "div", { class: "av-step-risks" },
-              h(doc, "span", { class: `av-skel-chip ${step.highRisk ? "is-danger" : "is-warn"}`, text: `⚠ ${step.riskCount} 风险提示` }),
+              h(doc, "span", { class: `av-skel-chip ${step.highRisk ? "is-danger" : "is-warn"}`, text: bi(`⚠ ${step.riskCount} 风险提示`, `⚠ ${step.riskCount} risk${step.riskCount === 1 ? "" : "s"}`) }),
             )
             : null,
         ));
@@ -2079,7 +2331,7 @@ export function mountAtlasViewer(options) {
     if (allRisks.length > 0 && (impact.scale !== "local" || allRisks.some(r => r.severity === "high"))) {
       const riskSec = h(doc, "section", { class: "av-flow-group", style: "margin-top:14px;" },
         h(doc, "div", { class: "av-flow-group-head" },
-          h(doc, "div", { class: "av-flow-group-title", text: `本次边界与潜在 Bug 检查点 (${allRisks.length})` }),
+          h(doc, "div", { class: "av-flow-group-title", text: bi(`本次边界与潜在 Bug 检查点 (${allRisks.length})`, `Boundary & Potential Risk Checkpoints (${allRisks.length})`) }),
         ),
       );
       for (const risk of allRisks.slice(0, 12)) riskSec.append(renderRiskCard(risk));
@@ -2094,7 +2346,7 @@ export function mountAtlasViewer(options) {
     clearStage();
     const data = ov();
     if (!data) {
-      stage.append(h(doc, "div", { class: "av-empty", text: "正在等待图谱数据…" }));
+      stage.append(h(doc, "div", { class: "av-empty", text: bi("正在等待图谱数据…", "Waiting for graph data…") }));
       return;
     }
 
@@ -2106,8 +2358,8 @@ export function mountAtlasViewer(options) {
     // Breadcrumb & Spatial Navigation Bar (single-row crisp bar + compact AI menu on narrow stages!)
     const crumbs = h(doc, "div", { class: "av-crumb-bar", dataset: { atlasBreadcrumbs: "1" } });
     const trail = h(doc, "div", { class: "av-crumb-trail" },
-      h(doc, "button", { type: "button", class: "av-nav-btn", text: "←", title: "后退 (Alt+←)", disabled: state.historyIdx <= 0, onClick: goBack }),
-      h(doc, "button", { type: "button", class: "av-nav-btn", text: "→", title: "前进 (Alt+→)", disabled: state.historyIdx >= state.history.length - 1, onClick: goForward }),
+      h(doc, "button", { type: "button", class: "av-nav-btn", text: "←", title: bi("后退 (Alt+←)", "Back (Alt+←)"), disabled: state.historyIdx <= 0, onClick: goBack }),
+      h(doc, "button", { type: "button", class: "av-nav-btn", text: "→", title: bi("前进 (Alt+→)", "Forward (Alt+→)"), disabled: state.historyIdx >= state.history.length - 1, onClick: goForward }),
     );
 
     if (data.mode !== "2d") {
@@ -2115,7 +2367,7 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: `av-crumb${state.level === "4d" ? " is-current" : ""}`,
         onClick: () => { if (state.level !== "4d") pushArchNav({ level: "4d" }); },
-      }, h(doc, "span", { class: "av-dim-tag", text: "功能层" }), h(doc, "span", { class: "av-crumb-text", text: "整仓总览" })));
+      }, h(doc, "span", { class: "av-dim-tag", text: localizeLayer("4d", currentLocale) }), h(doc, "span", { class: "av-crumb-text", text: bi("整仓总览", "Overview") })));
     }
     if (state.moduleId && (state.level === "3d" || state.level === "2d" || state.level === "1d")) {
       const mod = findModule(state.moduleId);
@@ -2127,7 +2379,7 @@ export function mountAtlasViewer(options) {
         class: `av-crumb${state.level === "3d" || (!has3d && state.level === "2d") ? " is-current" : ""}`,
         title: modLabel,
         onClick: () => drillIntoModule(state.moduleId),
-      }, h(doc, "span", { class: "av-dim-tag", text: has3d ? "结构层" : "代码层" }), h(doc, "span", { class: "av-crumb-text", text: modLabel })));
+      }, h(doc, "span", { class: "av-dim-tag", text: localizeLayer(has3d ? "3d" : "2d", currentLocale) }), h(doc, "span", { class: "av-crumb-text", text: modLabel })));
     }
     if (state.submoduleId && (state.level === "2d" || state.level === "1d")) {
       const sub = findSubmodule(state.submoduleId);
@@ -2139,7 +2391,7 @@ export function mountAtlasViewer(options) {
           class: `av-crumb${state.level === "2d" ? " is-current" : ""}`,
           title: subLabel,
           onClick: () => drillIntoSubmodule(state.moduleId, state.submoduleId),
-        }, h(doc, "span", { class: "av-dim-tag", text: "代码层" }), h(doc, "span", { class: "av-crumb-text", text: subLabel })),
+        }, h(doc, "span", { class: "av-dim-tag", text: localizeLayer("2d", currentLocale) }), h(doc, "span", { class: "av-crumb-text", text: subLabel })),
       );
     }
     if (state.filePath && state.level === "1d") {
@@ -2147,7 +2399,7 @@ export function mountAtlasViewer(options) {
       trail.append(
         h(doc, "span", { class: "av-crumb-sep", text: "›" }),
         h(doc, "span", { class: "av-crumb is-current", title: state.filePath },
-          h(doc, "span", { class: "av-dim-tag", text: "函数层" }), h(doc, "span", { class: "av-crumb-text", text: fname })),
+          h(doc, "span", { class: "av-dim-tag", text: localizeLayer("1d", currentLocale) }), h(doc, "span", { class: "av-crumb-text", text: fname })),
       );
     }
 
@@ -2161,24 +2413,29 @@ export function mountAtlasViewer(options) {
     const layer = state.level;
     const dimSpec = onAnnotate ? null : buildCurrentDimAnnotateSpec(data);
     const icon = hostCaps.canDispatchAgent ? "⚡" : "✨";
-    const layerAction = onAnnotate
-      ? (english ? `Annotate ${ENGLISH_LAYER_TITLES[layer]}` : `补全整个${LAYER_TITLES[layer]}`)
-      : `${icon} ${dimSpec.total > 0 && dimSpec.annotated >= dimSpec.total ? "重补" : "补全"}${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`;
-    aiButtons.push(h(doc, "button", {
-      type: "button",
-      class: "av-ai-nudge-btn",
-      dataset: { atlasAiPromptBtn: layer },
-      title: onAnnotate ? layerAction : hostCaps.canDispatchAgent
-        ? `点击派发 Agent 补全当前${dimSpec.dimLabel}`
-        : `点击获取或复制当前${dimSpec.dimLabel}的精准 AI 补全指令`,
-      text: layerAction,
-      onClick: ev => {
-        ev.stopPropagation();
-        closeAiMenu();
-        if (onAnnotate) void annotateNative({ scope: "layer", layer });
-        else openAnnotateModal(dimSpec);
-      },
-    }));
+    if (onAnnotate || dimSpec) {
+      const progress = dimSpec ? ` (${dimSpec.annotated}/${dimSpec.total})` : "";
+      const layerName = dimSpec?.dimLabel || localizeLayer(layer, currentLocale);
+      const filled = dimSpec && dimSpec.total > 0 && dimSpec.annotated >= dimSpec.total;
+      const title = filled
+        ? bi(`重补${layerName}${progress}`, `Refresh ${layerName}${progress}`)
+        : bi(`补全${layerName}${progress}`, `Annotate ${layerName}${progress}`);
+      aiButtons.push(h(doc, "button", {
+        type: "button",
+        class: "av-ai-nudge-btn",
+        dataset: { atlasAiPromptBtn: layer },
+        title: onAnnotate ? title : hostCaps.canDispatchAgent
+          ? bi(`点击派发 Agent 补全当前${layerName}`, `Dispatch an agent to annotate ${layerName}`)
+          : bi(`点击获取或复制当前${layerName}的精准 AI 补全指令`, `Copy a targeted AI prompt for ${layerName}`),
+        text: onAnnotate ? title : `${icon} ${title}`,
+        onClick: ev => {
+          ev.stopPropagation();
+          closeAiMenu();
+          if (onAnnotate) void annotateNative({ scope: "layer", layer });
+          else openAnnotateModal(dimSpec);
+        },
+      }));
+    }
 
     if (state.level === "4d" || (data.mode === "2d" && state.level === "2d")) {
       aiButtons.push(h(doc, "button", {
@@ -2186,9 +2443,9 @@ export function mountAtlasViewer(options) {
         class: "av-annotate-all-btn",
         dataset: { atlasAnnotateAll: "1" },
         title: onAnnotate
-          ? (english ? "Start annotation across all four layers" : "启动全仓四层标注")
-          : "一次性从功能层到核心函数层全仓补全说明（含测试目录，支持断点续跑）",
-        text: onAnnotate && english ? "Annotate all four layers" : "🚀 全仓四层补全",
+          ? (currentLocale === "en" ? "Start annotation across all four layers" : "启动全仓四层标注")
+          : bi("一次性从功能层到核心函数层全仓补全说明（含测试目录，支持断点续跑）", "Annotate all four layers (including tests) in resumable batches"),
+        text: bi("🚀 全仓四层补全", "Annotate all four layers"),
         onClick: ev => {
           ev.stopPropagation();
           closeAiMenu();
@@ -2204,7 +2461,7 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: "av-ai-menu-trigger",
         dataset: { atlasAiMenuBtn: "1" },
-        text: onAnnotate && english ? "AI annotations ▾" : `${icon} AI 注释 ▾`,
+        text: onAnnotate ? bi("AI 注释 ▾", "AI annotations ▾") : hostCaps.canDispatchAgent ? bi("⚡ AI 注释 ▾", "⚡ AI Notes ▾") : bi("✨ AI 注释 ▾", "✨ AI Notes ▾"),
         onClick: ev => {
           ev.stopPropagation();
           state.aiMenuOpen = !state.aiMenuOpen;
@@ -2224,7 +2481,7 @@ export function mountAtlasViewer(options) {
       actions.append(h(doc, "button", {
         type: "button",
         class: `av-chip-btn${state.onlyChanged ? " is-active" : ""}`,
-        text: state.onlyChanged ? "仅看变动项 ✓" : "只看变动项",
+        text: state.onlyChanged ? bi("仅看变动项 ✓", "Changed only ✓") : bi("只看变动项", "Changed only"),
         onClick: () => { state.onlyChanged = !state.onlyChanged; renderArchView(); },
       }));
     }
@@ -2232,10 +2489,13 @@ export function mountAtlasViewer(options) {
     crumbs.append(trail, actions);
     stage.append(crumbs);
 
-    const dirLabel = state.level === "4d" ? "滚轮缩放 · 拖拽平移 · 左(入口) → 右(依赖)"
-      : state.level === "3d" ? "滚轮缩放 · 外部上游 → 功能板块边界 → 外部依赖"
-      : state.level === "2d" ? "滚轮缩放 · 外部调用 → 代码文件流 → 外部依赖"
-      : "滚轮缩放 · 左(入口) → 右(辅助) · 点连线/端口查看调用语义";
+    const dirLabel = state.level === "4d"
+      ? bi("滚轮缩放 · 拖拽平移 · 左(入口) → 右(依赖)", "Wheel zoom · Drag pan · Left (Entry) → Right (Deps)")
+      : state.level === "3d"
+        ? bi("滚轮缩放 · 外部上游 → 功能板块边界 → 外部依赖", "Wheel zoom · Upstream → Module Boundary → Downstream")
+        : state.level === "2d"
+          ? bi("滚轮缩放 · 外部调用 → 代码文件流 → 外部依赖", "Wheel zoom · Callers → File Flow → Dependencies")
+          : bi("滚轮缩放 · 左(入口) → 右(辅助) · 点连线/端口查看调用语义", "Wheel zoom · Left (Entry) → Right (Helpers) · Click edges/ports to trace");
 
     if (state.level === "4d") renderLevel4D(data, dirLabel);
     else if (state.level === "3d") renderLevel3D(data, dirLabel);
@@ -2293,10 +2553,13 @@ export function mountAtlasViewer(options) {
     const hasIn = new Set(prodRels.map(r => r.to));
     const hasOut = new Set(prodRels.map(r => r.from));
 
-    const colTitles = columns.length === 1 ? ["核心架构板块"]
-      : columns.length === 2 ? ["上游入口与调用层", "核心实现与底座"]
-      : columns.length === 3 ? ["入口与交互", "核心业务主干", "支撑与底层引擎"]
-      : columns.map((_, i) => i === 0 ? "入口与交互" : i === columns.length - 1 ? "底层引擎与底座" : `核心流转 L${i}`);
+    const colTitles = columns.length === 1
+      ? [bi("核心架构板块", "Core Architecture")]
+      : columns.length === 2
+        ? [bi("上游入口与调用层", "Entrypoints & Callers"), bi("核心实现与底座", "Core & Engine")]
+        : columns.length === 3
+          ? [bi("入口与交互", "Entry & UI"), bi("核心业务主干", "Core Backbone"), bi("支撑与底层引擎", "Support & Engine")]
+          : columns.map((_, i) => i === 0 ? bi("入口与交互", "Entry & UI") : i === columns.length - 1 ? bi("底层引擎与底座", "Engine & Foundation") : bi(`核心流转 L${i}`, `Core Flow L${i}`));
 
     columns.forEach((col, ci) => {
       const cx = PAD_X + ci * (NODE_W + COL_GAP);
@@ -2305,7 +2568,7 @@ export function mountAtlasViewer(options) {
       const hdrTop = PAD_TOP - 34;
 
       const hdr = h(doc, "div", { class: "av-col-header" },
-        h(doc, "span", { text: colTitles[ci] || `层级 ${ci + 1}` }),
+        h(doc, "span", { text: colTitles[ci] || bi(`层级 ${ci + 1}`, `Tier ${ci + 1}`) }),
         h(doc, "span", { class: "av-col-header-line" }),
       );
       hdr.style.left = `${cx}px`;
@@ -2332,11 +2595,11 @@ export function mountAtlasViewer(options) {
         const metaBits = [];
         if (mod.change !== "unchanged") {
           metaBits.push(h(doc, "span", { class: `av-dot av-dot-${mod.change}` }));
-          metaBits.push(h(doc, "span", { text: mod.changedCount ? `${mod.changedCount}改` : changeLabel(mod.change) }));
+          metaBits.push(h(doc, "span", { text: mod.changedCount ? bi(`${mod.changedCount}改`, `${mod.changedCount} chg`) : changeLabel(mod.change, currentLocale) }));
         }
-        metaBits.push(h(doc, "span", { text: `${mod.fileCount}文件` }));
+        metaBits.push(h(doc, "span", { text: bi(`${mod.fileCount}文件`, `${mod.fileCount}f`) }));
 
-        const summaryText = mod.summary || mod.autoSummary || "";
+        const summaryText = describeModuleSummary(mod, currentLocale);
         const caps = (mod.capabilities || []).slice(0, 3);
 
         const selectMod = () => {
@@ -2369,20 +2632,22 @@ export function mountAtlasViewer(options) {
           h(doc, "div", { class: "av-node-foot" },
             h(doc, "span", { class: "av-node-foot-left" },
               mod.annotationSource === "ai"
-                ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 语义抽象" })
-                : renderSourceBadge(doc, mod.annotationSource),
+                ? h(doc, "span", { class: "av-dot av-dot-ai", title: bi("AI 语义抽象", "AI semantic annotation") })
+                : renderSourceBadge(doc, mod.annotationSource, false, currentLocale),
               h(doc, "span", { text: mod.scope }),
-              mod.stale ? h(doc, "span", { class: "av-badge-stale", text: "待更新" }) : null,
+              mod.stale ? h(doc, "span", { class: "av-badge-stale", text: bi("待更新", "Stale") }) : null,
             ),
             mod.change !== "removed"
               ? h(doc, "button", {
                 type: "button",
                 class: "av-drill-btn",
                 dataset: { atlasDrillMod: mod.id },
-                text: mod.hasSubmodules ? `进入结构层 (${mod.submoduleCount}) →` : "进入代码层 →",
+                text: mod.hasSubmodules
+                  ? bi(`进入结构层 (${mod.submoduleCount}) →`, `Structural 3D (${mod.submoduleCount}) →`)
+                  : bi("进入代码层 →", "Code 2D →"),
                 onClick: ev => { ev.stopPropagation(); drillIntoModule(mod.id); },
               })
-              : h(doc, "span", { text: "已退役" }),
+              : h(doc, "span", { text: bi("已退役", "Retired") }),
           ),
         );
         card.style.left = `${cx}px`;
@@ -2393,7 +2658,7 @@ export function mountAtlasViewer(options) {
         board.nodeRegistry.set(mod.id, card);
         board.bindKeyboardNode(card, {
           id: mod.id,
-          label: `功能板块 ${mod.name}（${mod.fileCount} 文件）`,
+          label: bi(`功能板块 ${mod.name}（${mod.fileCount} 文件）`, `Module ${mod.name} (${mod.fileCount} files)`),
           onSelect: selectMod,
           onDrill: mod.change !== "removed" ? () => drillIntoModule(mod.id) : null,
         });
@@ -2419,8 +2684,8 @@ export function mountAtlasViewer(options) {
       let pillText = "";
       if (showPill) {
         if (rel.label) pillText = rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label;
-        else if (rel.protocol) pillText = "协议桥接";
-        else pillText = rel.calls ? `${rel.calls} 调用` : `${rel.imports} 导入`;
+        else if (rel.protocol) pillText = bi("协议桥接", "Protocol bridge");
+        else pillText = rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : bi(`${rel.imports} 导入`, `${rel.imports} imports`);
       }
       const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, pillText, labelObstacles, placedLabels);
       board.addWire({
@@ -2459,8 +2724,8 @@ export function mountAtlasViewer(options) {
             dataset: { atlasModule: m.id },
             onClick: () => drillIntoModule(m.id),
           },
-            h(doc, "span", { text: `${m.name} (${m.fileCount} 文件)` }),
-            h(doc, "span", { style: "color:var(--accent);font-size:11px;", text: m.hasSubmodules ? "进入结构层 →" : "进入代码层 →" }),
+            h(doc, "span", { text: bi(`${m.name} (${m.fileCount} 文件)`, `${m.name} (${m.fileCount} files)`) }),
+            h(doc, "span", { style: "color:var(--accent);font-size:11px;", text: m.hasSubmodules ? bi("进入结构层 →", "Structural 3D →") : bi("进入代码层 →", "Code 2D →") }),
           ));
         }
         dock.append(drawer);
@@ -2474,8 +2739,8 @@ export function mountAtlasViewer(options) {
           renderArchView();
         },
       },
-        h(doc, "span", { text: `测试与验证板块 (${testMods.length} 个 · ${totalTestFiles} 文件)` }),
-        h(doc, "span", { text: open ? "收起 ▾" : "展开 ▴" }),
+        h(doc, "span", { text: bi(`测试与验证板块 (${testMods.length} 个 · ${totalTestFiles} 文件)`, `Tests & Verification (${testMods.length} · ${totalTestFiles} files)`) }),
+        h(doc, "span", { text: open ? bi("收起 ▾", "Hide ▾") : bi("展开 ▴", "Show ▴") }),
       ));
       board.viewport.append(dock);
     }
@@ -2545,9 +2810,9 @@ export function mountAtlasViewer(options) {
     // 1. Visible Functional Module Boundary Frame!
     const frameEl = h(doc, "div", { class: "av-container-frame", dataset: { atlasContainerFrame: "3d" } },
       h(doc, "div", { class: "av-frame-badge" },
-        h(doc, "span", { class: "av-dim-tag", text: "功能板块容器" }),
+        h(doc, "span", { class: "av-dim-tag", text: bi("功能板块容器", "Module Container") }),
         h(doc, "span", { text: mod?.name || mid }),
-        h(doc, "span", { class: "av-frame-meta", text: `${mod?.fileCount || 0} 文件 · ${allSubs.length} 个子模块` }),
+        h(doc, "span", { class: "av-frame-meta", text: bi(`${mod?.fileCount || 0} 文件 · ${allSubs.length} 个子模块`, `${mod?.fileCount || 0} files · ${allSubs.length} submodules`) }),
       ),
     );
     frameEl.style.left = `${frameX}px`;
@@ -2611,23 +2876,23 @@ export function mountAtlasViewer(options) {
             h(doc, "span", { class: "av-node-name", text: sub.name, title: sub.name }),
             h(doc, "span", { class: "av-node-meta" },
               sub.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${sub.change}` }) : null,
-              h(doc, "span", { text: `${sub.fileCount}文件` }),
+              h(doc, "span", { text: bi(`${sub.fileCount}文件`, `${sub.fileCount}f`) }),
             ),
           ),
-          h(doc, "div", { class: "av-node-summary", text: sub.summary || sub.autoSummary || `${sub.fileCount} 个核心源码文件` }),
+          h(doc, "div", { class: "av-node-summary", text: describeSubmoduleSummary(sub, currentLocale) }),
           sub.facts?.length ? h(doc, "div", { class: "av-caps" }, sub.facts.slice(0, 3).map(f => h(doc, "span", { class: "av-cap", text: f }))) : h(doc, "div", { class: "av-caps" }),
           h(doc, "div", { class: "av-node-foot" },
             h(doc, "span", { class: "av-node-foot-left" },
-              sub.annotationSource === "ai" ? h(doc, "span", { class: "av-badge-ai", text: "AI 归组" }) : renderSourceBadge(doc, sub.annotationSource),
+              sub.annotationSource === "ai" ? h(doc, "span", { class: "av-badge-ai", text: bi("AI 归组", "AI Grouped") }) : renderSourceBadge(doc, sub.annotationSource, false, currentLocale),
               sub.externalIn?.length || sub.externalOut?.length
-                ? h(doc, "span", { text: `· 外连 ${(sub.externalIn?.length || 0) + (sub.externalOut?.length || 0)}` })
+                ? h(doc, "span", { text: bi(`· 外连 ${(sub.externalIn?.length || 0) + (sub.externalOut?.length || 0)}`, `· ${(sub.externalIn?.length || 0) + (sub.externalOut?.length || 0)} ext`) })
                 : null,
             ),
             h(doc, "button", {
               type: "button",
               class: "av-drill-btn",
               dataset: { atlasDrillSub: sub.id },
-              text: "进入代码层 →",
+              text: bi("进入代码层 →", "Code 2D →"),
               onClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, sub.id); },
             }),
           ),
@@ -2640,7 +2905,7 @@ export function mountAtlasViewer(options) {
         board.nodeRegistry.set(sub.id, card);
         board.bindKeyboardNode(card, {
           id: sub.id,
-          label: `结构子模块 ${sub.name}（${sub.fileCount} 文件）`,
+          label: bi(`结构子模块 ${sub.name}（${sub.fileCount} 文件）`, `Submodule ${sub.name} (${sub.fileCount} files)`),
           onSelect: selectSub,
           onDrill: () => drillIntoSubmodule(mid, sub.id),
         });
@@ -2678,16 +2943,16 @@ export function mountAtlasViewer(options) {
         onClick: ev => { ev.stopPropagation(); selectHub(); },
         onDblClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, hub.id); },
       },
-        h(doc, "span", { class: "av-hub-bus-tag", text: "共享底座总线" }),
+        h(doc, "span", { class: "av-hub-bus-tag", text: bi("共享底座总线", "Shared Hub Bus") }),
         h(doc, "div", { class: "av-hub-bus-main" },
-          h(doc, "span", { class: "av-hub-bus-name", text: `${hub.name} (${hub.fileCount} 文件)` }),
+          h(doc, "span", { class: "av-hub-bus-name", text: bi(`${hub.name} (${hub.fileCount} 文件)`, `${hub.name} (${hub.fileCount} files)`) }),
           h(doc, "div", { class: "av-hub-bus-facts" }, (hub.facts || []).slice(0, 4).map(f => h(doc, "span", { class: "av-cap", text: f }))),
         ),
         h(doc, "button", {
           type: "button",
           class: "av-drill-btn",
           dataset: { atlasDrillSub: hub.id },
-          text: "进入代码层 →",
+          text: bi("进入代码层 →", "Code 2D →"),
           onClick: ev => { ev.stopPropagation(); drillIntoSubmodule(mid, hub.id); },
         }),
       );
@@ -2699,7 +2964,7 @@ export function mountAtlasViewer(options) {
       board.nodeRegistry.set(hub.id, busEl);
       board.bindKeyboardNode(busEl, {
         id: hub.id,
-        label: `共享底座 ${hub.name}（${hub.fileCount} 文件）`,
+        label: bi(`共享底座 ${hub.name}（${hub.fileCount} 文件）`, `Shared hub ${hub.name} (${hub.fileCount} files)`),
         onSelect: selectHub,
         onDrill: () => drillIntoSubmodule(mid, hub.id),
       });
@@ -2725,7 +2990,7 @@ export function mountAtlasViewer(options) {
       if (keepVisible) ambient3dVisible += 1;
       const geom = routeSchematicEdge(a, b, counters, { corridorTop: bizTopY - 10, corridorBottom: bizTopY + bizAreaH + 8 });
       const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.15, max: 3.6 });
-      const label = rel.label ? (rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label) : (bizRels.length <= 6 && rel.calls ? `${rel.calls} 调用` : "");
+      const label = rel.label ? (rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label) : (bizRels.length <= 6 && rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : "");
       const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, label, labelObstacles, placedLabels3d);
       board.addWire({
         d: geom.d,
@@ -2797,7 +3062,12 @@ export function mountAtlasViewer(options) {
       const totalH = list.length * PORTAL_H + (list.length - 1) * PORTAL_GAP;
       const startY = frameY + (frameH - totalH) / 2;
 
-      const zTitle = h(doc, "div", { class: "av-zone-title", text: isLeft ? `外部调用来源 (功能层 · ${list.length})` : `外部依赖去向 (功能层 · ${list.length})` });
+      const zTitle = h(doc, "div", {
+        class: "av-zone-title",
+        text: isLeft
+          ? bi(`外部调用来源 (功能层 · ${list.length})`, `External Callers (4D · ${list.length})`)
+          : bi(`外部依赖去向 (功能层 · ${list.length})`, `External Dependencies (4D · ${list.length})`),
+      });
       zTitle.style.left = `${px}px`;
       zTitle.style.top = `${Math.max(16, startY - 26)}px`;
       zTitle.style.width = `${PORTAL_W}px`;
@@ -2825,16 +3095,16 @@ export function mountAtlasViewer(options) {
         },
           h(doc, "div", { class: "av-portal-top" },
             h(doc, "span", { class: "av-portal-name", text: peerMod?.name || peer }),
-            testFlag ? h(doc, "span", { class: "av-search-tag", text: "测试" }) : null,
-            rel.protocol ? h(doc, "span", { class: "av-badge-proto", text: "协议" }) : null,
+            testFlag ? h(doc, "span", { class: "av-search-tag", text: bi("测试", "Test") }) : null,
+            rel.protocol ? h(doc, "span", { class: "av-badge-proto", text: bi("协议", "Proto") }) : null,
           ),
-          h(doc, "div", { class: "av-portal-sub", text: rel.label || (rel.protocol ? "跨语言协议桥接" : `${rel.calls} 调用 · ${rel.imports} 导入`) }),
+          h(doc, "div", { class: "av-portal-sub", text: rel.label || (rel.protocol ? bi("跨语言协议桥接", "Cross-language protocol bridge") : bi(`${rel.calls} 调用 · ${rel.imports} 导入`, `${rel.calls} calls · ${rel.imports} imports`)) }),
           h(doc, "div", { class: "av-portal-foot" },
-            h(doc, "span", { text: "外部功能板块" }),
+            h(doc, "span", { text: bi("外部功能板块", "External module") }),
             h(doc, "button", {
               type: "button",
               class: "av-portal-jump",
-              text: "切入板块 ↗",
+              text: bi("切入板块 ↗", "Open ↗"),
               onClick: ev => { ev.stopPropagation(); drillIntoModule(peer); },
             }),
           ),
@@ -2878,7 +3148,7 @@ export function mountAtlasViewer(options) {
         const trunkGeom = isLeft
           ? bezierHorizontal(px + PORTAL_W, portY, wallX - 6, portY)
           : bezierHorizontal(wallX + 6, portY, px, portY);
-        const trunkLabel = rel.protocol ? "协议桥接" : (rel.calls ? `${rel.calls} 调用` : `${rel.imports} 导入`);
+        const trunkLabel = rel.protocol ? bi("协议桥接", "Protocol") : (rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : bi(`${rel.imports} 导入`, `${rel.imports} imports`));
         const trunkSw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.35, max: 4.0, isTrunk: true });
         board.addWire({
           d: trunkGeom.d,
@@ -2962,7 +3232,7 @@ export function mountAtlasViewer(options) {
             class: "av-dock-row",
             dataset: { atlasSubmodule: t.id },
             onClick: () => drillIntoSubmodule(mid, t.id),
-          }, h(doc, "span", { text: `${t.name} (${t.fileCount} 文件)` }), h(doc, "span", { style: "color:var(--accent);", text: "进入代码层 →" })));
+          }, h(doc, "span", { text: bi(`${t.name} (${t.fileCount} 文件)`, `${t.name} (${t.fileCount} files)`) }), h(doc, "span", { style: "color:var(--accent);", text: bi("进入代码层 →", "Code 2D →") })));
         }
         dock.append(drawer);
       }
@@ -2973,7 +3243,7 @@ export function mountAtlasViewer(options) {
           if (open) state.expandedTrays.delete(dockKey); else state.expandedTrays.add(dockKey);
           renderArchView();
         },
-      }, h(doc, "span", { text: `板块内测试子模块 (${tests.length})` }), h(doc, "span", { text: open ? "收起 ▾" : "展开 ▴" })));
+      }, h(doc, "span", { text: bi(`板块内测试子模块 (${tests.length})`, `Test Submodules (${tests.length})`) }), h(doc, "span", { text: open ? bi("收起 ▾", "Hide ▾") : bi("展开 ▴", "Show ▴") })));
       board.viewport.append(dock);
     }
 
@@ -3026,7 +3296,7 @@ export function mountAtlasViewer(options) {
         return {
           key: `sub:${extFile.submoduleId}`,
           label: peerSub?.name || extFile.submoduleId,
-          tag: "同板块结构",
+          tag: bi("同板块结构", "Sibling 3D"),
           moduleId: extFile.moduleId,
           submoduleId: extFile.submoduleId,
           isTest: Boolean(peerSub?.isTest),
@@ -3036,7 +3306,7 @@ export function mountAtlasViewer(options) {
       return {
         key: `mod:${extFile.moduleId}`,
         label: peerMod?.name || extFile.moduleId,
-        tag: "外部板块",
+        tag: bi("外部板块", "External 4D"),
         moduleId: extFile.moduleId,
         submoduleId: null,
         isTest: isTestModule(extFile.moduleId),
@@ -3105,13 +3375,13 @@ export function mountAtlasViewer(options) {
     activeBoardCleanup = board.viewport._cleanupPan;
 
     // Container Frame
-    const frameTitle = sub ? sub.name : (mod?.name || "项目文件");
-    const frameTag = sub ? "结构子模块" : "代码容器";
+    const frameTitle = sub ? sub.name : (mod?.name || bi("项目文件", "Project Files"));
+    const frameTag = sub ? bi("结构子模块", "Submodule") : bi("代码容器", "Code Container");
     const frameEl = h(doc, "div", { class: "av-container-frame", dataset: { atlasContainerFrame: "2d" } },
       h(doc, "div", { class: "av-frame-badge" },
         h(doc, "span", { class: "av-dim-tag", text: frameTag }),
         h(doc, "span", { text: frameTitle }),
-        h(doc, "span", { class: "av-frame-meta", text: `显示 ${shown.length} / ${files.length} 文件` }),
+        h(doc, "span", { class: "av-frame-meta", text: bi(`显示 ${shown.length} / ${files.length} 文件`, `Showing ${shown.length} / ${files.length} files`) }),
       ),
     );
     frameEl.style.left = `${frameX}px`;
@@ -3174,21 +3444,21 @@ export function mountAtlasViewer(options) {
             h(doc, "span", { class: "av-node-name", text: basename(f.path), title: f.path }),
             h(doc, "span", { class: "av-node-meta" },
               f.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${f.change}` }) : null,
-              h(doc, "span", { text: `入${f.inCount}·出${f.outCount}` }),
+              h(doc, "span", { text: bi(`入${f.inCount}·出${f.outCount}`, `in ${f.inCount}·out ${f.outCount}`) }),
             ),
           ),
-          h(doc, "div", { class: "av-node-summary", text: f.summary || f.autoSummary || (f.dir === "." ? "./" : f.dir) }),
+          h(doc, "div", { class: "av-node-summary", text: describeFileSummary(f, currentLocale) || (f.dir === "." ? "./" : f.dir) }),
           pills.length ? h(doc, "div", { class: "av-caps" }, pills.map(p => h(doc, "span", { class: "av-cap", text: p }))) : h(doc, "div", { class: "av-caps" }),
           h(doc, "div", { class: "av-node-foot" },
             h(doc, "span", { class: "av-node-foot-left" },
-              f.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 文件注释" }) : null,
+              f.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: bi("AI 文件注释", "AI file annotation") }) : null,
               h(doc, "span", { text: f.dir === "." ? "./" : f.dir }),
             ),
             h(doc, "button", {
               type: "button",
               class: "av-drill-btn",
               dataset: { atlasDrillFile: f.path },
-              text: "进入函数层 →",
+              text: bi("进入函数层 →", "Function 1D →"),
               onClick: ev => { ev.stopPropagation(); drillIntoFile(f.path); },
             }),
           ),
@@ -3201,7 +3471,7 @@ export function mountAtlasViewer(options) {
         board.nodeRegistry.set(f.path, card);
         board.bindKeyboardNode(card, {
           id: f.path,
-          label: `代码文件 ${basename(f.path)}`,
+          label: bi(`代码文件 ${basename(f.path)}`, `File ${basename(f.path)}`),
           onSelect: selectFileCard,
           onDrill: () => drillIntoFile(f.path),
         });
@@ -3262,7 +3532,7 @@ export function mountAtlasViewer(options) {
       const totalH = list.length * PORTAL_H + (list.length - 1) * PORTAL_GAP;
       const startY = frameY + (frameH - totalH) / 2;
 
-      const zTitle = h(doc, "div", { class: "av-zone-title", text: isLeft ? `外部上游调用 (${list.length})` : `外部下游依赖 (${list.length})` });
+      const zTitle = h(doc, "div", { class: "av-zone-title", text: isLeft ? bi(`外部上游调用 (${list.length})`, `Upstream Callers (${list.length})`) : bi(`外部下游依赖 (${list.length})`, `Downstream Deps (${list.length})`) });
       zTitle.style.left = `${px}px`;
       zTitle.style.top = `${Math.max(14, startY - 24)}px`;
       zTitle.style.width = `${PORTAL_W}px`;
@@ -3297,8 +3567,8 @@ export function mountAtlasViewer(options) {
             h(doc, "span", { class: "av-search-tag", text: p.tag }),
           ),
           h(doc, "div", { class: "av-portal-foot" },
-            h(doc, "span", { text: `${p.calls}调用·${p.imports}导入` }),
-            h(doc, "button", { type: "button", class: "av-portal-jump", text: "切入 ↗", onClick: ev => { ev.stopPropagation(); jumpPeer(); } }),
+            h(doc, "span", { text: bi(`${p.calls}调用·${p.imports}导入`, `${p.calls}c·${p.imports}i`) }),
+            h(doc, "button", { type: "button", class: "av-portal-jump", text: bi("切入 ↗", "Open ↗"), onClick: ev => { ev.stopPropagation(); jumpPeer(); } }),
           ),
         );
         portalEl.style.left = `${px}px`;
@@ -3336,7 +3606,7 @@ export function mountAtlasViewer(options) {
           edgeKey: pid,
           cls: `is-trunk${p.isTest ? " is-test" : ""}`,
           strokeWidth: trunkSw.width,
-          label: p.calls ? `${p.calls} 调用` : `${p.imports} 导入`,
+          label: p.calls ? bi(`${p.calls} 调用`, `${p.calls} calls`) : bi(`${p.imports} 导入`, `${p.imports} imports`),
           labelX: trunk.labelX,
           labelY: trunk.labelY - 11,
           tags: [pid, ...localIds],
@@ -3392,8 +3662,8 @@ export function mountAtlasViewer(options) {
           class: "av-dock-pill",
           onClick: () => { state.expandedTrays.add(trayKey); renderArchView(); },
         },
-          h(doc, "span", { text: `已收起 ${hidden.length} 个未改动/低频文件（按 / 可直搜）` }),
-          h(doc, "span", { style: "color:var(--accent);", text: "展开全部 ▴" }),
+          h(doc, "span", { text: bi(`已收起 ${hidden.length} 个未改动/低频文件（按 / 可直搜）`, `${hidden.length} unchanged/low-traffic files folded (press / to search)`) }),
+          h(doc, "span", { style: "color:var(--accent);", text: bi("展开全部 ▴", "Show all ▴") }),
         ),
       );
       board.viewport.append(dock);
@@ -3404,8 +3674,8 @@ export function mountAtlasViewer(options) {
           class: "av-dock-pill",
           onClick: () => { state.expandedTrays.delete(trayKey); renderArchView(); },
         },
-          h(doc, "span", { text: `已展示全部 ${ranked.length} 个文件` }),
-          h(doc, "span", { style: "color:var(--accent);", text: "收起回核心 12 个 ▾" }),
+          h(doc, "span", { text: bi(`已展示全部 ${ranked.length} 个文件`, `Showing all ${ranked.length} files`) }),
+          h(doc, "span", { style: "color:var(--accent);", text: bi("收起回核心 12 个 ▾", "Fold to top 12 ▾") }),
         ),
       );
       board.viewport.append(dock);
@@ -3420,12 +3690,12 @@ export function mountAtlasViewer(options) {
     const path = state.filePath;
     const slice = getFileSymbolsSlice(path);
     if (!slice) {
-      const loading = h(doc, "div", { class: "av-empty", text: "正在按需加载当前文件的函数层调用图…" });
+      const loading = h(doc, "div", { class: "av-empty", text: bi("正在按需加载当前文件的函数层调用图…", "Loading function call graph for this file…") });
       stage.append(loading);
       void ensureFileSymbols(path).then(() => {
         if (destroyed || state.level !== "1d" || state.filePath !== path || loading.parentNode !== stage) return;
         if (getFileSymbolsSlice(path)) renderArchView();
-        else loading.textContent = "暂时无法读取此文件的函数层，请刷新图谱。";
+        else loading.textContent = bi("暂时无法读取此文件的函数层，请刷新图谱。", "Function graph unavailable. Refresh the graph to retry.");
       });
       return;
     }
@@ -3581,13 +3851,13 @@ export function mountAtlasViewer(options) {
     // 2D File Container Frame
     const ownerChainText = [mod?.name || fileRow?.moduleId, sub?.name].filter(Boolean).join(" › ");
     const frameMetaBits = [];
-    if (ownerChainText) frameMetaBits.push(`归属：${ownerChainText}`);
+    if (ownerChainText) frameMetaBits.push(bi(`归属：${ownerChainText}`, `Owner: ${ownerChainText}`));
     if (shown1D.length < fileSyms.length) {
-      frameMetaBits.push(`显示 ${shown1D.length} / ${fileSyms.length} 符号`);
+      frameMetaBits.push(bi(`显示 ${shown1D.length} / ${fileSyms.length} 符号`, `Showing ${shown1D.length} / ${fileSyms.length} symbols`));
     }
     const frameEl = h(doc, "div", { class: "av-container-frame is-file-frame", dataset: { atlasContainerFrame: "1d" } },
       h(doc, "div", { class: "av-frame-badge" },
-        h(doc, "span", { class: "av-dim-tag", text: "代码文件" }),
+        h(doc, "span", { class: "av-dim-tag", text: bi("代码文件", "Source File") }),
         h(doc, "span", { text: basename(path) }),
         frameMetaBits.length ? h(doc, "span", { class: "av-frame-meta", text: frameMetaBits.join(" · ") }) : null,
       ),
@@ -3645,18 +3915,24 @@ export function mountAtlasViewer(options) {
               type: "button",
               class: "av-sym-port-pill",
               dataset: { atlasSymPortIn: sym.id },
-              title: "点击溯源：本函数 → 功能层 → 关系 → 外部调用方功能层 → 结构层 → 代码层 → 函数层",
-              text: `◀ 外部入 ${inEdges.length} (${inModCount}板块)`,
+              title: bi(
+                "点击溯源：本函数 → 功能层 → 关系 → 外部调用方功能层 → 结构层 → 代码层 → 函数层",
+                "Trace callers: Symbol → 4D Module → Relation → Caller 4D → 3D → 2D → 1D",
+              ),
+              text: bi(`◀ 外部入 ${inEdges.length} (${inModCount}板块)`, `◀ In ${inEdges.length} (${inModCount} mod${inModCount === 1 ? "" : "s"})`),
               onClick: ev => { ev.stopPropagation(); select1DSymbol(sym, "in"); },
             })
-            : h(doc, "span", { class: "av-sym-port-empty", text: "无外部调用" }),
+            : h(doc, "span", { class: "av-sym-port-empty", text: bi("无外部调用", "No external calls") }),
           outEdges.length
             ? h(doc, "button", {
               type: "button",
               class: "av-sym-port-pill is-out",
               dataset: { atlasSymPortOut: sym.id },
-              title: "点击溯源：本函数 → 功能层 → 关系 → 外部目标功能层 → 结构层 → 代码层 → 函数层",
-              text: `外部出 ${outEdges.length} (${outModCount}板块) ▶`,
+              title: bi(
+                "点击溯源：本函数 → 功能层 → 关系 → 外部目标功能层 → 结构层 → 代码层 → 函数层",
+                "Trace callees: Symbol → 4D Module → Relation → Target 4D → 3D → 2D → 1D",
+              ),
+              text: bi(`外部出 ${outEdges.length} (${outModCount}板块) ▶`, `Out ${outEdges.length} (${outModCount} mod${outModCount === 1 ? "" : "s"}) ▶`),
               onClick: ev => { ev.stopPropagation(); select1DSymbol(sym, "out"); },
             })
             : h(doc, "span", { class: "av-sym-port-empty", text: "" }),
@@ -3667,8 +3943,8 @@ export function mountAtlasViewer(options) {
           ? (sym.kind === "method" ? `${fullSymLabel.split(".").slice(-2).join(".")}` : sym.name)
           : fullSymLabel;
 
-        const symDescText = describe1DSymbol(sym, inEdges.length, outEdges.length, visibleInternal.filter(e => e.effSource === sym.id).length);
-        const symDescTitle = sym.signature ? `${symDescText}\n签名：${sym.signature}` : symDescText;
+        const symDescText = describe1DSymbol(sym, inEdges.length, outEdges.length, visibleInternal.filter(e => e.effSource === sym.id).length, currentLocale);
+        const symDescTitle = sym.signature ? `${symDescText}\n${bi("签名：", "Signature: ")}${sym.signature}` : symDescText;
         const card = h(doc, "div", {
           class: cls,
           dataset: { atlasSymbol: sym.id },
@@ -3679,15 +3955,15 @@ export function mountAtlasViewer(options) {
           h(doc, "span", { class: `av-port-dot is-left${hasIntIn.has(sym.id) || inEdges.length ? " has-link" : ""}` }),
           h(doc, "span", { class: `av-port-dot is-right${hasIntOut.has(sym.id) || outEdges.length ? " has-link" : ""}` }),
           h(doc, "div", { class: "av-sym-head" },
-            h(doc, "span", { class: "av-sym-kind", text: symKindLabel(sym.kind), title: sym.kind }),
+            h(doc, "span", { class: "av-sym-kind", text: symKindLabel(sym.kind, currentLocale), title: sym.kind }),
             h(doc, "span", { class: "av-sym-name", text: displaySymLabel, title: fullSymLabel }),
             clsInfo && clsInfo.total >= 2 && foldThreshold
               ? h(doc, "button", {
                 type: "button",
                 class: "av-sym-fold-btn",
                 dataset: { atlasToggleClass: sym.id },
-                title: clsInfo.folded ? "展开该类下的全部方法" : "收起该类下的方法",
-                text: clsInfo.folded ? `${clsInfo.total} 方法 ▾` : `收起 ▴`,
+                title: clsInfo.folded ? bi("展开该类下的全部方法", "Expand methods of this class") : bi("收起该类下的方法", "Fold class methods"),
+                text: clsInfo.folded ? bi(`${clsInfo.total} 方法 ▾`, `${clsInfo.total} methods ▾`) : bi("收起 ▴", "Fold ▴"),
                 onClick: ev => {
                   ev.stopPropagation();
                   if (state.expandedClasses.has(sym.id)) state.expandedClasses.delete(sym.id);
@@ -3696,8 +3972,8 @@ export function mountAtlasViewer(options) {
                 },
               })
               : null,
-            sym.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: "AI 函数注释" }) : null,
-            sym.stale ? h(doc, "span", { class: "av-badge-stale", text: "待更新" }) : null,
+            sym.annotationSource === "ai" ? h(doc, "span", { class: "av-dot av-dot-ai", title: bi("AI 函数注释", "AI symbol annotation") }) : null,
+            sym.stale ? h(doc, "span", { class: "av-badge-stale", text: bi("待更新", "Stale") }) : null,
             sym.change !== "unchanged" ? h(doc, "span", { class: `av-dot av-dot-${sym.change}` }) : null,
             h(doc, "span", { class: "av-sym-line", text: `L${sym.startLine}` }),
           ),
@@ -3712,7 +3988,7 @@ export function mountAtlasViewer(options) {
         board.nodeRegistry.set(sym.id, card);
         board.bindKeyboardNode(card, {
           id: sym.id,
-          label: `${symKindLabel(sym.kind)} ${fullSymLabel}`,
+          label: `${symKindLabel(sym.kind, currentLocale)} ${fullSymLabel}`,
           onSelect: () => select1DSymbol(sym),
         });
       });
@@ -3749,7 +4025,7 @@ export function mountAtlasViewer(options) {
         cls: ie.change === "added" ? "is-added" : ie.change === "modified" ? "is-modified" : "",
         strokeWidth: 1.45,
         label: pillText,
-        labelTitle: ie.label ? `${ie.label} (L${ie.line})` : `L${ie.line} · 点击查看或补全调用语义`,
+        labelTitle: ie.label ? `${ie.label} (L${ie.line})` : bi(`L${ie.line} · 点击查看或补全调用语义`, `L${ie.line} · Click to inspect or annotate call semantics`),
         labelX: lblPos.x,
         labelY: lblPos.y,
         ambientHidden: !keepVisible,
@@ -3787,8 +4063,8 @@ export function mountAtlasViewer(options) {
         pill.append(
           h(doc, "span", {
             text: atCanvasCap
-              ? `画布已达上限 ${MAX_1D_CANVAS} 个，其余 ${hidden1DCount} 个符号请按 / 直搜`
-              : `已收起 ${hidden1DCount} 个内部/低频符号（按 / 可直搜）`,
+              ? bi(`画布已达上限 ${MAX_1D_CANVAS} 个，其余 ${hidden1DCount} 个符号请按 / 直搜`, `Canvas cap ${MAX_1D_CANVAS} reached — press / to search remaining ${hidden1DCount} symbols`)
+              : bi(`已收起 ${hidden1DCount} 个内部/低频符号（按 / 可直搜）`, `${hidden1DCount} internal/low-traffic symbols folded (press / to search)`),
           }),
         );
         if (!atCanvasCap) {
@@ -3797,19 +4073,19 @@ export function mountAtlasViewer(options) {
             type: "button",
             class: "av-drill-btn",
             dataset: { atlasSymExpand: "more" },
-            text: nextStep >= ranked1D.length ? "展开全部 ▴" : `再展 ${nextStep - effectiveLimit} 个 ▴`,
+            text: nextStep >= ranked1D.length ? bi("展开全部 ▴", "Show all ▴") : bi(`再展 ${nextStep - effectiveLimit} 个 ▴`, `Show +${nextStep - effectiveLimit} ▴`),
             onClick: () => { state.expanded1DLimits.set(path, nextStep); renderArchView(); },
           }));
         }
       } else {
-        pill.append(h(doc, "span", { text: `已展示全部 ${ranked1D.length} 个顶级符号` }));
+        pill.append(h(doc, "span", { text: bi(`已展示全部 ${ranked1D.length} 个顶级符号`, `Showing all ${ranked1D.length} top-level symbols`) }));
       }
       if (effectiveLimit > DEFAULT_1D_LIMIT) {
         pill.append(h(doc, "button", {
           type: "button",
           class: "av-drill-btn",
           dataset: { atlasSymCollapse: "1" },
-          text: "仅看核心 ▾",
+          text: bi("仅看核心 ▾", "Core only ▾"),
           onClick: () => { state.expanded1DLimits.delete(path); renderArchView(); },
         }));
       }
@@ -3893,12 +4169,12 @@ export function mountAtlasViewer(options) {
     };
 
     sec.append(h(doc, "div", { class: "av-ins-sec-title" },
-      h(doc, "span", { text: "跨层逐级溯源 (函数层 → 功能层 ↔ 对端函数)" }),
+      h(doc, "span", { text: bi("跨层逐级溯源 (函数层 → 功能层 ↔ 对端函数)", "Cross-Layer Traceback (1D → 4D ↔ Peer 1D)") }),
       activeEdges.length
         ? h(doc, "button", {
           type: "button",
           class: "av-tb-mini-btn",
-          text: state.tbExpanded.size ? "收起回功能层" : "展开全部层级",
+          text: state.tbExpanded.size ? bi("收起回功能层", "Collapse to 4D") : bi("展开全部层级", "Expand all"),
           onClick: () => { if (state.tbExpanded.size) collapseAll(); else expandAll(); },
         })
         : null,
@@ -3906,25 +4182,25 @@ export function mountAtlasViewer(options) {
 
     const box = h(doc, "div", { class: "av-tb-box" });
 
-    // Stage 1: Upward Ownership Chain (函数层 -> 代码层 -> 结构层 -> 功能层)
+    // Stage 1: Upward Ownership Chain (1D -> 2D -> 3D -> 4D)
     const ownerRow = h(doc, "div", { class: "av-tb-owner" },
-      h(doc, "span", { class: "av-dim-tag", text: "本源归属" }),
+      h(doc, "span", { class: "av-dim-tag", text: bi("本源归属", "Owner") }),
       h(doc, "span", { style: "font-family:var(--font-mono);font-weight:600;", text: sym.name }),
       h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
       h(doc, "button", {
-        type: "button", class: "av-tb-owner-step", text: `代码层 ${basename(sym.path)}`,
+        type: "button", class: "av-tb-owner-step", text: `${localizeLayerShort("2d", currentLocale)} ${basename(sym.path)}`,
         onClick: () => { if (mySubId) drillIntoSubmodule(myModId, mySubId); else drillIntoModule(myModId); },
       }),
     );
     if (mySub) {
       ownerRow.append(
         h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
-        h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `结构层 ${mySub.name}`, onClick: () => drillIntoSubmodule(myModId, mySub.id) }),
+        h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `${localizeLayerShort("3d", currentLocale)} ${mySub.name}`, onClick: () => drillIntoSubmodule(myModId, mySub.id) }),
       );
     }
     ownerRow.append(
       h(doc, "span", { class: "av-tb-arrow", text: "▲" }),
-      h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `功能层 ${myMod?.name || myModId}`, onClick: () => drillIntoModule(myModId) }),
+      h(doc, "button", { type: "button", class: "av-tb-owner-step", text: `${localizeLayerShort("4d", currentLocale)} ${myMod?.name || myModId}`, onClick: () => drillIntoModule(myModId) }),
     );
     box.append(ownerRow);
 
@@ -3934,20 +4210,25 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: `av-tb-tab${activeDir === "in" ? " is-active" : ""}`,
         dataset: { atlasTbDir: "in" },
-        text: `◀ 溯源谁调用了我 (${inEdges.length})`,
+        text: bi(`◀ 溯源谁调用了我 (${inEdges.length})`, `◀ Callers (${inEdges.length})`),
         onClick: () => { state.tbDir = "in"; state.tbExpanded.clear(); renderInspector(); },
       }),
       h(doc, "button", {
         type: "button",
         class: `av-tb-tab${activeDir === "out" ? " is-active" : ""}`,
         dataset: { atlasTbDir: "out" },
-        text: `▶ 溯源我调用了谁 (${outEdges.length})`,
+        text: bi(`▶ 溯源我调用了谁 (${outEdges.length})`, `▶ Callees (${outEdges.length})`),
         onClick: () => { state.tbDir = "out"; state.tbExpanded.clear(); renderInspector(); },
       }),
     ));
 
     if (!groups4D.length) {
-      box.append(h(doc, "div", { style: "font-size:11.5px;color:var(--text-dim);padding:4px 2px;", text: activeDir === "in" ? "当前函数暂无跨文件调用方。" : "当前函数暂未调用其他文件的函数。" }));
+      box.append(h(doc, "div", {
+        style: "font-size:11.5px;color:var(--text-dim);padding:4px 2px;",
+        text: activeDir === "in"
+          ? bi("当前函数暂无跨文件调用方。", "No cross-file callers for this symbol.")
+          : bi("当前函数暂未调用其他文件的函数。", "This symbol does not call symbols in other files."),
+      }));
       sec.append(box);
       container.append(sec);
       return;
@@ -3965,12 +4246,18 @@ export function mountAtlasViewer(options) {
         ? null
         : (activeDir === "in" ? find4DRelation(g4.modId, myModId) : find4DRelation(myModId, g4.modId));
       const bridgeText = isSame4D
-        ? `同功能板块内部协作（${myMod?.name || myModId}）`
+        ? bi(`同功能板块内部协作（${myMod?.name || myModId}）`, `Intra-module collaboration (${myMod?.name || myModId})`)
         : rel4D?.label
-          ? `关系：${rel4D.label}`
+          ? bi(`关系：${rel4D.label}`, `Relation: ${rel4D.label}`)
           : activeDir === "in"
-            ? `功能层关系：${peerMod?.name || g4.modId} → ${myMod?.name || myModId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`
-            : `功能层关系：${myMod?.name || myModId} → ${peerMod?.name || g4.modId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`;
+            ? bi(
+              `功能层关系：${peerMod?.name || g4.modId} → ${myMod?.name || myModId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`,
+              `4D edge: ${peerMod?.name || g4.modId} → ${myMod?.name || myModId} (${rel4D ? `${rel4D.calls} calls` : `${g4.count} refs`})`,
+            )
+            : bi(
+              `功能层关系：${myMod?.name || myModId} → ${peerMod?.name || g4.modId} (${rel4D ? `${rel4D.calls}调用` : `${g4.count}处`})`,
+              `4D edge: ${myMod?.name || myModId} → ${peerMod?.name || g4.modId} (${rel4D ? `${rel4D.calls} calls` : `${g4.count} refs`})`,
+            );
 
       const groupEl = h(doc, "div", { class: "av-tb-group" });
       groupEl.append(h(doc, "button", {
@@ -3984,9 +4271,9 @@ export function mountAtlasViewer(options) {
       },
         h(doc, "div", { class: "av-tb-head-row" },
           h(doc, "span", { text: open4 ? "▾" : "▸" }),
-          h(doc, "span", { class: "av-dim-tag", text: "功能层" }),
+          h(doc, "span", { class: "av-dim-tag", text: localizeLayer("4d", currentLocale) }),
           h(doc, "span", { style: "flex:1;", text: peerMod?.name || g4.modId }),
-          h(doc, "span", { style: "font-size:11px;color:var(--text-dim);font-weight:400;", text: `${g4.count} 处` }),
+          h(doc, "span", { style: "font-size:11px;color:var(--text-dim);font-weight:400;", text: bi(`${g4.count} 处`, `${g4.count} refs`) }),
         ),
         h(doc, "div", { class: "av-tb-rel-bridge", text: bridgeText }),
       ));
@@ -4010,15 +4297,17 @@ export function mountAtlasViewer(options) {
                   renderInspector();
                 },
               },
-                h(doc, "span", { text: `${open2 ? "▾" : "▸"} [代码层] ${peerPath}` }),
-                h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: fEdge?.label || `${g2.edges.length} 调用` }),
+                h(doc, "span", { text: `${open2 ? "▾" : "▸"} [${localizeLayerShort("2d", currentLocale)}] ${peerPath}` }),
+                h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: fEdge?.label || bi(`${g2.edges.length} 调用`, `${g2.edges.length} calls`) }),
               ));
 
               if (open2) {
                 const ch2 = h(doc, "div", { class: "av-tb-children" });
                 for (const item of g2.edges) {
                   const isModTop = item.peerSymName === "<module>";
-                  const labelName = isModTop ? `模块顶层代码 (L${item.edge.line})` : `${item.peerSymName} (L${item.edge.line})`;
+                  const labelName = isModTop
+                    ? bi(`模块顶层代码 (L${item.edge.line})`, `Module top-level (L${item.edge.line})`)
+                    : `${item.peerSymName} (L${item.edge.line})`;
                   const canPreview = Boolean(!isModTop && loadSource && symbolsById.has(item.peerSymId));
                   const previewOpen = state.tbPreviewSym === item.peerSymId;
                   const edgeFromId = item.edge.source;
@@ -4028,21 +4317,24 @@ export function mountAtlasViewer(options) {
 
                   const leaf = h(doc, "div", { class: "av-tb-leaf", dataset: { atlasTb1d: item.peerSymId } },
                     h(doc, "div", { class: "av-tb-leaf-top" },
-                      h(doc, "span", { class: "av-tb-leaf-name", text: `[函数层] ${labelName}` }),
+                      h(doc, "span", { class: "av-tb-leaf-name", text: `[${localizeLayerShort("1d", currentLocale)}] ${labelName}` }),
                       h(doc, "div", { class: "av-tb-leaf-actions" },
                         h(doc, "button", {
                           type: "button",
                           class: "av-tb-mini-btn",
                           dataset: { atlasTbAnnotateEdge: `${edgeFromId}->${edgeToId}` },
-                          title: "补全此函数调用的「A 靠 B 干什么」说明",
-                          text: hostCaps.canDispatchAgent ? "⚡ 补语义" : "✨ 补语义",
+                          title: bi("补全此函数调用的「A 靠 B 干什么」说明", "Annotate what this function relies on the target to do"),
+                          text: hostCaps.canDispatchAgent ? bi("⚡ 补语义", "⚡ Annotate") : bi("✨ 补语义", "✨ Annotate"),
                           onClick: () => {
                             void triggerSingleAnnotate({
                               target: { scope: "node", layer: "1d", targetId: `${edgeFromId}->${edgeToId}` },
-                              title: `补全调用语义「${edgeFromLabel} → ${edgeToLabel}」`,
-                              subtitle: `说明函数「${edgeFromLabel}」调用「${edgeToLabel}」(L${item.edge.line}) 具体完成什么任务。`,
+                              title: bi(`补全调用语义「${edgeFromLabel} → ${edgeToLabel}」`, `Annotate call "${edgeFromLabel} → ${edgeToLabel}"`),
+                              subtitle: bi(
+                                `说明函数「${edgeFromLabel}」调用「${edgeToLabel}」(L${item.edge.line}) 具体完成什么任务。`,
+                                `Explain what "${edgeFromLabel}" relies on "${edgeToLabel}" (L${item.edge.line}) to do.`,
+                              ),
                               prompt: [
-                                `Use Atlas's atlas_annotate${annotateRunHint()} to describe the Function Layer call relation "${edgeFromId}->${edgeToId}" in ${annotateTargetLabel()} in my conversation language:`,
+                                `Use Atlas's atlas_annotate${annotateRunHint()} to describe the Function Layer call relation "${edgeFromId}->${edgeToId}" in ${annotateTargetLabel()} ${langTargetPhrase()}:`,
                                 `- Inspect the call at ${item.edge.sourcePath || edgeFromId.split("#")[0]}:${item.edge.line} calling "${edgeToId}".`,
                                 `- Call atlas_annotate with targetType: "relation", target: "${edgeFromId}->${edgeToId}" with a concise one-line explanation of what "${edgeFromLabel}" relies on "${edgeToLabel}" to do.`,
                               ].join("\n"),
@@ -4052,7 +4344,7 @@ export function mountAtlasViewer(options) {
                         canPreview ? h(doc, "button", {
                           type: "button",
                           class: "av-tb-mini-btn",
-                          text: previewOpen ? "收起代码" : "看代码",
+                          text: previewOpen ? bi("收起代码", "Hide code") : bi("看代码", "Source"),
                           onClick: () => {
                             state.tbPreviewSym = previewOpen ? null : item.peerSymId;
                             renderInspector();
@@ -4061,19 +4353,19 @@ export function mountAtlasViewer(options) {
                         h(doc, "button", {
                           type: "button",
                           class: "av-tb-mini-btn",
-                          text: "跳至函数层 ↗",
+                          text: bi("跳至函数层 ↗", "Jump 1D ↗"),
                           onClick: () => drillIntoFile(item.peerPath, isModTop ? null : item.peerSymId),
                         }),
                       ),
                     ),
-                    item.edge.label ? h(doc, "div", { class: "av-rel-label", style: "font-size:11px;margin-top:2px;", text: `语义：${item.edge.label}` }) : null,
+                    item.edge.label ? h(doc, "div", { class: "av-rel-label", style: "font-size:11px;margin-top:2px;", text: `${bi("语义：", "Note: ")}${item.edge.label}` }) : null,
                   );
                   if (previewOpen && canPreview) {
                     const previewHost = h(doc, "div");
                     if (sourceCache.has(item.peerSymId)) {
                       previewHost.append(renderSourceLines(doc, sourceCache.get(item.peerSymId)));
                     } else {
-                      previewHost.append(h(doc, "div", { style: "font-size:11px;color:var(--text-dim);", text: "正在读取调用方源码…" }));
+                      previewHost.append(h(doc, "div", { style: "font-size:11px;color:var(--text-dim);", text: bi("正在读取调用方源码…", "Loading caller source…") }));
                       const sig = activeAbort ? activeAbort.signal : undefined;
                       void Promise.resolve(loadSource(item.peerSymId, sig)).then(res => {
                         if (destroyed) return;
@@ -4106,8 +4398,8 @@ export function mountAtlasViewer(options) {
                 renderInspector();
               },
             },
-              h(doc, "span", { text: `${open3 ? "▾" : "▸"} [结构层] ${peerSub.name}${rel3D?.label ? ` · ${rel3D.label}` : ""}` }),
-              h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: `${g3.files.size} 文件 · ${g3.count} 处` }),
+              h(doc, "span", { text: `${open3 ? "▾" : "▸"} [${localizeLayerShort("3d", currentLocale)}] ${peerSub.name}${rel3D?.label ? ` · ${rel3D.label}` : ""}` }),
+              h(doc, "span", { style: "font-size:10.5px;color:var(--text-dim);", text: bi(`${g3.files.size} 文件 · ${g3.count} 处`, `${g3.files.size}f · ${g3.count} refs`) }),
             ));
             if (open3) {
               const ch3 = h(doc, "div", { class: "av-tb-children" });
@@ -4132,12 +4424,12 @@ export function mountAtlasViewer(options) {
       h(doc, "div", { class: "av-risk-head" },
         h(doc, "span", {
           class: risk.source === "ai" ? "av-badge-ai" : "av-search-tag",
-          text: risk.source === "ai" ? "AI 检查点" : "静态实测",
+          text: risk.source === "ai" ? bi("AI 检查点", "AI Checkpoint") : bi("静态实测", "Measured"),
         }),
-        risk.stale ? h(doc, "span", { class: "av-badge-stale", text: "已过期" }) : null,
+        risk.stale ? h(doc, "span", { class: "av-badge-stale", text: bi("已过期", "Stale") }) : null,
         h(doc, "span", { text: risk.path }),
       ),
-      h(doc, "div", { text: risk.note }),
+      h(doc, "div", { text: localizeRiskNote(risk, currentLocale) }),
     );
     if (risk.callers?.length) {
       const chips = h(doc, "div", { class: "av-caller-chips" });
@@ -4146,7 +4438,7 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-caller-btn",
           text: `${basename(c.path)}#${c.name} ↗`,
-          title: `跳转到旁路调用方 ${c.path}`,
+          title: bi(`跳转到旁路调用方 ${c.path}`, `Jump to untouched caller ${c.path}`),
           onClick: () => drillIntoFile(c.path, c.id),
         }));
       }
@@ -4158,9 +4450,9 @@ export function mountAtlasViewer(options) {
   function mountCodeViewer(container, { path, symbolId, allowSymbolDiff }) {
     const tabs = h(doc, "div", { class: "av-code-tabs" });
     const choices = [];
-    if (allowSymbolDiff && symbolId && loadSymbolDiff) choices.push(["symbolDiff", english ? "Symbol diff" : "符号 Diff"]);
-    if (path && loadDiff) choices.push(["diff", english ? "File diff" : "整文件 Diff"]);
-    if (symbolId && loadSource) choices.push(["source", english ? "Source" : "源码"]);
+    if (allowSymbolDiff && symbolId && loadSymbolDiff) choices.push(["symbolDiff", bi("符号 Diff", "Symbol Diff")]);
+    if (path && loadDiff) choices.push(["diff", bi("整文件 Diff", "File Diff")]);
+    if (symbolId && loadSource) choices.push(["source", bi("源码", "Source")]);
     if (!choices.length) return;
 
     if (!choices.some(([k]) => k === state.codeTab)) state.codeTab = choices[0][0];
@@ -4168,24 +4460,28 @@ export function mountAtlasViewer(options) {
 
     function showSource(source) {
       const removed = symbolsById.get(symbolId)?.change === "removed";
-      if (onOpenSource && (source.path !== path || (removed && !source.historical))) {
-        codeHost.append(h(doc, "div", { role: "alert", text: "图谱源码版本已变化，请重新读取。" }));
+      if (onOpenExternalSource && (source.path !== path || (removed && !source.historical))) {
+        codeHost.append(h(doc, "div", { role: "alert",
+          text: bi("图谱源码版本已变化，请重新读取。", "The source revision changed. Refresh the graph to reload it."),
+        }));
         return;
       }
-      if (sourceLabels && source.historical) {
-        codeHost.append(h(doc, "span", { class: "av-search-tag", text: sourceLabels.historical }));
+      if (source.historical) {
+        codeHost.append(h(doc, "span", { class: "av-search-tag",
+          text: bi("保留源码 · 只读", "Retained source · Read-only"),
+        }));
       }
-      if (onOpenSource && sourceLabels && !removed && source.historical === false && source.sha256) {
+      if (onOpenExternalSource && !removed && source.historical === false && source.sha256) {
         const jump = h(doc, "button", {
           type: "button",
           class: "av-code-tab",
           dataset: { atlasPreviewOpenSource: "" },
-          text: sourceLabels.open,
+          text: bi("在工作间打开源码", "Open source in Workroom"),
           onClick: async () => {
             const signal = activeAbort?.signal;
             jump.disabled = true;
             try {
-              await onOpenSource(symbolId, source, signal);
+              await onOpenExternalSource(symbolId, source, signal);
             } catch (error) {
               if (!destroyed && !signal?.aborted) setStatus(error.message, "error");
             } finally {
@@ -4206,7 +4502,7 @@ export function mountAtlasViewer(options) {
           codeHost.append(renderDiffLines(doc, symDiffCache.get(symbolId).text));
           return;
         }
-        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取符号级 Diff…" }));
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: bi("正在读取符号级 Diff…", "Loading symbol diff…") }));
         const sig = activeAbort ? activeAbort.signal : undefined;
         void Promise.resolve(loadSymbolDiff(symbolId, sig)).then(res => {
           if (destroyed) return;
@@ -4223,7 +4519,7 @@ export function mountAtlasViewer(options) {
           codeHost.append(renderDiffLines(doc, diffCache.get(path).text));
           return;
         }
-        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取文件 Diff…" }));
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: bi("正在读取文件 Diff…", "Loading file diff…") }));
         const sig = activeAbort ? activeAbort.signal : undefined;
         void Promise.resolve(loadDiff(path, sig)).then(res => {
           if (destroyed) return;
@@ -4240,7 +4536,7 @@ export function mountAtlasViewer(options) {
           showSource(sourceCache.get(symbolId));
           return;
         }
-        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: "正在读取源码…" }));
+        codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: bi("正在读取源码…", "Loading source…") }));
         const sig = activeAbort ? activeAbort.signal : undefined;
         void Promise.resolve(loadSource(symbolId, sig)).then(res => {
           if (destroyed || sig?.aborted) return;
@@ -4270,7 +4566,7 @@ export function mountAtlasViewer(options) {
     }
 
     container.append(
-      h(doc, "div", { class: "av-ins-sec-title" }, h(doc, "span", { text: "代码与差异" }), tabs),
+      h(doc, "div", { class: "av-ins-sec-title" }, h(doc, "span", { text: bi("代码与差异", "Code & Diff") }), tabs),
       codeHost,
     );
     loadActive();
@@ -4306,7 +4602,7 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-ins-close",
           text: "×",
-          title: "关闭详情面板",
+          title: bi("关闭详情面板", "Close Inspector"),
           onClick: () => {
             state.selected = null;
             if (activeBoardResetHighlight) activeBoardResetHighlight();
@@ -4333,28 +4629,29 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-primary",
           dataset: { atlasLocateArch: "1" },
-          text: "在函数层定位 ↗",
+          text: bi("在函数层定位 ↗", "Locate in Function (1D) ↗"),
           onClick: () => drillIntoFile(step.path, step.symbolId || null),
         }),
         mod ? h(doc, "button", {
           type: "button",
           class: "av-btn-ghost",
-          text: `查看板块 ${mod.name}`,
+          text: bi(`查看板块 ${mod.name}`, `Open Module ${mod.name}`),
           onClick: () => { state.mode = "arch"; drillIntoModule(mod.id); },
         }) : null,
       ));
 
       if (step.summary) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: "函数说明" }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi("函数说明", "Summary") }),
           h(doc, "div", { text: step.summary }),
         ));
       }
 
-      if (step.changeNote) {
+      const stepNoteText = localizeStepChangeNote(step, currentLocale);
+      if (stepNoteText) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: "本步变化" }),
-          h(doc, "div", { text: step.changeNote }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi("本步变化", "Step Change") }),
+          h(doc, "div", { text: stepNoteText }),
         ));
       }
 
@@ -4365,7 +4662,7 @@ export function mountAtlasViewer(options) {
       const matchedRisks = (data.risks || []).filter(r => (step.symbolId ? r.symbolId === step.symbolId : r.path === step.path));
       if (matchedRisks.length) {
         const rSec = h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `关联风险与旁路边界 (${matchedRisks.length})` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`关联风险与旁路边界 (${matchedRisks.length})`, `Risks & Untouched Callers (${matchedRisks.length})`) }),
         );
         for (const r of matchedRisks) rSec.append(renderRiskCard(r));
         insBody.append(rSec);
@@ -4392,10 +4689,10 @@ export function mountAtlasViewer(options) {
             h(doc, "span", { class: "av-step-neighbor-label", text: `${idx + 1}. ${targetStep.label}` }),
           ));
         };
-        addNeighbor(stepIdx - 1, "← 上一步");
-        addNeighbor(stepIdx + 1, "下一步 →");
+        addNeighbor(stepIdx - 1, bi("← 上一步", "← Prev"));
+        addNeighbor(stepIdx + 1, bi("下一步 →", "Next →"));
         insBody.append(h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `所属链路上下文（第 ${stepIdx + 1}/${flowSteps.length} 步）` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`所属链路上下文（第 ${stepIdx + 1}/${flowSteps.length} 步）`, `Flow Context (Step ${stepIdx + 1}/${flowSteps.length})`) }),
           navList,
         ));
       }
@@ -4404,7 +4701,7 @@ export function mountAtlasViewer(options) {
 
     if (sel.kind === "module") {
       const mod = sel.data;
-      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: "功能层板块" }), h(doc, "span", { text: mod.scope }));
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: bi("功能层板块", "Functional Module (4D)") }), h(doc, "span", { text: mod.scope }));
       headTitle.textContent = mod.name;
 
       const actions = h(doc, "div", { class: "av-ins-actions" });
@@ -4412,7 +4709,9 @@ export function mountAtlasViewer(options) {
         actions.append(h(doc, "button", {
           type: "button",
           class: "av-btn-primary",
-          text: mod.hasSubmodules ? `进入结构层 (${mod.submoduleCount}) →` : `进入代码层 (${mod.fileCount}) →`,
+          text: mod.hasSubmodules
+            ? bi(`进入结构层 (${mod.submoduleCount}) →`, `Structural 3D (${mod.submoduleCount}) →`)
+            : bi(`进入代码层 (${mod.fileCount}) →`, `Code 2D (${mod.fileCount}) →`),
           onClick: () => drillIntoModule(mod.id),
         }));
       }
@@ -4420,7 +4719,7 @@ export function mountAtlasViewer(options) {
         actions.append(h(doc, "button", {
           type: "button",
           class: "av-btn-ghost",
-          text: "查看此板块改动流程 →",
+          text: bi("查看此板块改动流程 →", "View Module Change Flow →"),
           onClick: () => openFlowForModule(mod.id),
         }));
       }
@@ -4430,17 +4729,18 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "module" },
-          text: onAnnotate
-            ? (english ? "Annotate this module" : `${icon} 补全此板块`)
-            : `${icon} 补全此板块（含结构层）`,
+          text: onAnnotate ? bi("补全此板块", "Annotate this module") : bi(`${icon} 补全此板块（含结构层）`, `${icon} Annotate Module (+3D)`),
           onClick: () => {
             const connRels = (data.relations || []).filter(r => r.from === mod.id || r.to === mod.id).map(r => `${r.from}->${r.to}`);
             void triggerSingleAnnotate({
               target: { scope: "node", layer: "4d", targetId: mod.id },
-              title: `补全功能板块「${mod.name}」`,
-              subtitle: `为板块 ${mod.id} 补充职责、能力标签、内部结构子模块与相邻跨板块关系说明。`,
+              title: bi(`补全功能板块「${mod.name}」`, `Annotate Module "${mod.name}"`),
+              subtitle: bi(
+                `为板块 ${mod.id} 补充职责、能力标签、内部结构子模块与相邻跨板块关系说明。`,
+                `Annotate role, capabilities, internal 3D submodules, and neighboring relations for ${mod.id}.`,
+              ),
               prompt: [
-                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Functional Layer module "${mod.id}" (${mod.scope}) of ${annotateTargetLabel()} in my conversation language:`,
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Functional Layer module "${mod.id}" (${mod.scope}) of ${annotateTargetLabel()} ${langTargetPhrase()}:`,
                 `- Inspect entry files under ${mod.scope} and update targetType: "module", target: "${mod.id}" (name, summary, 2-4 capabilities).`,
                 mod.hasSubmodules ? `- Also refine its Structural Layer (3D) submodules via targetType: "submodule", target: "${mod.id}".` : "",
                 connRels.length ? `- Also ensure connected Functional Layer relations are explained ("A relies on B to ..."): ${connRels.join(", ")}` : "",
@@ -4451,14 +4751,15 @@ export function mountAtlasViewer(options) {
       }
       insBody.append(actions);
 
-      if (mod.summary || mod.autoSummary || mod.detail) {
+      const modSum = describeModuleSummary(mod, currentLocale);
+      if (modSum || mod.detail) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title" },
-            h(doc, "span", { text: "板块职责与能力概述" }),
-            renderSourceBadge(doc, mod.annotationSource, mod.stale),
+            h(doc, "span", { text: bi("板块职责与能力概述", "Module Responsibility") }),
+            renderSourceBadge(doc, mod.annotationSource, mod.stale, currentLocale),
           ),
-          mod.summary ? h(doc, "div", { text: mod.summary }) : null,
-          mod.autoSummary && mod.autoSummary !== mod.summary && mod.annotationSource !== "ai"
+          modSum ? h(doc, "div", { text: modSum }) : null,
+          currentLocale !== "en" && mod.autoSummary && mod.autoSummary !== mod.summary && mod.annotationSource !== "ai"
             ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: mod.autoSummary })
             : null,
           mod.detail ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: mod.detail }) : null,
@@ -4467,7 +4768,7 @@ export function mountAtlasViewer(options) {
 
       if (mod.capabilities?.length) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: "核心子能力" }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi("核心子能力", "Capabilities") }),
           h(doc, "div", { class: "av-caps", style: "flex-wrap:wrap;" }, mod.capabilities.map(c => h(doc, "span", { class: "av-cap", text: c }))),
         ));
       }
@@ -4475,7 +4776,7 @@ export function mountAtlasViewer(options) {
       const rels = (data.relations || []).filter(r => r.from === mod.id || r.to === mod.id);
       if (rels.length) {
         const sec = h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `协作关系：A 靠 B 干什么 (${rels.length})` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`协作关系：A 靠 B 干什么 (${rels.length})`, `Relations: A relies on B to… (${rels.length})`) }),
         );
         for (const r of rels) {
           const isOut = r.from === mod.id;
@@ -4486,8 +4787,8 @@ export function mountAtlasViewer(options) {
             onClick: () => { state.selected = { kind: "edge", id: `${r.from}->${r.to}`, data: { edge: r, dim: "4d" } }; renderInspector(); },
           },
             h(doc, "div", { class: "av-rel-top" },
-              h(doc, "span", { text: isOut ? `依赖 → ${peer?.name || r.to}` : `被 ${peer?.name || r.from} 依赖` }),
-              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: r.protocol ? "协议桥接" : `${r.calls}调用·${r.imports}导入` }),
+              h(doc, "span", { text: isOut ? bi(`依赖 → ${peer?.name || r.to}`, `Uses → ${peer?.name || r.to}`) : bi(`被 ${peer?.name || r.from} 依赖`, `Used by ${peer?.name || r.from}`) }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: r.protocol ? bi("协议桥接", "Protocol") : bi(`${r.calls}调用·${r.imports}导入`, `${r.calls}c·${r.imports}i`) }),
             ),
             r.label ? h(doc, "div", { class: "av-rel-label", text: r.label }) : null,
             r.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: r.samples.slice(0, 2).join("  |  ") }) : null,
@@ -4500,26 +4801,27 @@ export function mountAtlasViewer(options) {
 
     if (sel.kind === "submodule") {
       const sub = sel.data;
-      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: sub.isHub ? "结构层 · 共享底座" : "结构层 · 子模块" }), h(doc, "span", { text: `${sub.fileCount} 文件` }));
+      headKicker.append(
+        h(doc, "span", { class: "av-dim-tag", text: sub.isHub ? bi("结构层 · 共享底座", "Structural · Shared Hub") : bi("结构层 · 子模块", "Structural · Submodule") }),
+        h(doc, "span", { text: bi(`${sub.fileCount} 文件`, `${sub.fileCount} files`) }),
+      );
       headTitle.textContent = sub.name;
       const subIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
       insBody.append(h(doc, "div", { class: "av-ins-actions" },
-        h(doc, "button", { type: "button", class: "av-btn-primary", text: "进入代码层文件协作 →", onClick: () => drillIntoSubmodule(sub.moduleId, sub.id) }),
+        h(doc, "button", { type: "button", class: "av-btn-primary", text: bi("进入代码层文件协作 →", "Open Code Layer (2D) →"), onClick: () => drillIntoSubmodule(sub.moduleId, sub.id) }),
         h(doc, "button", {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "submodule" },
-          text: onAnnotate
-            ? (english ? "Annotate this submodule" : `${subIcon} 补全此子模块`)
-            : `${subIcon} 补全此子模块（含代码层）`,
+          text: onAnnotate ? bi("补全此子模块", "Annotate this submodule") : bi(`${subIcon} 补全此子模块（含代码层）`, `${subIcon} Annotate Submodule (+2D)`),
           onClick: () => {
             const batchPaths = (sub.paths || []).slice(0, 25);
             void triggerSingleAnnotate({
               target: { scope: "node", layer: "3d", targetId: sub.id },
-              title: `补全结构子模块「${sub.name}」及代码层文件`,
-              subtitle: `为子模块 ${sub.name} 及前 ${batchPaths.length} 个源码文件补充说明。`,
+              title: bi(`补全结构子模块「${sub.name}」及代码层文件`, `Annotate Submodule "${sub.name}" & Files`),
+              subtitle: bi(`为子模块 ${sub.name} 及前 ${batchPaths.length} 个源码文件补充说明。`, `Annotate submodule "${sub.name}" and its first ${batchPaths.length} files.`),
               prompt: [
-                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Structural Layer submodule "${sub.name}" (${sub.id}) and its Code Layer files in ${annotateTargetLabel()} in my conversation language:`,
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Structural Layer submodule "${sub.name}" (${sub.id}) and its Code Layer files in ${annotateTargetLabel()} ${langTargetPhrase()}:`,
                 `- Inspect these ${batchPaths.length} files and batch-call atlas_annotate with targetType: "file" for each:`,
                 ...batchPaths.map(p => `  - ${p}`),
                 `- Also refine the Structural Layer submodule summary for "${sub.moduleId}" if needed.`,
@@ -4528,14 +4830,15 @@ export function mountAtlasViewer(options) {
           },
         }),
       ));
-      if (sub.summary || sub.autoSummary) {
+      const subSum = describeSubmoduleSummary(sub, currentLocale);
+      if (subSum) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title" },
-            h(doc, "span", { text: "子模块职责" }),
-            renderSourceBadge(doc, sub.annotationSource, sub.stale),
+            h(doc, "span", { text: bi("子模块职责", "Submodule Role") }),
+            renderSourceBadge(doc, sub.annotationSource, sub.stale, currentLocale),
           ),
-          sub.summary ? h(doc, "div", { text: sub.summary }) : null,
-          sub.autoSummary && sub.autoSummary !== sub.summary && sub.annotationSource !== "ai"
+          h(doc, "div", { text: subSum }),
+          currentLocale !== "en" && sub.autoSummary && sub.autoSummary !== sub.summary && sub.annotationSource !== "ai"
             ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: sub.autoSummary })
             : null,
         ));
@@ -4548,7 +4851,7 @@ export function mountAtlasViewer(options) {
       ];
       if (extRows.length) {
         const eSec = h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `穿透功能板块的外延接口 (${extRows.length})` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`穿透功能板块的外延接口 (${extRows.length})`, `Cross-Boundary Links (${extRows.length})`) }),
         );
         for (const x of extRows) {
           const peer = findModule(x.moduleId);
@@ -4559,8 +4862,8 @@ export function mountAtlasViewer(options) {
             onClick: () => drillIntoModule(x.moduleId),
           },
             h(doc, "div", { class: "av-rel-top" },
-              h(doc, "span", { text: x.dir === "in" ? `◀ 来自外部板块：${peer?.name || x.moduleId}` : `▶ 指向外部板块：${peer?.name || x.moduleId}` }),
-              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${x.calls || 0}调用·${x.imports || 0}导入` }),
+              h(doc, "span", { text: x.dir === "in" ? bi(`◀ 来自外部板块：${peer?.name || x.moduleId}`, `◀ From external: ${peer?.name || x.moduleId}`) : bi(`▶ 指向外部板块：${peer?.name || x.moduleId}`, `▶ To external: ${peer?.name || x.moduleId}`) }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi(`${x.calls || 0}调用·${x.imports || 0}导入`, `${x.calls || 0}c·${x.imports || 0}i`) }),
             ),
             parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: parentRel.label }) : null,
             x.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: x.samples.slice(0, 2).join("  |  ") }) : null,
@@ -4570,14 +4873,14 @@ export function mountAtlasViewer(options) {
       }
 
       const fSec = h(doc, "div", { class: "av-ins-section" },
-        h(doc, "div", { class: "av-ins-sec-title", text: `包含文件 (前 12 / ${sub.paths.length})` }),
+        h(doc, "div", { class: "av-ins-sec-title", text: bi(`包含文件 (前 12 / ${sub.paths.length})`, `Files (Top 12 / ${sub.paths.length})`) }),
       );
       for (const p of sub.paths.slice(0, 12)) {
         fSec.append(h(doc, "button", {
           type: "button",
           class: "av-rel-row",
           onClick: () => drillIntoFile(p),
-        }, h(doc, "div", { class: "av-rel-top" }, h(doc, "span", { text: basename(p) }), h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: "函数层 →" }))));
+        }, h(doc, "div", { class: "av-rel-top" }, h(doc, "span", { text: basename(p) }), h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi("函数层 →", "1D →") }))));
       }
       insBody.append(fSec);
       return;
@@ -4594,10 +4897,11 @@ export function mountAtlasViewer(options) {
         : dim === "3d" ? (findSubmodule(edge.to)?.name || edge.to)
         : dim === "1d" ? symLabel(edge.to)
         : basename(edge.to);
+      const dimName = localizeLayer(dim, currentLocale);
       headKicker.append(
-        h(doc, "span", { class: "av-dim-tag", text: `${LAYER_TITLES[dim] || dim}关系` }),
-        edge.protocol ? h(doc, "span", { class: "av-badge-proto", text: "跨语言协议桥接" }) : null,
-        dim === "1d" && edge.line ? h(doc, "span", { text: `调用行 L${edge.line}` }) : null,
+        h(doc, "span", { class: "av-dim-tag", text: bi(`${dimName}关系`, `${dimName} Relation`) }),
+        edge.protocol ? h(doc, "span", { class: "av-badge-proto", text: bi("跨语言协议桥接", "Protocol Bridge") }) : null,
+        dim === "1d" && edge.line ? h(doc, "span", { text: bi(`调用行 L${edge.line}`, `Line L${edge.line}`) }) : null,
       );
       headTitle.textContent = `${fromName} → ${toName}`;
 
@@ -4605,27 +4909,27 @@ export function mountAtlasViewer(options) {
       const edgeActions = h(doc, "div", { class: "av-ins-actions" });
       if (dim === "4d") {
         edgeActions.append(
-          h(doc, "button", { type: "button", class: "av-btn-ghost", text: `进入 ${fromName} →`, onClick: () => drillIntoModule(edge.from) }),
-          h(doc, "button", { type: "button", class: "av-btn-primary", text: `进入 ${toName} →`, onClick: () => drillIntoModule(edge.to) }),
+          h(doc, "button", { type: "button", class: "av-btn-ghost", text: bi(`进入 ${fromName} →`, `Open ${fromName} →`), onClick: () => drillIntoModule(edge.from) }),
+          h(doc, "button", { type: "button", class: "av-btn-primary", text: bi(`进入 ${toName} →`, `Open ${toName} →`), onClick: () => drillIntoModule(edge.to) }),
         );
       } else if (dim === "1d") {
         const srcSym = symbolsById.get(edge.from);
         const dstSym = symbolsById.get(edge.to);
-        if (srcSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-ghost", text: `查看 ${fromName}`, onClick: () => select1DSymbol(srcSym) }));
-        if (dstSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-primary", text: `查看 ${toName}`, onClick: () => select1DSymbol(dstSym) }));
+        if (srcSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-ghost", text: bi(`查看 ${fromName}`, `Inspect ${fromName}`), onClick: () => select1DSymbol(srcSym) }));
+        if (dstSym) edgeActions.append(h(doc, "button", { type: "button", class: "av-btn-primary", text: bi(`查看 ${toName}`, `Inspect ${toName}`), onClick: () => select1DSymbol(dstSym) }));
       }
       edgeActions.append(h(doc, "button", {
         type: "button",
         class: "av-btn-violet",
         dataset: { atlasAnnotateOne: "edge" },
-        text: onAnnotate && english ? "Annotate this relationship" : `${edgeIcon} 补全此关系语义`,
+        text: onAnnotate ? bi("补全此关系语义", "Annotate this relationship") : bi(`${edgeIcon} 补全此关系语义`, `${edgeIcon} Annotate Relation`),
         onClick: () => {
           void triggerSingleAnnotate({
             target: { scope: "node", layer: dim, targetId: `${edge.from}->${edge.to}` },
-            title: `补全${LAYER_TITLES[dim] || ""}关系「${fromName} → ${toName}」`,
-            subtitle: `说明「${fromName}」依赖「${toName}」具体完成什么职责。`,
+            title: bi(`补全${dimName}关系「${fromName} → ${toName}」`, `Annotate ${dimName} Relation "${fromName} → ${toName}"`),
+            subtitle: bi(`说明「${fromName}」依赖「${toName}」具体完成什么职责。`, `Explain what "${fromName}" relies on "${toName}" to do.`),
             prompt: [
-              `Use Atlas's atlas_annotate${annotateRunHint()} to describe the ${LAYER_TITLES[dim] || dim} (${dim.toUpperCase()}) relation "${edge.from}->${edge.to}" in ${annotateTargetLabel()} in my conversation language:`,
+              `Use Atlas's atlas_annotate${annotateRunHint()} to describe the ${localizeLayer(dim, "en")} (${dim.toUpperCase()}) relation "${edge.from}->${edge.to}" in ${annotateTargetLabel()} ${langTargetPhrase()}:`,
               `- Inspect the call sites between "${edge.from}" and "${edge.to}"${edge.line ? ` (line ${edge.line})` : ""}${edge.samples?.length ? ` (samples: ${edge.samples.join(", ")})` : ""}.`,
               `- Call atlas_annotate with targetType: "relation", target: "${edge.from}->${edge.to}" explaining concretely what "${fromName}" relies on "${toName}" to do.`,
             ].join("\n"),
@@ -4635,22 +4939,22 @@ export function mountAtlasViewer(options) {
       insBody.append(edgeActions);
 
       insBody.append(h(doc, "div", { class: "av-ins-section" },
-        h(doc, "div", { class: "av-ins-sec-title", text: "协作语义（A 靠 B 干什么）" }),
-        h(doc, "div", { class: "av-rel-label", text: edge.label || "（尚未补充 AI 语义标注，以下为实测底层调用）" }),
+        h(doc, "div", { class: "av-ins-sec-title", text: bi("协作语义（A 靠 B 干什么）", "Semantics (A relies on B to…)") }),
+        h(doc, "div", { class: "av-rel-label", text: edge.label || bi("（尚未补充 AI 语义标注，以下为实测底层调用）", "(Not yet annotated — measured static edges shown below)") }),
         h(doc, "div", {
           style: "font-size:12px;color:var(--text-muted);",
           text: edge.protocol
-            ? "运行时跨语言协议/IPC 桥接（无直接静态 import）"
+            ? bi("运行时跨语言协议/IPC 桥接（无直接静态 import）", "Runtime cross-language protocol/IPC bridge (no static import)")
             : dim === "1d"
-              ? `实测函数调用：第 ${edge.line || "?"} 行`
-              : `实测：${edge.calls || 0} 次调用 · ${edge.imports || 0} 次导入`,
+              ? bi(`实测函数调用：第 ${edge.line || "?"} 行`, `Measured function call at line ${edge.line || "?"}`)
+              : bi(`实测：${edge.calls || 0} 次调用 · ${edge.imports || 0} 次导入`, `Measured: ${edge.calls || 0} calls · ${edge.imports || 0} imports`),
         }),
       ));
 
       // Fractal Structural Decomposition of a Functional Relation!
       if (edge.subBreakdown?.length) {
         const bSec = h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `向下拆解：由以下结构子模块承接 (${edge.subBreakdown.length})` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`向下拆解：由以下结构子模块承接 (${edge.subBreakdown.length})`, `Submodule Breakdown (${edge.subBreakdown.length})`) }),
         );
         for (const b of edge.subBreakdown.slice(0, 8)) {
           const fs = b.fromSub ? findSubmodule(b.fromSub) : null;
@@ -4666,7 +4970,7 @@ export function mountAtlasViewer(options) {
           },
             h(doc, "div", { class: "av-rel-top" },
               h(doc, "span", { text: `${fs?.name || fromName} → ${ts?.name || toName}` }),
-              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${b.calls}调用·${b.imports}导入` }),
+              h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi(`${b.calls}调用·${b.imports}导入`, `${b.calls}c·${b.imports}i`) }),
             ),
             b.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: b.samples.join("  |  ") }) : null,
           ));
@@ -4675,7 +4979,7 @@ export function mountAtlasViewer(options) {
       }
 
       if (edge.samples?.length) {
-        const sSec = h(doc, "div", { class: "av-ins-section" }, h(doc, "div", { class: "av-ins-sec-title", text: "真实底层调用样本" }));
+        const sSec = h(doc, "div", { class: "av-ins-section" }, h(doc, "div", { class: "av-ins-sec-title", text: bi("真实底层调用样本", "Measured Call Samples") }));
         for (const sample of edge.samples) sSec.append(h(doc, "div", { class: "av-rel-samples", text: sample }));
         insBody.append(sSec);
       }
@@ -4684,18 +4988,18 @@ export function mountAtlasViewer(options) {
 
     if (sel.kind === "portal") {
       const { portal, side } = sel.data;
-      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: side === "in" ? "外部上游端口" : "外部下游端口" }), h(doc, "span", { text: portal.tag }));
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: side === "in" ? bi("外部上游端口", "Upstream Portal") : bi("外部下游端口", "Downstream Portal") }), h(doc, "span", { text: portal.tag }));
       headTitle.textContent = portal.label;
       insBody.append(h(doc, "div", { class: "av-ins-actions" },
         h(doc, "button", {
           type: "button",
           class: "av-btn-primary",
-          text: portal.submoduleId ? `进入该结构子模块 →` : `进入该功能板块 →`,
+          text: portal.submoduleId ? bi("进入该结构子模块 →", "Open Submodule (3D) →") : bi("进入该功能板块 →", "Open Module (4D) →"),
           onClick: () => { if (portal.submoduleId) drillIntoSubmodule(portal.moduleId, portal.submoduleId); else drillIntoModule(portal.moduleId); },
         }),
       ));
       const eSec = h(doc, "div", { class: "av-ins-section" },
-        h(doc, "div", { class: "av-ins-sec-title", text: `穿透边界的文件调用 (${portal.edges.length})` }),
+        h(doc, "div", { class: "av-ins-sec-title", text: bi(`穿透边界的文件调用 (${portal.edges.length})`, `Boundary-Crossing File Calls (${portal.edges.length})`) }),
       );
       for (const fe of portal.edges.slice(0, 12)) {
         eSec.append(h(doc, "button", {
@@ -4705,7 +5009,7 @@ export function mountAtlasViewer(options) {
         },
           h(doc, "div", { class: "av-rel-top" },
             h(doc, "span", { text: `${basename(fe.from)} → ${basename(fe.to)}` }),
-            h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: `${fe.calls}调用·${fe.imports}导入` }),
+            h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi(`${fe.calls}调用·${fe.imports}导入`, `${fe.calls}c·${fe.imports}i`) }),
           ),
           fe.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: fe.samples.slice(0, 2).join("  |  ") }) : null,
         ));
@@ -4716,26 +5020,24 @@ export function mountAtlasViewer(options) {
 
     if (sel.kind === "file") {
       const f = sel.data;
-      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: "代码层文件" }), h(doc, "span", { text: f.path }));
+      headKicker.append(h(doc, "span", { class: "av-dim-tag", text: bi("代码层文件", "Code File (2D)") }), h(doc, "span", { text: f.path }));
       headTitle.textContent = basename(f.path);
       const fileIcon = hostCaps.canDispatchAgent ? "⚡" : "✨";
       insBody.append(h(doc, "div", { class: "av-ins-actions" },
-        h(doc, "button", { type: "button", class: "av-btn-primary", text: "进入函数层与逐级溯源 →", onClick: () => drillIntoFile(f.path) }),
+        h(doc, "button", { type: "button", class: "av-btn-primary", text: bi("进入函数层与逐级溯源 →", "Open Function Layer (1D) →"), onClick: () => drillIntoFile(f.path) }),
         h(doc, "button", {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "file" },
-          text: onAnnotate
-            ? (english ? "Annotate this file" : `${fileIcon} 补全此文件`)
-            : `${fileIcon} 补全此文件（含函数层）`,
+          text: onAnnotate ? bi("补全此文件", "Annotate this file") : bi(`${fileIcon} 补全此文件（含函数层）`, `${fileIcon} Annotate File (+1D)`),
           onClick: () => {
             const fSyms = (symbolsByPath.get(f.path) || []).slice(0, 30);
             void triggerSingleAnnotate({
               target: { scope: "node", layer: "2d", targetId: f.path },
-              title: `补全文件「${basename(f.path)}」及内部函数`,
-              subtitle: `读取 ${f.path} 并一次补全该源码文件与内部关键函数/类注释。`,
+              title: bi(`补全文件「${basename(f.path)}」及内部函数`, `Annotate File "${basename(f.path)}" & Symbols`),
+              subtitle: bi(`读取 ${f.path} 并一次补全该源码文件与内部关键函数/类注释。`, `Read ${f.path} and annotate this file along with its key functions/classes.`),
               prompt: [
-                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Code Layer file "${f.path}" and its Function Layer symbols in ${annotateTargetLabel()} in my conversation language:`,
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Code Layer file "${f.path}" and its Function Layer symbols in ${annotateTargetLabel()} ${langTargetPhrase()}:`,
                 `- Read "${f.path}" and batch-call atlas_annotate:`,
                 `  1) targetType: "file", target: "${f.path}" (concise summary & optional detail)`,
                 fSyms.length
@@ -4746,14 +5048,15 @@ export function mountAtlasViewer(options) {
           },
         }),
       ));
-      if (f.summary || f.autoSummary || f.detail) {
+      const fSum = describeFileSummary(f, currentLocale);
+      if (fSum || f.detail) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title" },
-            h(doc, "span", { text: "文件职责" }),
-            renderSourceBadge(doc, f.annotationSource, f.stale),
+            h(doc, "span", { text: bi("文件职责", "File Role") }),
+            renderSourceBadge(doc, f.annotationSource, f.stale, currentLocale),
           ),
-          f.summary ? h(doc, "div", { text: f.summary }) : null,
-          f.autoSummary && f.autoSummary !== f.summary && f.annotationSource !== "ai"
+          fSum ? h(doc, "div", { text: fSum }) : null,
+          currentLocale !== "en" && f.autoSummary && f.autoSummary !== f.summary && f.annotationSource !== "ai"
             ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: f.autoSummary })
             : null,
           f.detail ? h(doc, "div", { style: "color:var(--text-muted);font-size:12px;", text: f.detail }) : null,
@@ -4770,7 +5073,7 @@ export function mountAtlasViewer(options) {
     if (sel.kind === "symbol") {
       const sym = sel.data;
       headKicker.append(
-        h(doc, "span", { class: "av-dim-tag", text: `函数层 · ${symKindLabel(sym.kind)}`, title: sym.kind }),
+        h(doc, "span", { class: "av-dim-tag", text: `${localizeLayer("1d", currentLocale)} · ${symKindLabel(sym.kind, currentLocale)}`, title: sym.kind }),
         h(doc, "span", { text: `${sym.path}:${sym.startLine}-${sym.endLine}` }),
       );
       headTitle.textContent = sym.qualifiedName || sym.name;
@@ -4780,14 +5083,14 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "symbol" },
-          text: onAnnotate && english ? "Annotate this symbol" : `${symIcon} 补全此函数注释`,
+          text: onAnnotate ? bi("补全此函数注释", "Annotate this symbol") : bi(`${symIcon} 补全此函数注释`, `${symIcon} Annotate Symbol`),
           onClick: () => {
             void triggerSingleAnnotate({
               target: { scope: "node", layer: "1d", targetId: sym.id },
-              title: `补全函数「${sym.qualifiedName || sym.name}」`,
-              subtitle: `读取 ${sym.path}:${sym.startLine}-${sym.endLine} 并写入该函数的精准注释。`,
+              title: bi(`补全函数「${sym.qualifiedName || sym.name}」`, `Annotate Symbol "${sym.qualifiedName || sym.name}"`),
+              subtitle: bi(`读取 ${sym.path}:${sym.startLine}-${sym.endLine} 并写入该函数的精准注释。`, `Read ${sym.path}:${sym.startLine}-${sym.endLine} and record its summary.`),
               prompt: [
-                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Function Layer symbol "${sym.id}" (${sym.path}:${sym.startLine}-${sym.endLine}) in ${annotateTargetLabel()} in my conversation language:`,
+                `Use Atlas's atlas_annotate${annotateRunHint()} to annotate Function Layer symbol "${sym.id}" (${sym.path}:${sym.startLine}-${sym.endLine}) in ${annotateTargetLabel()} ${langTargetPhrase()}:`,
                 `- Read lines ${sym.startLine}-${sym.endLine} of "${sym.path}".`,
                 `- Call atlas_annotate with targetType: "symbol", target: "${sym.id}" (clear beginner-friendly summary and optional detail).`,
               ].join("\n"),
@@ -4801,12 +5104,13 @@ export function mountAtlasViewer(options) {
         (symSlice?.externalEdges || []).filter(e => e.target === sym.id).length,
         (symSlice?.externalEdges || []).filter(e => e.source === sym.id).length,
         (symSlice?.internalEdges || []).filter(e => e.source === sym.id).length,
+        currentLocale,
       );
       if (sym.signature || symDesc || sym.detail) {
         insBody.append(h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title" },
-            h(doc, "span", { text: "函数职责说明" }),
-            renderSourceBadge(doc, sym.annotationSource || (sym.doc ? "doc" : "facts"), sym.stale),
+            h(doc, "span", { text: bi("函数职责说明", "Symbol Summary") }),
+            renderSourceBadge(doc, sym.annotationSource || (sym.doc ? "doc" : "facts"), sym.stale, currentLocale),
           ),
           sym.signature ? h(doc, "div", { class: "av-rel-samples", text: sym.signature }) : null,
           symDesc ? h(doc, "div", { text: symDesc }) : null,
@@ -4824,7 +5128,7 @@ export function mountAtlasViewer(options) {
       const symRisks = (data.risks || []).filter(r => r.symbolId === sym.id);
       if (symRisks.length) {
         const rSec = h(doc, "div", { class: "av-ins-section" },
-          h(doc, "div", { class: "av-ins-sec-title", text: `边界与风险 (${symRisks.length})` }),
+          h(doc, "div", { class: "av-ins-sec-title", text: bi(`边界与风险 (${symRisks.length})`, `Boundary & Risks (${symRisks.length})`) }),
         );
         for (const r of symRisks) rSec.append(renderRiskCard(r));
         insBody.append(rSec);
@@ -4833,9 +5137,28 @@ export function mountAtlasViewer(options) {
   }
 
   // ---------------- Top Header Sync & Full Render ----------------
+  function syncStaticLocaleText() {
+    modeFlowLabelEl.textContent = bi("改动流程", "Change Flow");
+    modeArchBtn.textContent = bi("架构总览", "Architecture");
+    searchInput.setAttribute("placeholder", bi("搜索板块 / 文件 / 符号  /", "Search modules / files / symbols  /"));
+    refreshBtn.textContent = bi("刷新", "Refresh");
+    localeBtn.textContent = currentLocale === "en" ? "中" : "EN";
+    localeBtn.setAttribute("title", currentLocale === "en" ? "切换为中文" : "Switch to English");
+    localeBtn.setAttribute("aria-label", currentLocale === "en" ? "切换为中文" : "Switch UI language to English");
+    themeBtn.setAttribute(
+      "title",
+      currentTheme === "light" ? bi("切换为深色主题", "Switch to Dark theme") : bi("切换为浅色主题", "Switch to Light theme"),
+    );
+    themeBtn.setAttribute("aria-label", bi("切换浅色或深色主题", "Toggle Light or Dark theme"));
+    if (!payload) {
+      titleEl.textContent = bi("Atlas 图谱", "Modot Atlas");
+      scopeText.textContent = bi("工作区", "Workspace");
+    }
+  }
+
   function renderHeader() {
     if (!payload) return;
-    titleEl.textContent = payload.projectName || "Atlas 图谱";
+    titleEl.textContent = payload.projectName || bi("Atlas 图谱", "Modot Atlas");
     const impact = ov()?.impact || { scale: "local", changedFileCount: 0 };
     const changed = impact.changedFileCount || 0;
     const prodChanged = (ov()?.modules || []).some(
@@ -4847,26 +5170,28 @@ export function mountAtlasViewer(options) {
     flowCountEl.classList.toggle("is-peripheral-only", peripheralOnly);
     modeFlowBtn.setAttribute(
       "title",
-      peripheralOnly ? "仅测试 / 外围板块有改动（点击仍可查看改动流程）" : "查看本次改动流程与影响范围",
+      peripheralOnly
+        ? bi("仅测试 / 外围板块有改动（点击仍可查看改动流程）", "Only test / peripheral modules changed (click to inspect Change Flow)")
+        : bi("查看本次改动流程与影响范围", "Inspect Change Flow and impact scope"),
     );
 
     modeFlowBtn.classList.toggle("is-active", state.mode === "flow");
     modeArchBtn.classList.toggle("is-active", state.mode === "arch");
 
     scopeDot.className = `av-dot av-dot-${impact.scale || "local"}`;
-    scopeText.textContent = scopeDisplayTitle(payload, hostLocale);
+    scopeText.textContent = scopeDisplayTitle(payload, currentLocale);
   }
 
   function renderProgressIntoStage() {
     clearStage();
     if (!progressState) {
-      stage.append(h(doc, "div", { class: "av-empty", text: "请选择或打开项目图谱" }));
+      stage.append(h(doc, "div", { class: "av-empty", text: bi("请选择或打开项目图谱", "Select or open a project graph") }));
       return;
     }
     const pct = clamp(Number(progressState.percent) || 0, 0, 100);
     const stepBadge = progressState.step && progressState.totalSteps
-      ? `步骤 ${progressState.step}/${progressState.totalSteps}`
-      : "加载中";
+      ? bi(`步骤 ${progressState.step}/${progressState.totalSteps}`, `Step ${progressState.step}/${progressState.totalSteps}`)
+      : bi("加载中", "Loading");
     const elapsed = Number.isFinite(progressState.elapsedMs) && progressState.elapsedMs > 0
       ? `${(progressState.elapsedMs / 1000).toFixed(1)}s`
       : "";
@@ -4878,13 +5203,13 @@ export function mountAtlasViewer(options) {
           h(doc, "div", { class: "av-loader-head" },
             h(doc, "div", { class: "av-loader-title" },
               h(doc, "span", { class: "av-dim-tag", text: stepBadge }),
-              h(doc, "span", { text: progressState.label || "正在加载图谱…" }),
+              h(doc, "span", { text: localizeProgressLabel(progressState, currentLocale) }),
             ),
             h(doc, "span", { class: "av-loader-pct", text: `${pct}%` }),
           ),
           h(doc, "div", { class: "av-loader-bar" }, fill),
           h(doc, "div", { class: "av-loader-detail" },
-            h(doc, "span", { text: progressState.detail || "正在分析项目代码结构，请稍候…" }),
+            h(doc, "span", { text: localizeProgressDetail(progressState, currentLocale) }),
             elapsed ? h(doc, "span", { text: elapsed }) : null,
           ),
         ),
@@ -5094,8 +5419,9 @@ export function mountAtlasViewer(options) {
         const stepTag = progressState.step && progressState.totalSteps
           ? `[${progressState.step}/${progressState.totalSteps}] `
           : "";
-        const det = progressState.detail ? ` · ${progressState.detail}` : "";
-        setStatus(`${stepTag}${progressState.label || "加载中…"} (${pct}%)${det}`);
+        const detText = localizeProgressDetail(progressState, currentLocale);
+        const det = progressState.detail && detText ? ` · ${detText}` : "";
+        setStatus(`${stepTag}${localizeProgressLabel(progressState, currentLocale)} (${pct}%)${det}`);
       } else {
         renderProgressIntoStage();
       }
@@ -5124,7 +5450,7 @@ export function mountAtlasViewer(options) {
             type: "button",
             class: "av-btn-primary",
             dataset: { atlasUpdateRefresh: "1" },
-            text: notice.actionLabel || "立即刷新",
+            text: notice.actionLabel || bi("立即刷新", "Refresh"),
             onClick: () => {
               setUpdateNotice(null);
               notice.onAction();
@@ -5135,7 +5461,7 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-ins-close",
           text: "×",
-          title: "暂不提醒",
+          title: bi("暂不提醒", "Dismiss"),
           onClick: () => setUpdateNotice(null),
         }),
       ),
@@ -5149,9 +5475,32 @@ export function mountAtlasViewer(options) {
     const next = theme === "light" ? "light" : "dark";
     currentTheme = next;
     shell.dataset.theme = next;
-    if (!hostTheme && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = next;
+    if (!root.host && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = next;
     themeBtn.textContent = next === "light" ? "☾" : "☀";
-    themeBtn.setAttribute("title", next === "light" ? "切换为深色主题" : "切换为浅色主题");
+    themeBtn.setAttribute(
+      "title",
+      next === "light" ? bi("切换为深色主题", "Switch to Dark theme") : bi("切换为浅色主题", "Switch to Light theme"),
+    );
+  }
+
+  function setLocale(nextLocale, { fromHost = false } = {}) {
+    if (destroyed) return;
+    if (fromHost && userPinnedLocale) return;
+    const next = normalizeAtlasLocale(nextLocale);
+    const changed = next !== currentLocale;
+    currentLocale = next;
+    shell.dataset.locale = next;
+    if (!root.host && doc.documentElement?.dataset) doc.documentElement.dataset.atlasLocale = next;
+    syncStaticLocaleText();
+    if (changed) {
+      closeAnnotateModal();
+      renderAll();
+      if (typeof onLocaleChange === "function") onLocaleChange(next);
+    }
+  }
+
+  function getLocale() {
+    return currentLocale;
   }
 
   function setBusy(busy) {
@@ -5200,7 +5549,7 @@ export function mountAtlasViewer(options) {
   }
 
   return {
-    setGraph, setSubBar, setStatus, setProgress, setUpdateNotice, setTheme,
+    setGraph, setSubBar, setStatus, setProgress, setUpdateNotice, setTheme, setLocale, getLocale,
     setBusy, setHostCapabilities, setDisplayModeAction, focusFile, destroy,
   };
 }

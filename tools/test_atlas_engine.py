@@ -7,10 +7,11 @@ import tempfile
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
-from atlas_core import behavior, engine
+from atlas_core import engine
 from atlas_core.boundaries import BoundaryError
 from atlas_core.engine import AtlasEngine, ScanLimits, graph_delta
 
@@ -136,6 +137,141 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn(".env", after.files)
         self.assertIn(("notes.md", "modified"), {(row["path"], row["change"]) for row in delta["codeGraph"]["files"]})
         self.assertFalse(any(node["path"] == "notes.md" for node in delta["codeGraph"]["nodes"]))
+
+    def test_code_only_graph_filters_files_before_head_and_working_scan_limits(self):
+        git, command = self._git()
+        command("init")
+        typescript = Mock()
+        typescript.extract.return_value = {"nodes": [], "edges": [], "unresolved": []}
+        ts_inputs = {
+            "web/main.ts": "export const value = 1;",
+            "web/helper.js": "export const helper = 2;",
+            "web/tsconfig.json": "{}",
+            "jsconfig.json": "{}",
+            "package.json": "{}",
+        }
+        inputs = {"entry.py": "def value(): return 1\n", "atlas.boundaries.json": '{"modules": {}}', **ts_inputs}
+        for path, source in inputs.items():
+            self.write(path, source)
+        self.write("a-run.json", " " * 256)
+        self.write("notes.md", "extra file above the count limit")
+        command("add", "--", ".")
+        command("-c", "user.name=Atlas", "-c", "user.email=atlas@example.test", "commit", "-m", "fixture")
+
+        limits = ScanLimits(128, len(inputs))
+        worktree_engine = AtlasEngine(self.root, self.cache, limits, typescript=typescript, code_only=True)
+        base = worktree_engine.git_snapshot("HEAD", git)
+        working = worktree_engine.scan()
+        self.assertEqual(base.files, working.files)
+        self.assertEqual(set(inputs), set(working.files))
+        self.assertEqual(tuple(sorted(inputs)), worktree_engine.files_read)
+        self.assertEqual([((ts_inputs,), {}), ((ts_inputs,), {})], typescript.extract.call_args_list)
+
+        self.write("a-run.json", " " * 512)
+        self.assertEqual(working.revision, worktree_engine.scan(["a-run.json"]).revision)
+        self.assertEqual((), worktree_engine.files_read)
+        self.write("entry.py", "def value(): return 2\n")
+        changed = worktree_engine.scan(["entry.py", "a-run.json"])
+        self.assertNotEqual(base.revision, changed.revision)
+        self.assertEqual(("entry.py",), worktree_engine.files_read)
+
+        generic = AtlasEngine(self.root, self.cache, limits, typescript=typescript)
+        with self.assertRaisesRegex(BoundaryError, "max_file_bytes: a-run.json"):
+            generic.git_snapshot("HEAD", git)
+        with self.assertRaisesRegex(BoundaryError, "max_file_bytes: a-run.json"):
+            generic.scan()
+
+    def test_full_scan_filters_directories_and_files_before_stating_them(self):
+        self.write("entry.py", "def entry(): pass\n")
+        self.write(".scratch/kept/fixture.py", "def fixture(): pass\n")
+        self.write(".scratch/kept/generated.py", "pass\n" * 256)
+        self.write(".scratch/old/generated.py", "pass\n" * 256)
+        tracked = {".scratch", ".scratch/kept", ".scratch/kept/fixture.py"}
+
+        def include(path):
+            return not path.startswith(".scratch/") or path in tracked
+
+        worktree_engine = AtlasEngine(self.root, self.cache, ScanLimits(128, 2), code_only=True)
+        with patch.object(Path, "lstat", autospec=True, side_effect=Path.lstat) as lstat:
+            snapshot = worktree_engine.scan(walk_filter=include)
+        checked = {call.args[0] for call in lstat.call_args_list}
+        self.assertIn(self.root / ".scratch/kept/fixture.py", checked)
+        self.assertNotIn(self.root / ".scratch/kept/generated.py", checked)
+        self.assertNotIn(self.root / ".scratch/old", checked)
+        self.assertEqual({"entry.py", ".scratch/kept/fixture.py"}, set(snapshot.files))
+        with self.assertRaisesRegex(BoundaryError, "max_file_bytes: .scratch/kept/generated.py"):
+            worktree_engine.scan()
+
+    def test_worktree_snapshot_reopens_and_reads_only_real_edits(self):
+        self.write("caller.py", "from worker import value\ndef execute(): return value()\n")
+        self.write("worker.py", "def value(): return 1\n")
+        self.write("atlas.boundaries.json", '{"modules":{"worker":["worker.py"]}}')
+        self.write("secrets/private.py", "def protected(): pass\n")
+        self.write("excluded/build.py", "def generated(): pass\n")
+
+        def include(path):
+            return path != "excluded"
+
+        first = self.engine.scan_worktree(walk_filter=include, source_scope="selected")
+        self.assertEqual(("atlas.boundaries.json", "caller.py", "worker.py"), self.engine.files_read)
+        archive = next(self.cache.glob("*/worktree-*.zip"))
+        with ZipFile(archive) as sources:
+            self.assertEqual({"index.json", "sources/atlas.boundaries.json", "sources/caller.py", "sources/worker.py"},
+                             set(sources.namelist()))
+
+        reloaded = AtlasEngine(self.root, self.cache, self.engine.limits)
+        self.assertIsNone(reloaded.load_worktree_snapshot("different-scope"))
+        self.assertEqual(first, reloaded.load_worktree_snapshot("selected"))
+        self.assertEqual(first, reloaded.load_snapshot(first.revision))
+        with patch.object(reloaded.python, "extract", side_effect=AssertionError("unchanged facts were recomputed")):
+            self.assertEqual(first, reloaded.scan_worktree(first, walk_filter=include, source_scope="selected"))
+        self.assertEqual((), reloaded.files_read)
+
+        worker = self.root / "worker.py"
+        before = worker.stat()
+        self.write("worker.py", "def value(): return 2\n")
+        os.utime(worker, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(before.st_mtime_ns, worker.stat().st_mtime_ns)
+        latest = reloaded.scan_worktree(first, walk_filter=include, source_scope="selected")
+        self.assertEqual(("worker.py",), reloaded.files_read)
+        self.assertNotEqual(first.revision, latest.revision)
+        self.assertEqual(first.files["caller.py"], latest.files["caller.py"])
+        self.assertTrue(any(row["target"] == "worker.py#value" for row in latest.edges))
+
+        (self.root / "caller.py").rename(self.root / "renamed.py")
+        self.write("new.py", "def fresh(): return 3\n")
+        (self.root / "worker.py").unlink()
+        final = reloaded.scan_worktree(latest, walk_filter=include, source_scope="selected")
+        self.assertEqual(("new.py", "renamed.py"), reloaded.files_read)
+        self.assertEqual({"atlas.boundaries.json", "new.py", "renamed.py"}, set(final.files))
+        self.assertFalse(any(row["target"] == "worker.py#value" for row in final.edges))
+        self.assertEqual(final, reloaded.load_worktree_snapshot("selected"))
+
+    def test_worktree_recovers_when_saved_inputs_or_facts_are_damaged(self):
+        self.write("entry.py", "def value(): return 1\n")
+        first = self.engine.scan_worktree()
+        saved_graph = next(self.cache.glob(f"*/{first.revision}.json"))
+        saved_graph.write_text('{"cacheVersion": 1, "rules": {}}', encoding="utf-8")
+        reloaded = AtlasEngine(self.root, self.cache, self.engine.limits)
+        self.assertIsNone(reloaded.load_worktree_snapshot())
+        self.assertEqual(first, reloaded.scan_worktree())
+        self.assertEqual(("entry.py",), reloaded.files_read)
+        archive = next(self.cache.glob("*/worktree-*.zip"))
+        archive.write_bytes(b"not a complete archive")
+        self.assertIsNone(reloaded.load_worktree_snapshot())
+        self.assertEqual(first, reloaded.scan_worktree())
+        self.assertEqual(("entry.py",), reloaded.files_read)
+
+    def test_saved_worktree_scope_is_rechecked_before_reusing_inputs(self):
+        self.write("a.py", "def first(): pass\n")
+        self.write("b.py", "def second(): pass\n")
+        initial = self.engine.scan_worktree()
+        visible = self.engine.scan_worktree(initial, walk_filter=lambda path: path != "b.py")
+        self.assertEqual({"a.py"}, set(visible.files))
+        self.assertEqual((), self.engine.files_read)
+        all_files = self.engine.scan_worktree(visible)
+        self.assertEqual(initial, all_files)
+        self.assertEqual(("b.py",), self.engine.files_read)
 
     def test_directory_traversal_skips_junction_and_protected_source(self):
         self.write("normal.py", "def good(): pass")
@@ -266,19 +402,6 @@ class EngineTests(unittest.TestCase):
                 atlas.snapshot_sources({"first.py": b"pass\n", "second.ts": b"export {};\n"})
         compiler.close.assert_called_once_with()
 
-    def test_combined_projection_validates_once_and_standalone_delta_still_validates(self):
-        first = self.engine.snapshot_sources({"main.py": b"def run(): return 1\n"})
-        last = self.engine.snapshot_sources({"main.py": b"def run(): return 2\n"})
-        plane = {"bindings": [], "steps": [], "deliverables": []}
-
-        with patch.object(engine, "validate_atlas", wraps=engine.validate_atlas) as structure_validator, \
-             patch.object(behavior, "validate_atlas", wraps=behavior.validate_atlas) as report_validator:
-            report = behavior.project_behavior(first, last, "run", plane)
-            structure_validator.assert_not_called()
-            report_validator.assert_called_once_with(report)
-            delta = graph_delta(first, last, run_id="run")
-            structure_validator.assert_called_once_with(delta)
-
     def test_mixed_python_and_typescript_snapshot(self):
         node = os.environ.get("MODOT_ATLAS_NODE")
         compiler = os.environ.get("MODOT_ATLAS_COMPILER")
@@ -302,3 +425,29 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(any(edge["path"] == "main.ts" and edge["target"] == "util.ts#value"
                                 and edge["kind"] == "call" for edge in report["codeGraph"]["edges"]))
             self.assertEqual({node["language"] for node in second.nodes}, {"python", "typescript"})
+
+    def test_reopened_worktree_rehydrates_a_cold_typescript_extractor_from_cached_inputs(self):
+        node = os.environ.get("MODOT_ATLAS_NODE")
+        compiler = os.environ.get("MODOT_ATLAS_COMPILER")
+        if not (node and compiler):
+            self.skipTest("Configure trusted MODOT_ATLAS_NODE and MODOT_ATLAS_COMPILER.")
+        from atlas_core.ts_extractor import TypeScriptExtractor
+
+        self.write("main.ts", "import {value} from './util';\nexport function call() { return value(); }\n")
+        self.write("util.ts", "export function value() { return 1; }\n")
+        self.write("a.py", "def get(): return 1\n")
+        with TypeScriptExtractor(node, compiler) as first_compiler:
+            first_engine = AtlasEngine(self.root, self.cache, self.engine.limits, typescript=first_compiler)
+            first = first_engine.scan_worktree()
+
+        with TypeScriptExtractor(node, compiler) as fresh_compiler:
+            reopened = AtlasEngine(self.root, self.cache, self.engine.limits, typescript=fresh_compiler)
+            with patch.object(fresh_compiler, "extract", side_effect=AssertionError("unchanged compiler started")):
+                self.assertEqual(first, reopened.scan_worktree())
+            self.assertEqual((), reopened.files_read)
+            self.write("util.ts", "export function value() { return 2; }\n")
+            latest = reopened.scan_worktree(first)
+            self.assertEqual(("util.ts",), reopened.files_read)
+            self.assertTrue(any(edge["path"] == "main.ts" and edge["target"] == "util.ts#value"
+                                and edge["kind"] == "call" for edge in latest.edges))
+            self.assertNotEqual(first.revision, latest.revision)

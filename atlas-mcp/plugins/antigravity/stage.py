@@ -8,8 +8,8 @@ import shlex
 import shutil
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from atlas_preview_core.shared_projects import shared_cache_root
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "atlas-core"))
+from atlas_core.shared_projects import shared_cache_root
 
 
 SERVER_KEY = "atlas"
@@ -126,7 +126,7 @@ def main():
         package.mkdir(parents=True)
 
         bundled_source = package / "source"
-        for directory in ("atlas_preview_core", "atlas-mcp/atlas_mcp"):
+        for directory in ("atlas-core/atlas_core", "atlas-mcp/atlas_mcp"):
             shutil.copytree(
                 source / directory,
                 bundled_source / directory,

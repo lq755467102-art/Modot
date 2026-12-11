@@ -15,7 +15,9 @@ function parentFolder(fullPath: string): string {
 }
 
 function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onRefresh: () => void }) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
+  const language = useRef({ locale, t });
+  language.current = { locale, t };
   const host = useRef<HTMLDivElement>(null);
   const viewer = useRef<AtlasViewerController>(undefined);
   const current = useRef(project);
@@ -25,27 +27,36 @@ function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onR
   useLayoutEffect(() => {
     const node = host.current!;
     const abort = new AbortController();
+    const theme = () => document.documentElement.dataset.theme === "light" ? "light" : "dark";
     const mounted = mountAtlasViewer({
       root: node.shadowRoot ?? node.attachShadow({ mode: "open" }),
       css: viewerCSS,
-      hostTheme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
+      theme: theme(),
+      locale: language.current.locale,
       onRefresh: () => refresh.current(),
       loadSymbols: signal => readSharedAtlasPage<AtlasSymbolsPayload>(current.current, "symbols",
         signal ? AbortSignal.any([abort.signal, signal]) : abort.signal),
     });
     viewer.current = mounted;
+    const themeObserver = new MutationObserver(() => mounted.setTheme?.(theme(), { fromHost: true }));
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => {
       abort.abort();
+      themeObserver.disconnect();
       viewer.current = undefined;
       mounted.destroy();
     };
   }, []);
 
+  useLayoutEffect(() => {
+    viewer.current?.setLocale?.(locale, { fromHost: true });
+  }, [locale]);
+
   useEffect(() => {
     const mounted = viewer.current!;
     const abort = new AbortController();
     mounted.setBusy(true);
-    mounted.setStatus(t("正在读取图谱…"));
+    mounted.setStatus(language.current.t("正在读取图谱…"));
     void readSharedAtlasPage<AtlasGraphPayload>(project, "overview", abort.signal).then(graph => {
       if (abort.signal.aborted) return;
       current.current = project;
@@ -58,7 +69,7 @@ function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onR
       if (!abort.signal.aborted) mounted.setBusy(false);
     });
     return () => abort.abort();
-  }, [project.id, project.revision, t]);
+  }, [project.id, project.revision]);
 
   return <div ref={host} className="workroom-atlas-viewer" data-atlas-shared-preview />;
 }

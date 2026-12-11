@@ -1,5 +1,6 @@
 """Read original project check receipts, including retained Atlas observations."""
 
+from collections import defaultdict
 import json
 from pathlib import Path
 
@@ -86,6 +87,29 @@ def _receipt(step_id, title, outcome, operation, action, *, stale=False):
                 evidenceRef=action["id"], outcome=outcome)
 
 
+def _witness_fingerprints(snapshot, sources, anchors):
+    from atlas_core.engine import _CALL_EDGES
+
+    # Recorded witnesses included a step's code anchors and their call and import dependencies.
+    paths_by_symbol = {node["id"]: node["path"] for node in snapshot.nodes}
+    dependency_kinds = _CALL_EDGES | {"import"}
+    downstream = defaultdict(set)
+    for edge in snapshot.edges:
+        source, target = edge["source"], edge["target"]
+        if edge["kind"] in dependency_kinds and source in paths_by_symbol and target in paths_by_symbol:
+            downstream[source].add(target)
+
+    seen = {anchor["symbolId"] for anchor in anchors}
+    pending = list(seen)
+    while pending:
+        dependencies = downstream.get(pending.pop(), set()) - seen
+        seen.update(dependencies)
+        pending.extend(dependencies)
+    dependency_paths = {paths_by_symbol[symbol] for symbol in seen if symbol in paths_by_symbol}
+    # Historical witnesses hashed the stored bytes, including the original line endings.
+    return {path: W.digest(sources[path]) for path in dependency_paths}
+
+
 def _legacy_receipts(authority, run, operations, runtime):
     from . import native_atlas
 
@@ -97,14 +121,13 @@ def _legacy_receipts(authority, run, operations, runtime):
     if not measured:
         return []
 
-    from atlas_core.behavior import _fingerprints
-
-    snapshot, coverage = native_atlas.retained_snapshot(authority, run)
+    snapshot, sources, coverage = native_atlas.retained_snapshot(authority, run)
     receipts = []
     for entry, (operation, outcome) in measured:
         action = _check_action(authority, run, operation, runtime)
         step = entry["step"]
-        stale = coverage == "explicit-targets" or _fingerprints(snapshot, step["codeAnchors"]) != entry["fingerprints"]
+        stale = (coverage == "explicit-targets"
+                 or _witness_fingerprints(snapshot, sources, step["codeAnchors"]) != entry["fingerprints"])
         receipts.append(_receipt(step["id"], step["title"], outcome, operation, action, stale=stale))
     return receipts
 

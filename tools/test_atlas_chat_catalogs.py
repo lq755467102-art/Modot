@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "atlas-mcp")]
+sys.path[:0] = [str(ROOT / "atlas-core"), str(ROOT / "atlas-mcp")]
 from atlas_mcp import ServiceError
 from atlas_mcp.antigravity_catalog import AntigravityCatalog
 from atlas_mcp.antigravity_hook import persist_worktree_binding

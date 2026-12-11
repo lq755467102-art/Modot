@@ -10,12 +10,12 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
-from atlas_preview_core.annotations import AnnotationStore
-from atlas_preview_core.engine import ATLAS_GRAPH_VERSION, AtlasEngine, ScanLimits
-from atlas_preview_core.graph import build_graph
-from atlas_preview_core.shared_projects import SharedProjects, read_lock, shared_cache_root
+from atlas_core.annotations import AnnotationStore
+from atlas_core.engine import ATLAS_GRAPH_VERSION, AtlasEngine, ScanLimits
+from atlas_core.graph import build_graph
+from atlas_core.shared_projects import SharedProjects, read_lock, shared_cache_root
 
 
 class SharedProjectsTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class SharedProjectsTests(unittest.TestCase):
             self.assertEqual(SharedProjects(self.cache).prune_unavailable(), {"removed": 1, "remaining": 0})
             return read_lock(path)
 
-        with patch("atlas_preview_core.shared_projects.read_lock", side_effect=prune_before_read_lock):
+        with patch("atlas_core.shared_projects.read_lock", side_effect=prune_before_read_lock):
             self.assertIsNone(self.store.read(entry["id"]))
         self.assertEqual(lock.stat().st_ino, lock_inode)
         self.assertIsNone(self.store.read(entry["id"]))
@@ -165,7 +165,7 @@ class SharedProjectsTests(unittest.TestCase):
 from pathlib import Path
 from time import monotonic, sleep
 import sys
-from atlas_preview_core.annotations import AnnotationStore
+from atlas_core.annotations import AnnotationStore
 
 root, cache, markers, name = sys.argv[1:]
 markers = Path(markers)
@@ -189,7 +189,7 @@ ObservedStore(root, cache).apply(
     live_modules={},
 )
 """
-        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "atlas-core")}
 
         def start(name):
             return subprocess.Popen(

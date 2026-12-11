@@ -405,7 +405,7 @@ def retained_snapshot(auth, run_id):
     finally:
         _close(one_off)
     coverage = "explicit-targets" if record.get("projectBaseline") == "unavailable" else "retained"
-    return snapshot, coverage
+    return snapshot, sources, coverage
 
 
 @contextmanager
