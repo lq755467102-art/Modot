@@ -34,7 +34,7 @@ import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLi
 import {ResourceLinks, type ImageArtifactPage, type LinkedFileTarget, type ResourceSidePage, type WebLinkPage} from "./ResourceLinks";
 import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
-import type { AtlasActivity, AtlasFocusRequest, AtlasOpenTarget } from "./workroomAtlasData";
+import { ATLAS_SIDECAR_CHANGED_EVENT, readAtlasSidecarActivity, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { AtlasSharedOpened, Conversation, Project } from "./generated";
 import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import "./workroom-link-pages.css";
@@ -110,6 +110,17 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   const handoffSerial = useRef(0);
   const [surface, setSurface] = useState("agent");
   const queryClient = useQueryClient();
+  const atlasSidecarActivity = useQuery({
+    queryKey: ["atlas-sidecar-activity"],
+    queryFn: readAtlasSidecarActivity,
+    refetchInterval: query => (query.state.data?.active ? 900 : 3500),
+    retry: false,
+  });
+  useEffect(() => {
+    const sync = () => { void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar-activity"] }); };
+    window.addEventListener(ATLAS_SIDECAR_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(ATLAS_SIDECAR_CHANGED_EVENT, sync);
+  }, [queryClient]);
   const {catalog, apps, shortcuts, github, offer, error:bundleError, retry:retryBundle} = useDesktopApplications(theme);
   const login = usePluginLogin(catalog.complete, catalog.packages);
   const pluginSurface = surface.startsWith('plugin:');
@@ -554,7 +565,9 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
       onSelect: () => { window.location.hash = "#/design-gallery"; },
     },
   ];
-  const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage} onSelect={switchSurface} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
+  const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage}
+    atlasBusy={!!atlasSidecarActivity.data?.active} atlasStatusMessage={atlasSidecarActivity.data?.message || ""}
+    onSelect={switchSurface} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
     applications={shortcuts} onSelectApplication={openApplication} onApplications={()=>openCatalog({page:'applications'})}/>;
   return (
     <ResourceLinks owner={conversationId} scope={conversationId+":"+surface+":"+!!settingsPage}

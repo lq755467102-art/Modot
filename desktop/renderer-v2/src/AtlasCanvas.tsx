@@ -9,6 +9,7 @@ import type { AtlasSharedProject, NativeAtlasCheckReceipt, NativeAtlasCheckRecei
 import { useUiLanguage } from "./UiLanguage";
 import type { WorkroomFileTarget } from "./WorkroomChangeLink";
 import {
+  ATLAS_SIDECAR_CHANGED_EVENT,
   atlasPreviewPath, atlasThreadPath, loadAtlasSection, pinAtlasBaseline, readAtlasSidecar, readSharedAtlasPage,
   updateAtlasSidecar, verifyAtlasCheckReceipt,
   type AtlasFocusRequest, type AtlasOwner,
@@ -176,16 +177,19 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     queryFn: () => readAtlasSidecar(owner),
     refetchInterval: query => {
       const state = query.state.data?.state;
-      return state === "queued" || state === "running" ? 1000 : false;
+      return state === "queued" || state === "running" ? 650 : false;
     },
     retry: false,
   });
-  const lastSidecarUpdate = useRef<{ ownerKey: string; updatedAt: number | null } | undefined>(undefined);
+  const lastSidecarUpdate = useRef<{ ownerKey: string; updatedAt: number | null; state?: string } | undefined>(undefined);
   useEffect(() => {
     const result = sidecar.data;
     if (!result) return;
     const previous = lastSidecarUpdate.current;
-    lastSidecarUpdate.current = { ownerKey, updatedAt: result.updatedAt };
+    lastSidecarUpdate.current = { ownerKey, updatedAt: result.updatedAt, state: result.state };
+    if (previous?.state !== result.state) {
+      window.dispatchEvent(new Event(ATLAS_SIDECAR_CHANGED_EVENT));
+    }
     if (result.state === "ready" && previous?.ownerKey === ownerKey && previous.updatedAt !== result.updatedAt) {
       setRefresh(value => value + 1);
     }
@@ -349,9 +353,14 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const [sidecarIssue, setSidecarIssue] = useState("");
   const sidecarRunning = sidecar.data?.state === "queued" || sidecar.data?.state === "running";
   const sidecarLabels = {
-    idle: "", queued: t("等待解读代码"), running: t("正在解读代码…"), ready: t("白话已更新"),
-    error: sidecar.data?.message, unavailable: t("没有可用的图谱模型连接"),
+    idle: "",
+    queued: sidecar.data?.message || t("等待解读代码"),
+    running: sidecar.data?.message || t("正在解读代码…"),
+    ready: sidecar.data?.message || t("白话已更新"),
+    error: sidecar.data?.message || t("图谱副核心未能完成解读"),
+    unavailable: sidecar.data?.message || t("没有可用的图谱模型连接"),
   };
+  const sidecarStatusText = sidecarIssue || (sidecar.data ? sidecarLabels[sidecar.data.state] : "");
   async function changeSidecar(action: "refresh" | "cancel") {
     setSidecarIssue("");
     try {
@@ -371,8 +380,10 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       {scope === "working" && !!graphBinding && <button type="button" data-atlas-sidecar-action={sidecarRunning ? "cancel" : "refresh"}
         onClick={() => void changeSidecar(sidecarRunning ? "cancel" : "refresh")}>{t(sidecarRunning ? "停止解读" : "更新白话")}</button>}
       {(sidecarIssue || (sidecar.data && sidecar.data.state !== "idle")) &&
-        <span data-atlas-sidecar-state={sidecar.data?.state} role="status">
-          {sidecarIssue || (sidecar.data && sidecarLabels[sidecar.data.state])}
+        <span className="workroom-atlas-sidecar-status" data-atlas-sidecar-state={sidecarIssue ? "error" : sidecar.data?.state}
+          title={sidecarStatusText} role="status">
+          {sidecarRunning && !sidecarIssue && <span className="workroom-atlas-sidecar-spinner" aria-hidden="true" />}
+          <span className="workroom-atlas-sidecar-text">{sidecarStatusText}</span>
         </span>}
     </div>
     {scope === "working" && editingSummary && <SummaryEditor owner={owner} files={files} revision={graphBinding?.revision ?? ""}

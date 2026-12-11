@@ -3536,6 +3536,10 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         from . import atlas_shared
 
         return atlas_shared.route(method, parts[2:], q, b, sv, page_chars=_ATLAS_PAGE_CHARS)
+    if parts == ["atlas", "sidecar", "activity"] and method == "GET":
+        from . import atlas_sidecar
+
+        return 200, atlas_sidecar.active_summary()
     if action == "github-workroom":
         from . import github_workroom
 

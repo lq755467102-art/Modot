@@ -130,6 +130,76 @@
   opacity: 0.5;
 }
 
+/* Atlas sidecar active working indicator on left navigation rail */
+.application-navigation button[data-builtin-app="atlas"][data-busy="true"] {
+  color: var(--accent-text);
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+}
+
+.application-navigation button[data-builtin-app="atlas"][data-busy="true"] > svg {
+  animation: rail-atlas-breathe 1.8s ease-in-out infinite;
+}
+
+.application-navigation .rail-atlas-orbit {
+  position: absolute;
+  inset: 3px;
+  border-radius: var(--radius-full);
+  border: 1.5px solid transparent;
+  border-top-color: var(--accent);
+  border-right-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  pointer-events: none;
+  animation: rail-atlas-orbit 1.25s linear infinite;
+}
+
+.application-navigation .rail-activity-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--accent-solid);
+  pointer-events: none;
+}
+
+.application-navigation .rail-activity-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-full);
+  background: var(--accent-solid);
+  animation: rail-activity-ping 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes rail-atlas-orbit {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes rail-atlas-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
+@keyframes rail-activity-ping {
+  0% { transform: scale(1); opacity: 0.75; }
+  75%, 100% { transform: scale(2.4); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .application-navigation button[data-builtin-app="atlas"][data-busy="true"] > svg,
+  .application-navigation .rail-atlas-orbit,
+  .application-navigation .rail-activity-dot::after {
+    animation: none;
+  }
+  .application-navigation .rail-atlas-orbit {
+    border-color: var(--accent-border);
+  }
+  .application-navigation .rail-activity-dot::after {
+    opacity: 0;
+  }
+}
+
 .application-navigation .browse-plugin-applications {
   border-style: dashed;
   border-color: var(--border-hairline);
@@ -155,7 +225,7 @@
   display: inline-flex;
   flex-direction: column;
   gap: var(--space-0_5);
-  max-width: 220px;
+  max-width: 268px;
   padding: var(--space-1_5) var(--space-2);
   border-radius: var(--radius-md);
   background: var(--fg-default);
@@ -170,11 +240,13 @@
 
 .application-navigation .rail-tooltip strong {
   font-weight: 600;
+  color: inherit;
 }
 
 .application-navigation .rail-tooltip small {
   font-size: var(--text-2xs);
-  opacity: 0.8;
+  color: inherit;
+  opacity: 0.82;
   white-space: normal;
 }
 
