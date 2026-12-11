@@ -1,5 +1,7 @@
 # 接口与最小示例
 
+[English](protocols.en.md)
+
 桌面渲染器通过受限 preload/IPC 调用本机 HTTP 后端。公开版默认端口为 18791，源码预览另用 18798。宿主按资料目录持有自己的连接令牌，授权访问和资源范围由服务端复核。项目的 JSON Schema 与类型生成器随源码提供。[桌面桥接](../desktop/bridge-v2.cjs) · [服务入口](../bin/server.py) · [工作间协议](../harness/workbench-v2.schema.json)
 
 | 接口 | 调用与结果 | 可运行或机器可读的依据 |

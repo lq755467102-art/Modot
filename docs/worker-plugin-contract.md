@@ -1,5 +1,7 @@
 # 委派插件公开契约 `modot.worker/1-draft`
 
+[English](worker-plugin-contract.en.md)
+
 当前实现使用 `modot.worker/1-draft`。[官方样例、视觉核心预设](official-worker-examples.md)和第三方包共用原生 L0 与这份公开草案。稳定版本仍需后续生命周期验证。架构见[任务核心与委派](modules.md#任务核心与委派)，机器可读声明见 [Schema](schemas/worker-plugin-v1.schema.json)。
 
 ## 1. 包声明与注册
