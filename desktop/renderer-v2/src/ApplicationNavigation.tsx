@@ -73,6 +73,8 @@ export function ApplicationNavigation({
   applications = [],
   theme = 'default',
   onSelectApplication,
+  atlasBusy = false,
+  atlasStatusMessage = '',
 }: {
   surface: string;
   settingsOpen: boolean;
@@ -82,6 +84,8 @@ export function ApplicationNavigation({
   onApplications: () => void;
   applications?: readonly PluginApplicationShortcut[];
   onSelectApplication?: (id: string) => void;
+  atlasBusy?: boolean;
+  atlasStatusMessage?: string;
 }) {
   const { t } = useUiLanguage();
   const [tooltip, setTooltip] = useState<RailTooltipState | null>(null);
@@ -149,17 +153,22 @@ export function ApplicationNavigation({
       <div className="builtin-application-navigation" role="group" aria-label={t("Modot 预设应用")}>
         {builtinApplications.map(entry => {
           const label = t(entry.name);
+          const isAtlasBusy = entry.id === 'atlas' && atlasBusy;
+          const busyDetail = isAtlasBusy ? (atlasStatusMessage || t("图谱副核心正在解读代码")) : undefined;
           return (
             <button
               type="button"
               key={entry.id}
               data-builtin-app={entry.id}
+              data-busy={isAtlasBusy || undefined}
               aria-label={label}
               aria-current={!settingsOpen && surface === entry.id ? 'page' : undefined}
-              {...hoverHandlers(label)}
+              {...hoverHandlers(label, busyDetail)}
               onClick={() => { hideTooltip(); onSelect(entry.id); }}
             >
+              {isAtlasBusy && <span className="rail-atlas-orbit" aria-hidden="true" />}
               <UiIcon name={entry.icon === 'conversation' ? 'compose' : entry.icon === 'workroom' ? 'code' : entry.icon} size="xl" />
+              {isAtlasBusy && <span className="rail-activity-dot" aria-hidden="true" />}
             </button>
           );
         })}

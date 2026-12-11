@@ -1415,6 +1415,8 @@ export const english = {
   "清理中…": "Cleaning…",
   "清理失效记录": "Clean stale entries",
   "已清理 {count} 条失效共享记录。": "Cleaned {count} stale shared entries.",
+  "图谱副核心正在解读代码": "Atlas sidecar is analyzing code",
+  "图谱副核心未能完成解读": "Atlas sidecar could not finish analysis",
 } as const;
 
 export type UiMessage = keyof typeof english;

@@ -30,6 +30,62 @@
 .workroom-atlas-controls button:hover:not(:disabled) {
   border-color: var(--app-accent);
 }
+.workroom-atlas-sidecar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(560px, 100%);
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.workroom-atlas-sidecar-status[data-atlas-sidecar-state="queued"],
+.workroom-atlas-sidecar-status[data-atlas-sidecar-state="running"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+.workroom-atlas-sidecar-status[data-atlas-sidecar-state="ready"] {
+  border-color: var(--success-border);
+  background: var(--success-subtle);
+  color: var(--success-text);
+}
+.workroom-atlas-sidecar-status[data-atlas-sidecar-state="error"] {
+  border-color: var(--danger-border);
+  background: var(--danger-subtle);
+  color: var(--danger-text);
+}
+.workroom-atlas-sidecar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.workroom-atlas-sidecar-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border-radius: var(--radius-full);
+  border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  animation: atlas-sidecar-spin 0.85s linear infinite;
+}
+@keyframes atlas-sidecar-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workroom-atlas-sidecar-spinner {
+    animation: none;
+    border-color: currentColor;
+  }
+}
 .workroom-atlas-message { margin: 4px 12px; font-size: var(--text-xs); overflow-wrap: anywhere; }
 /* Keep graph cards and labels below the workroom's inspection panels. */
 .workroom-atlas-viewer { flex: 1; min-width: 0; min-height: 0; overflow: auto; isolation: isolate; }

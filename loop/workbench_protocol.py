@@ -932,6 +932,9 @@ obj("NativeAtlasSidecarStatus", "state mode revision updatedAt generation messag
     revision={"anyOf": [ref("NativeAtlasSha256"), {"type": "null"}]},
     updatedAt={"type": ["integer", "null"], "minimum": 0}, generation={"type": "integer", "minimum": 0},
     message=S, partial=B, request_id=S)
+obj("NativeAtlasSidecarActivity", "active count state message",
+    active=B, count={"type": "integer", "minimum": 0},
+    state={"enum": ["idle", "queued", "running"]}, message=S)
 obj("AtlasSharedProject", "id path name branch host updatedAt revision available",
     id=ref("NativeAtlasSha256"), path=S, name=S, branch=S, host=S, updatedAt=S,
     revision=ref("NativeAtlasSha256"), available=B)
@@ -942,5 +945,5 @@ obj("AtlasSharedPruned", "removed remaining",
     removed={"type": "integer", "minimum": 0}, remaining={"type": "integer", "minimum": 0}, request_id=S)
 for _name in ("NativeAtlasPage", "NativeAtlasSource", "NativeAtlasCheckReceipt", "NativeAtlasCheckReceipts",
               "NativeAtlasSearchItem", "NativeAtlasSearchResult", "NativeAtlasBaseline", "NativeAtlasSidecarStatus",
-              "AtlasSharedPruned"):
+              "NativeAtlasSidecarActivity", "AtlasSharedPruned"):
     SCHEMA["$defs"][_name]["additionalProperties"] = False

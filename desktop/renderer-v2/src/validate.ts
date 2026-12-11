@@ -98,6 +98,7 @@ export function validateReply(
       (method === "GET" || method === "POST")) return valid("NativeAtlasSidecarStatus", body);
   if (method === "POST" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/baseline$/.test(route))
     return valid("NativeAtlasBaseline", body);
+  if (method === "GET" && route === "/api/v2/atlas/sidecar/activity") return valid("NativeAtlasSidecarActivity", body);
   if (method === "GET" && route === "/api/v2/atlas/shared-projects") return valid("AtlasSharedProjects", body);
   if (method === "POST" && route === "/api/v2/atlas/shared-projects/prune") return valid("AtlasSharedPruned", body);
   if (method === "GET" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+$/.test(route)) return valid("NativeAtlasPage", body);

@@ -44,6 +44,7 @@ class _Job:
     cancelled: Event = field(default_factory=Event)
     force: bool = False
     target: dict | None = None
+    progress: object = None
 
     @property
     def revision_hint(self):
@@ -89,6 +90,42 @@ def status(auth):
         if slot is None or slot.scope_revision != auth["scopeRevision"]:
             return _Slot(auth["scopeRevision"]).snapshot()
         return slot.snapshot()
+
+
+def active_summary():
+    """Summarize whether any Atlas sidecar worker is queued or actively running."""
+    with _CONDITION:
+        active_slots = [slot for slot in _SLOTS.values() if slot.state in ("queued", "running")]
+        if not active_slots:
+            return {"active": False, "count": 0, "state": "idle", "message": ""}
+        running = [slot for slot in active_slots if slot.state == "running"]
+        primary = max(running or active_slots, key=lambda slot: slot.updated_at or 0)
+        return {
+            "active": True,
+            "count": len(active_slots),
+            "state": primary.state,
+            "message": primary.message,
+        }
+
+
+def _short_path(raw):
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text:
+        return "."
+    if len(text) <= 34:
+        return text
+    parts = [segment for segment in text.split("/") if segment]
+    if len(parts) >= 2:
+        tail = "/".join(parts[-2:])
+        if len(tail) <= 34:
+            return "…/" + tail
+    return "…" + text[-31:]
+
+
+def _report_step(job, message):
+    callback = getattr(job, "progress", None)
+    if callable(callback):
+        callback(message)
 
 
 def cancel(auth):
@@ -196,6 +233,12 @@ def _work(slot):
             slot.waiting = None
             slot.set_state("running")
         partial = False
+        def _report(text):
+            with _CONDITION:
+                if slot.running is job and not job.cancelled.is_set() and slot.state == "running":
+                    slot.message = text
+                    slot.updated_at = int(time.time() * 1000)
+        job.progress = _report
         try:
             outcome = _generate(job)
             if len(outcome) == 4:
@@ -610,6 +653,7 @@ def _generate(job):
         native_atlas._recheck(auth)
 
     guard()
+    _report_step(job, "正在扫描源码快照与图谱结构…")
     if not job.snapshots:
         before, snapshot, _ = native_atlas_preview.workspace_snapshots(auth)
     else:
@@ -619,6 +663,7 @@ def _generate(job):
     graph = build_graph(before, snapshot, annotations=notes)
     if not graph["overview"]["modules"]:
         return "idle", snapshot.revision, "此目录没有可解读的源码"
+    _report_step(job, "正在梳理待补全的模块与关系清单…")
     plan = build_annotation_plan(graph, only_missing=mode == "cold" and not job.force, limit=16)
     if mode == "cold" and not job.force and not any(
         plan["progress"][kind]["remaining"] for kind in (
@@ -663,6 +708,15 @@ def _generate(job):
     repair_used = False
     for turn in range(turn_limit):
         guard()
+        step_no = turn + 1
+        if repair is not None:
+            _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在修正标注格式…")
+        elif annotations:
+            _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 模型分析中（已暂存 {len(annotations)} 条）…")
+        elif reader.read_fingerprints:
+            _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在归纳白话（已读 {len(reader.read_fingerprints)} 个文件）…")
+        else:
+            _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 模型正在规划阅读入口…")
         if timeout is not None:
             provider.timeout = min(timeout, max(0.01, deadline - time.monotonic()))
         offered = _incremental_schemas(schemas, reader, annotations) if mode == "incremental" else schemas
@@ -713,6 +767,17 @@ def _generate(job):
                 result = {"ok": False, "error": "只可调用本步提供的图谱副核心工具，参数必须符合声明"}
                 last_tool_error = result["error"]
             else:
+                if name == "read_file":
+                    _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在读取 {_short_path(args.get('path'))}（已读 {len(reader.read_fingerprints)} 个文件）")
+                elif name == "code_outline":
+                    _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在查看符号 {_short_path(args.get('path'))}")
+                elif name == "list_dir":
+                    _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在浏览目录 {_short_path(args.get('path') or '.')}")
+                elif name == "code_search":
+                    _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在检索代码「{_short(str(args.get('text') or ''), 20)}」")
+                elif name == _SAVE:
+                    batch_len = len(args.get("annotations")) if isinstance(args.get("annotations"), list) else 0
+                    _report_step(job, f"第 {step_no}/{turn_limit} 轮 · 正在核验并写入 {batch_len} 条白话标注…")
                 try:
                     result = tool(args)
                 except (ValueError, TypeError, W.Problem) as error:
@@ -735,5 +800,6 @@ def _generate(job):
         if last_tool_error:
             return "error", snapshot.revision, f"模型未提交可验证的图谱解读（{last_tool_error}）"
         return "error", snapshot.revision, "模型未提交可验证的图谱解读"
+    _report_step(job, f"正在落盘保存 {len(annotations)} 条白话解读并同步图谱…")
     publish()
     return "ready", snapshot.revision, None

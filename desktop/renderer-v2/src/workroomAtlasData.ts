@@ -1,6 +1,6 @@
 // Use the versioned Workbench routes for the current session and checkout.
 import { APIError, api } from "./client";
-import type { AtlasSharedProject, EventRow, EvidenceAction, NativeAtlasBaseline, NativeAtlasPage, NativeAtlasSidecarStatus } from "./generated";
+import type { AtlasSharedProject, EventRow, EvidenceAction, NativeAtlasBaseline, NativeAtlasPage, NativeAtlasSidecarActivity, NativeAtlasSidecarStatus } from "./generated";
 import type { AtlasAnnotationTarget } from "../../../atlas-ui/viewer.js";
 
 export type AtlasOwner = { conversationId: string; resourceId: string; scopeRevision: string };
@@ -72,15 +72,23 @@ export function pinAtlasBaseline(owner: AtlasOwner, title?: string) {
   }, true);
 }
 
+export const ATLAS_SIDECAR_CHANGED_EVENT = "modot-atlas-sidecar-changed";
+
+export function readAtlasSidecarActivity() {
+  return api<NativeAtlasSidecarActivity>("/api/v2/atlas/sidecar/activity");
+}
+
 export function readAtlasSidecar(owner: AtlasOwner) {
   return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar?" + atlasQuery(owner, {}));
 }
 
-export function updateAtlasSidecar(owner: AtlasOwner,
+export async function updateAtlasSidecar(owner: AtlasOwner,
   action: { action: "refresh" | "cancel" } | { action: "annotate"; target: AtlasAnnotationTarget }) {
-  return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar", {
+  const result = await api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar", {
     resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, ...action,
   }, true);
+  window.dispatchEvent(new Event(ATLAS_SIDECAR_CHANGED_EVENT));
+  return result;
 }
 
 export async function readAtlasPages<T>(partPath: (query: Record<string, string>) => string, signal: AbortSignal) {

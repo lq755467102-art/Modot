@@ -7939,6 +7939,35 @@
       },
       "additionalProperties": false
     },
+    "NativeAtlasSidecarActivity": {
+      "type": "object",
+      "required": [
+        "active",
+        "count",
+        "state",
+        "message"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "enum": [
+            "idle",
+            "queued",
+            "running"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "AtlasSharedProject": {
       "type": "object",
       "required": [
