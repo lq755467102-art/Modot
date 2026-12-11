@@ -34,6 +34,29 @@ from . import netpath as _NP
 from . import private_keys, tool_markup
 
 
+class _ObserveModelSend:
+    def do_open(self, http_class, req, **kwargs):
+        observation = getattr(req, '_response_observation', None)
+        if observation is None:
+            return super().do_open(http_class, req, **kwargs)
+
+        class ObservedConnection(http_class):
+            def request(self, *args, **options):
+                super().request(*args, **options)
+                # urllib reads the response only after the request body is written.
+                observation.sent()
+
+        return super().do_open(ObservedConnection, req, **kwargs)
+
+
+class _ModelHTTPHandler(_ObserveModelSend, urllib.request.HTTPHandler):
+    pass
+
+
+class _ModelHTTPSHandler(_ObserveModelSend, urllib.request.HTTPSHandler):
+    pass
+
+
 class Interrupted(Exception):
     """被要求停下。**不是错误，是第五个出口（paused）。**"""
 
@@ -783,7 +806,7 @@ class OpenAICompatProvider(Provider):
         #   实现在 `loop/netpath.py`（一处决定，provider / models / mcp 共用）。
         from . import netpath as _NP
         self.proxy = _NP.proxy_setting()
-        self._opener = _NP.opener(self.proxy)
+        self._opener = _NP.opener(self.proxy, handlers=(_ModelHTTPHandler(), _ModelHTTPSHandler()))
 
         if not (self.base_url and self.api_key and self.model):
             raise RuntimeError(

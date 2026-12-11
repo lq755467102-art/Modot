@@ -5,6 +5,17 @@ import type { PendingUserMessage } from "./ConversationTimeline";
 import { appendDraftText } from "./ToolHandoff";
 
 const draftKey = "conversation-drafts";
+const failedSendDraftPrefix = (owner: string) => `failed-send:${JSON.stringify(owner)}:`;
+
+export function moveFailedSendDrafts(drafts: Record<string, string>, owner: string, destination: string) {
+  const prefix = failedSendDraftPrefix(owner);
+  const target = failedSendDraftPrefix(destination);
+  for (const [key, text] of Object.entries(drafts)) {
+    if (!key.startsWith(prefix)) continue;
+    drafts[target + key.slice(prefix.length)] = text;
+    delete drafts[key];
+  }
+}
 
 export function useComposerDrafts(inputOwner: string) {
   const [drafts, updateDrafts] = useState<Record<string, string>>(() => loadJSON(draftKey, {}));
@@ -32,6 +43,30 @@ export function useComposerDrafts(inputOwner: string) {
     const next = { ...draftStore.current, [owner]: appendDraftText(draftStore.current[owner], text) };
     if (!saveJSON(draftKey, next, true)) throw Error("草稿未能保存，请检查本机存储后重试。");
     setDrafts(() => next);
+  }
+
+  function restoreFailedSendDraft(owner: string, operationId: string, text: string) {
+    const key = failedSendDraftPrefix(owner) + operationId;
+    setDrafts(old => {
+      if (old[owner] === text) return old;
+      if (old[owner]) return { ...old, [key]: text };
+      const next = { ...old, [owner]: text };
+      delete next[key];
+      return next;
+    });
+    persistDrafts();
+  }
+
+  // Move one draft into the composer intact so an unconfirmed send can be retried with its original text.
+  function openFailedSendDraft(owner: string, key: string) {
+    setDrafts(old => {
+      if (!key.startsWith(failedSendDraftPrefix(owner)) || !old[key]) return old;
+      const next = { ...old, [owner]: old[key] };
+      if (old[owner] && old[owner] !== old[key]) next[key] = old[owner];
+      else delete next[key];
+      return next;
+    });
+    persistDrafts();
   }
 
   function isSubmitting(owner: string) {
@@ -71,6 +106,8 @@ export function useComposerDrafts(inputOwner: string) {
 
   return {
     drafts, draft: drafts[inputOwner] || "", setDrafts, readDraft, persistDrafts, appendSavedDraft,
+    failedSendDrafts: Object.entries(drafts).filter(([key]) => key.startsWith(failedSendDraftPrefix(inputOwner))),
+    restoreFailedSendDraft, openFailedSendDraft,
     busy: !!busyOwners[inputOwner], isSubmitting, setBusy,
     pendingMessage: pendingMessages[inputOwner], presentMessage, settleMessage, movePendingMessage,
   };

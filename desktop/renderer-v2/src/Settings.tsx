@@ -83,6 +83,7 @@ const options = [
   ["resources", "session-diagnostics", "高级 · 会话诊断", "运行记录 产物 任务与验收 恢复历史 diagnostics scope"],
   ["models", "key", "供应商与 API Key", "模型 密钥 凭据 连接 DeepSeek"],
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
+  ["models", "atlas-core", "图谱副核心模型", "图谱 副核心 白话 架构 解读 atlas 模型 供应商"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
   ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan 隔离 暂存 sandbox draft"],
   ["storage", "storage", "存储空间", "磁盘 容量 占用 刷新 storage"],
@@ -443,7 +444,9 @@ export function Settings({
             : action === "select"
               ? (body as { role?: string }).role === "vision"
                 ? "视觉核心模型已更新"
-                : "默认模型已更新"
+                : (body as { role?: string }).role === "atlas"
+                  ? "图谱副核心模型已更新"
+                  : "默认模型已更新"
               : action === "del"
                 ? "模型连接已删除"
                 : "已导入 {count} 份模型配置",
@@ -987,7 +990,7 @@ export function Settings({
         </section>
 
         <section id="settings-models" role="tabpanel" aria-labelledby="tab-models" hidden={tab !== "models"}>
-          <p className="settings-intro">{t("管理模型供应商连接、切换默认模型，并为视觉核心分配独立模型。")}</p>
+          <p className="settings-intro">{t("管理模型供应商连接、切换默认模型，并为视觉核心与图谱副核心分配独立模型。")}</p>
           <fieldset disabled={modelBusy}>
             {state.data?.error && (
               <InlineAlert tone="danger" title={t("模型配置暂不可读取。")} description={String(state.data.error)} />
@@ -1030,6 +1033,7 @@ export function Settings({
                   {profiles.map((p: any) => {
                     const isMain = state.data?.main === p.id;
                     const isVision = state.data?.vision === p.id;
+                    const isAtlas = state.data?.atlas === p.id;
                     return (
                       <div className="saved-model" key={p.id} data-active={isMain || undefined}>
                         <div className="saved-model-head">
@@ -1045,6 +1049,7 @@ export function Settings({
                               <strong>{p.name}</strong>
                               {isMain && <Badge tone="accent">{t("当前默认")}</Badge>}
                               {isVision && <Badge tone="info">{t("视觉核心")}</Badge>}
+                              {isAtlas && <Badge tone="success">{t("图谱副核心")}</Badge>}
                             </div>
                             <small className="saved-model-id">{p.model}</small>
                           </div>
@@ -1135,6 +1140,27 @@ export function Settings({
                 </select>
               </label>
               {tab === "models" && <VisionCoreSwitch modelRevision={state.data?.revision} />}
+              <label className="settings-line" data-setting-item="atlas-core" data-highlight={highlight("atlas-core")}>
+                <span className="settings-line-copy">
+                  <strong>{t("图谱副核心模型")}</strong>
+                  <small>{t("在后台为 4D 架构图谱补充白话解读时使用；留空时默认跟随主核心模型。适合分配更擅长中文归纳与文档写作的模型。")}</small>
+                </span>
+                <select
+                  aria-label={t("图谱副核心模型")}
+                  value={state.data?.atlas || ""}
+                  disabled={!state.isSuccess}
+                  onChange={event => void write({ act: "select", role: "atlas", id: event.currentTarget.value })}
+                >
+                  <option value="">{t("跟随默认模型（主核心）")}</option>
+                  {profiles
+                    .filter((profile: { has_key: boolean }) => profile.has_key)
+                    .map((profile: { id: string; name: string; model: string; provider_name?: string }) => (
+                      <option key={profile.id} value={profile.id}>
+                        {[profile.provider_name, profile.name, profile.model].filter(Boolean).join(" · ")}
+                      </option>
+                    ))}
+                </select>
+              </label>
             </div>
 
             <div className="settings-card settings-model-form">

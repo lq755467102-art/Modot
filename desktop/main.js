@@ -110,7 +110,57 @@ function attachOwnedChild(pid) {
     return false
   }
 }
-const lifecycle = require('./lifecycle-v2.cjs')({getWindow:()=>win,isQuitting:()=>quitting,quit:()=>app.quit()})
+// Desktop reports window visibility. The backend decides whether its current work allows EcoQoS.
+let efficiencyRevision = 0
+function reportBackendBackground(background) {
+  if (process.platform !== 'win32' || !pyProc || pyExit !== null) return
+  const data = JSON.stringify({background, revision: ++efficiencyRevision})
+  const req = http.request({
+    host: '127.0.0.1', port: PORT, path: '/api/v2/desktop/efficiency',
+    method: 'POST', timeout: 1000,
+    headers: { 'X-Harness-Token': readToken(), 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+  }, res => res.resume())
+  req.on('error', () => {})
+  req.on('timeout', () => req.destroy())
+  req.end(data)
+}
+
+let ecoEnterTimer = null
+function clearEfficiencyTimer() {
+  if (ecoEnterTimer) { clearTimeout(ecoEnterTimer); ecoEnterTimer = null }
+}
+function shouldManageEfficiency(targetWin) {
+  if (!targetWin || targetWin.isDestroyed()) return false
+  if (process.env.HARNESS_TEST_ROOT || process.env.HARNESS_START_HIDDEN === '1') return false
+  if (targetWin.webContents?.isOffscreen?.()) return false
+  return true
+}
+function wakeFromEfficiency() {
+  clearEfficiencyTimer()
+  if (!shouldManageEfficiency(win)) return
+  try { win.webContents.setBackgroundThrottling(false) } catch {}
+  reportBackendBackground(false)
+}
+function scheduleBackgroundEfficiency() {
+  if (!shouldManageEfficiency(win) || quitting) return
+  clearEfficiencyTimer()
+  ecoEnterTimer = setTimeout(() => {
+    ecoEnterTimer = null
+    if (!shouldManageEfficiency(win) || quitting || (win.isVisible() && !win.isMinimized())) return
+    try { win.webContents.setBackgroundThrottling(true) } catch {}
+    reportBackendBackground(true)
+  }, 2000)
+}
+
+const lifecycle = require('./lifecycle-v2.cjs')({
+  getWindow: () => win,
+  isQuitting: () => quitting,
+  quit: () => app.quit(),
+  onBackgroundChange: inBackground => {
+    if (inBackground) scheduleBackgroundEfficiency()
+    else wakeFromEfficiency()
+  },
+})
 const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken,root:ROOT,
   packageRoot:app.isPackaged ? appDir() : ROOT, dataRoot:path.dirname(tokenFile()),reconnectBackend,isQuitting:()=>quitting,
   attachOwnedChild,
@@ -256,6 +306,11 @@ function createWindow() {
     try { win.setBackgroundMaterial('mica') } catch {}
   }
   if (lifecycle) lifecycle.attach(win)
+  win.on('minimize', scheduleBackgroundEfficiency)
+  win.on('hide', scheduleBackgroundEfficiency)
+  win.on('restore', wakeFromEfficiency)
+  win.on('show', wakeFromEfficiency)
+  win.on('focus', wakeFromEfficiency)
   // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
   //   它是系统外观的一部分，留着就等于边框只内化了一半。
   Menu.setApplicationMenu(null)
@@ -370,6 +425,7 @@ app.on('before-quit', event => {
   if (quitting) return
   // 第一次 quit 先结算语言服务和自有后端的回执。复用的外部服务由原启动入口管理。
   quitting = true
+  clearEfficiencyTimer()
   Promise.allSettled([
     bridge.closeLanguages(),
     pyProc && pyExit === null ? bridge.request({path:'/api/v2/lifecycle',method:'POST',body:{confirm:true}}) : null,

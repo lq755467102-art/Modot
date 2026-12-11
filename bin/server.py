@@ -74,6 +74,7 @@ from loop import event_index as EI
 from loop import runtime as RT
 from loop import isolate as ISO
 from loop import operations as OPS
+from loop import win_efficiency
 from loop.core_runtime import command as core_command
 from loop.filelock import atomic_json, FileLock
 from loop.legacy_job_archive import LegacyJobArchive
@@ -223,6 +224,7 @@ POLICY_CN = {"readonly": "只读", "workspace": "工作目录内", "trusted": "�
 # 每个被这个服务启动的会话 → Popen。**只用来判断"还在不在跑"和"要不要回收"**，
 # 不存任务内容、不存进度 —— 那些都在文件里。
 PROCS: dict[str, subprocess.Popen] = {}
+_DESKTOP_EFFICIENCY = win_efficiency.DesktopEfficiency()
 _ATLAS_WRITEBACK_JOBS: set[tuple[str, int]] = set()
 _ATLAS_WRITEBACK_LOCK = threading.Lock()
 
@@ -262,12 +264,13 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
 
     # 定期核对本机持有的会话子进程，回收已退出项并处理其待续接状态。
     def service_actions(self):
-        if not PROCS:
-            return
         now = time.monotonic()
         if now < getattr(self, "_next_process_reap", 0):
             return
         self._next_process_reap = now + 0.5
+        _DESKTOP_EFFICIENCY.refresh(_desktop_work_active)
+        if not PROCS:
+            return
         from loop import agent_gateway, conversation_record, workbench
 
         # Share the launch lock so child-task callers can first take a reference
@@ -746,8 +749,9 @@ def _start_unlocked(task: str, min_reads=None, min_chars=None, max_turns=None,
     log_path = d / "run.log"
     from loop.process_log import spawn
     _env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    p = spawn(args, cwd=str(APP), log=log_path, env=_env)
-    PROCS[sid] = p
+    with _DESKTOP_EFFICIENCY.starting_run():
+        p = spawn(args, cwd=str(APP), log=log_path, env=_env)
+        PROCS[sid] = p
     RT.register(RUNS / sid, p.pid, policy=policy)
     return 200, {"session": sid, "dir": str(d), "pid": p.pid}
 
@@ -1104,6 +1108,20 @@ def _active_proc(d):
     return RT.RecoveredProcess(d) if RT.status(d)["active"] else None
 
 
+def _active_run_count() -> int:
+    """统计本服务当前仍在执行的会话子进程数量，供桌面端决定闲置后台是否切入效率模式。"""
+    return sum(1 for p in list(PROCS.values()) if p is not None and p.poll() is None)
+
+
+def _desktop_work_active() -> bool:
+    from loop import atlas_sidecar, check_sessions, project_processes, workbench
+
+    return bool(PROCS or _ATLAS_WRITEBACK_JOBS or workbench._processes
+                or check_sessions.owned_jobs(include_finalizing=True) or project_processes.owned_jobs()
+                or atlas_sidecar.active_summary()["active"]
+                or any(pid != os.getpid() for pid in win_efficiency.job_process_ids()))
+
+
 # 给实际会话子进程准备运行意图和工具桥身份，再由 `process_log.py` 启动。
 def _spawn_conversation(d, args, policy, launch_intent):
     from loop import agent_gateway
@@ -1116,11 +1134,12 @@ def _spawn_conversation(d, args, policy, launch_intent):
     env.update(grant)
     env.update(launch_intent or {})
     try:
-        process = spawn(args, cwd=str(APP), log=d / "run.log", env=env)
+        with _DESKTOP_EFFICIENCY.starting_run():
+            process = spawn(args, cwd=str(APP), log=d / "run.log", env=env)
+            PROCS[d.name] = process
     except BaseException:
         agent_gateway.retire(d.name, token=grant.get("HARNESS_AGENT_TOKEN"))
         raise
-    PROCS[d.name] = process
     agent_gateway.bind(d.name, process)
     run_id = RT.register(d, process.pid, policy=policy)["run_id"]
     return process, run_id
@@ -1524,6 +1543,7 @@ class H(BaseHTTPRequestHandler):
                            "paths": P.describe(), "instance": INSTANCE_ID,
                            "protocol": PROTOCOL.PROTOCOL_VERSION,
                            "agentFirstClient":2,
+                           "activeRuns": _active_run_count(),
                            "dataFormat": __import__("loop.legacy_migration",fromlist=["format_state"]).format_state(),
                            "features": PROTOCOL.FEATURES,
                            "isolation": {"required": bool(ISO._cfg().get("require_container")),
@@ -1835,6 +1855,13 @@ class H(BaseHTTPRequestHandler):
         # 读请求体期间，Agent 工具能力可能已失效。分派前再次核对。
         if not self._authed():
             return self._deny()
+
+        if path == "/api/v2/desktop/efficiency":
+            background, revision = body.get("background"), body.get("revision")
+            if type(background) is not bool or type(revision) is not int or revision < 1:
+                return self._json({"error": "无效的桌面窗口状态"}, 400)
+            _DESKTOP_EFFICIENCY.visibility(background, revision, _desktop_work_active)
+            return self._json({"ok": True})
 
         legacy_stop = path.startswith("/api/sessions/") and path.endswith("/stop")
         if legacy_stop:

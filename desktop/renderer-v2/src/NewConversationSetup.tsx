@@ -6,6 +6,7 @@ import { groupSidebarConversations } from "./conversationSidebarGroups";
 import { UiIcon, type UiIconName } from "./UiIcon";
 import { ModotBrandMark } from "./ModotBrandMark";
 import { PendingMessageBubble, type PendingUserMessage } from "./ConversationTimeline";
+import { AgentWaitingPresence } from "./AgentWaitingPresence";
 import type { UiMessage } from "./uiMessages";
 import "./new-conversation-setup.css";
 
@@ -135,6 +136,12 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
         )}
         {pendingMessage && <h1 id="new-conversation-title" className="sr-only" ref={heading} tabIndex={-1}>{t("今天想做什么？")}</h1>}
         {pendingMessage && <PendingMessageBubble message={pendingMessage}/>}
+        {pendingMessage && (
+          <AgentWaitingPresence
+            phase="creating"
+            startedAt={pendingMessage.submittedAt}
+          />
+        )}
       </div>
       <form className="new-conversation-setup" aria-label={t("开始新会话")} aria-busy={busy}
         onCompositionStart={() => { composing.current = true; }}

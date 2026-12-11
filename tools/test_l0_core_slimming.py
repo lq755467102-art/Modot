@@ -12,7 +12,7 @@ from tools import test_l0_contract_notes as notes
 CORE = {'ask_human','read_project_resource','read_image','inspect_code','search_project_code',
         'read_check_output','edit_project_file','write_project_file','run_project_check',
         'run_project_shell','project_process','download_project_file','inspect_project_work',
-        'inspect_git_repository','open_workroom_file',
+        'inspect_git_repository','open_workroom_file','read_local_file',
         'record_working_summary','read_task_requirements','use_tool_group'}
 
 

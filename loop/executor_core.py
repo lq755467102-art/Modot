@@ -402,6 +402,46 @@ class ExecutorCore:
             if group == 'plugins' and 'call_plugin_tool' not in names:
                 return dict(ok=True, group=group, tools=names, remoteTools='unavailable',
                     notice='本轮没有已授权的远端 MCP 工具。需要外部服务时，可由用户在插件页连接并在下一轮使用。')
+            if group == 'subtasks':
+                # 切开子 Agent 工具组时顺带回传当前允许分派的资源 ID 清单（与 subtasks.py 保持同一交集校验，排除附件与已漂移/撤权的资料），
+                # 避免模型第一次调 create_subtask 时盲填文件路径或踩到附件报错。
+                from . import projects as _P
+                sid = self.session.dir.name
+                thread = _P.conversation(sid) or {}
+                captured = {
+                    r['id']: r
+                    for r in thread.get('resourceSnapshot', {}).get('resources', [])
+                    if isinstance(r, dict) and r.get('id')
+                }
+                live = {
+                    r['id']: r
+                    for r in (_P.scope(sid).get('resources', []) if thread else [])
+                    if isinstance(r, dict) and r.get('id')
+                }
+                available_resources = []
+                for rid, r in live.items():
+                    snap = captured.get(rid)
+                    if (
+                        not snap
+                        or r.get('permission') != 'read'
+                        or r.get('kind') == 'attachment'
+                        or r.get('path') != snap.get('path')
+                        or any(bool(r.get(k)) != bool(snap.get(k)) for k in ('write', 'execute'))
+                    ):
+                        continue
+                    available_resources.append(dict(
+                        id=rid,
+                        name=r.get('name') or rid,
+                        kind=r.get('kind') or 'documents',
+                        write=bool(r.get('write')),
+                    ))
+                return dict(
+                    ok=True,
+                    group=group,
+                    tools=names,
+                    availableResources=available_resources,
+                    notice='定义将在下次请求提供；派发 create_subtask 时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。',
+                )
             return dict(ok=True, group=group, tools=names,
                 notice='定义将在下次请求提供；实际调用仍核对当前授权。')
 
@@ -409,10 +449,14 @@ class ExecutorCore:
         skill_hint = 'skills=查询本轮可用技能；' if local_skills else ''
         imagine_hint = '/Grok Imagine 图片和后台视频生成' if 'generate_image' in advertised else ''
         atlas_hint = '/查看和保存 Atlas 白话、封存基线与记录改动轮次' if 'atlas_annotate' in advertised else ''
+        subtasks_hint = (
+            'subtasks=子 Agent（并行只读调研 kind=report 或隔离改代码 kind=code，适合多模块分析、大范围代码检索或可并行独立子任务）；'
+            if 'subtasks' in groups else ''
+        )
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
-            f'debug=Python调试；{application_hint}{"subtasks=子任务；" if "subtasks" in groups else ""}memory=记忆采集/升格；'
+            f'debug=Python调试；{application_hint}{subtasks_hint}memory=记忆采集/升格；'
             f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
@@ -449,6 +493,21 @@ class ExecutorCore:
         if self.vision_available:
             text += ('\n需要精确转写图片中的文字（区分大小写、标点和顺序）时，优先调用 transcribe_image。'
                      '如果源文件需先渲染，就先生成清晰图片再转写。根据工具返回的正文完成用户要求的交付。')
+        # 仅在父核心主运行且本轮允许派发原生子 Agent 时注入调度指引，避免子任务误触发递归拆派。
+        from . import projects as _P
+        _thread = _P.conversation(self.session.dir.name) or {}
+        if (
+            not _thread.get('subtaskOf')
+            and not getattr(self.session, 'continuous_delegation', False)
+            and 'create_subtask' in getattr(self, 'budget_groups', {}).get('subtasks', ())
+        ):
+            text += (
+                '\n遇到跨多模块调研、大范围只读代码检索、或可拆分成多个互不重叠的独立子任务时，'
+                '先调 use_tool_group(group="subtasks") 取得子 Agent 工具并查看可用资源 ID，再并发调 create_subtask 派发：'
+                '调研/梳理类优先用 kind="report"（只读轻量、无需 expected_revision，resource_ids 填可用资源 ID 或 []）；'
+                '独立代码修改用 kind="code"（传可写代码资源 ID 与 inspect_code(".") 的 projectRevision）。'
+                '派发后可继续独立工作，或用 inspect_subtasks(wait_ms=30000) 等待结果；简单的单文件读写或一两步查询直接自己完成，避免无谓拆派。'
+            )
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'

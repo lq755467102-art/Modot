@@ -342,7 +342,9 @@ def refresh_capabilities(pid, expected_revision=None):
         else:
             record.pop("capabilities", None)
         saved = save(data)
-        return {**saved, "capabilities": caps} if saved.get("ok") and caps else saved
+        if not saved.get("ok"):
+            return saved
+        return {**saved, **({"capabilities": caps} if caps else {}), "capabilitiesEmpty": not bool(caps)}
 
 
 def set_reasoning(pid, effort):
@@ -877,6 +879,76 @@ def probe(
             error.close()
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             pass
+    elif kind == "gemini" and base.endswith("/openai"):
+        # Gemini 的 OpenAI 兼容 /v1beta/openai/models 接口不会返回输入/输出上限和 thinking 标记，
+        # 需要补充请求原生 /v1beta/models（通过不跟随重定向的 X-Goog-Api-Key 头鉴权）。
+        import re as _re
+
+        native_base = base[:-len("/openai")]
+
+        def _gemini_get(url: str):
+            native_req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            native_req.add_unredirected_header("X-Goog-Api-Key", key)
+            with opener.open(native_req, timeout=timeout) as response:
+                raw_native = response.read(1024 * 1024 + 1)
+            return json.loads(raw_native) if len(raw_native) <= 1024 * 1024 else {}
+
+        if selected_model and (
+            not selected
+            or "maxInputTokens" not in selected_caps
+            or "maxOutputTokens" not in selected_caps
+            or "reasoningEfforts" not in selected_caps
+        ):
+            detail = {}
+            candidate_id = str(selected.get("id") or selected_model).strip()
+            slug = candidate_id[7:] if candidate_id.startswith("models/") else candidate_id
+            if _re.fullmatch(r"[A-Za-z0-9._-]+", slug):
+                try:
+                    fetched = _gemini_get(f"{native_base}/models/{slug}")
+                    if isinstance(fetched, dict) and (fetched.get("name") or fetched.get("inputTokenLimit") or fetched.get("outputTokenLimit")):
+                        detail = fetched
+                except urllib.error.HTTPError as error:
+                    error.close()
+                except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                    pass
+            if not detail:
+                try:
+                    catalog_extra = _gemini_get(f"{native_base}/models?pageSize=1000")
+                    rows = catalog_extra.get("models", []) if isinstance(catalog_extra, dict) else []
+                    if isinstance(rows, list):
+                        detail = model_capabilities.find_model(rows, selected_model)
+                        if not detail and selected.get("id"):
+                            detail = model_capabilities.find_model(rows, selected["id"])
+                except urllib.error.HTTPError as error:
+                    error.close()
+                except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                    pass
+            if detail:
+                selected = selected or detail
+                merged = {**model_capabilities.from_model(kind, detail), **selected_caps}
+                selected_caps = merged
+                if isinstance(selected.get("id"), str) and selected["id"] in names and merged:
+                    entries[selected["id"]] = merged
+        elif not selected_model and not entries:
+            try:
+                catalog_extra = _gemini_get(f"{native_base}/models?pageSize=1000")
+                rows = catalog_extra.get("models", []) if isinstance(catalog_extra, dict) else []
+                if isinstance(rows, list):
+                    for item in rows:
+                        if not isinstance(item, dict):
+                            continue
+                        caps = model_capabilities.from_model(kind, item)
+                        if not caps:
+                            continue
+                        raw_name = str(item.get("name") or item.get("id") or "")
+                        bare = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                        for key_name in (raw_name, bare):
+                            if key_name and key_name in names:
+                                entries.setdefault(key_name, caps)
+            except urllib.error.HTTPError as error:
+                error.close()
+            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                pass
     return {
         "ok": True,
         "models": names,

@@ -1,0 +1,196 @@
+// 在用户发消息后到模型首字节返回前，在正文流里给出即时、诚实的受理与等待反馈，避免界面空白造成卡死错觉。
+// 主要引用方包括 `ConversationTimeline.tsx` 和 `NewConversationSetup.tsx`。
+
+import { useEffect, useState } from "react";
+import { parentEvent, type ConversationItem } from "./conversationProjection";
+import type { EventRow } from "./generated";
+import { useUiLanguage } from "./UiLanguage";
+import "./agent-waiting-presence.css";
+
+export type AgentWaitingPhase =
+  | "creating"
+  | "sending"
+  | "accepted"
+  | "preparing"
+  | "waiting_model"
+  | "continuing"
+  | "stopping";
+
+export type AgentWaitingState = {
+  phase: AgentWaitingPhase;
+  startedAt: number;
+  modelLabel?: string;
+};
+
+type WaitingInput = {
+  events: readonly EventRow[];
+  items: readonly ConversationItem[];
+  active?: boolean;
+  runId?: string;
+  runStatus?: string;
+  hasOutcome?: boolean;
+  awaitingApproval?: boolean;
+  awaitingQuestion?: boolean;
+  pendingSubmittedAt?: number;
+  pendingActive?: boolean;
+  anchorStartedAt?: number;
+};
+
+/** 根据当前发送态与后端真实事件，决定正文流底部是否展示「已受理 / 等待模型响应」指示行。 */
+export function deriveWaitingState({
+  events,
+  items,
+  active,
+  runId,
+  runStatus,
+  hasOutcome,
+  awaitingApproval,
+  awaitingQuestion,
+  pendingSubmittedAt,
+  pendingActive,
+  anchorStartedAt,
+}: WaitingInput): AgentWaitingState | null {
+  if (awaitingApproval || awaitingQuestion) return null;
+
+  if (active && runId && !hasOutcome) {
+    if (runStatus === "stopping") {
+      return { phase: "stopping", startedAt: anchorStartedAt ?? Date.now() };
+    }
+    const runItems = items.filter(item => item.event.run_id === runId && parentEvent(item.event));
+    const hasLiveOutput = runItems.some(item => {
+      if (item.kind === "message" && item.streaming) return true;
+      if (item.thoughtOnly && item.pendingExplanation) return true;
+      if (item.kind === "activity") {
+        const e = item.event;
+        if (e.state === "running" || e.state === "waiting_approval") return true;
+        if (e.act === "context_compaction" && e.state === "preparing") return true;
+        if (e.act === "background_wait" && e.state === "waiting") return true;
+        if (e.act === "provider_recovery" && e.state === "waiting") return true;
+      }
+      return false;
+    });
+    if (hasLiveOutput) return null;
+
+    // 已经出现过助手错误条时不再把等待条叠在报错下方。
+    if (runItems.some(item => item.kind === "error")) return null;
+
+    const runEvents = events.filter(event => event.run_id === runId && parentEvent(event));
+    const latestEventAtMs = (() => {
+      for (let i = runEvents.length - 1; i >= 0; i--) {
+        const at = runEvents[i].at;
+        if (typeof at === "number" && Number.isFinite(at)) return Math.round(at * 1000);
+      }
+      return undefined;
+    })();
+    const firstEventAtMs = (() => {
+      for (const event of runEvents) {
+        if (typeof event.at === "number" && Number.isFinite(event.at)) return Math.round(event.at * 1000);
+      }
+      return undefined;
+    })();
+    const startedAt = anchorStartedAt ?? pendingSubmittedAt ?? firstEventAtMs ?? Date.now();
+
+    let lastRequest: EventRow | undefined;
+    for (const event of runEvents) {
+      if (event.act === "model_request_sent" || (event.act === "context_request" && event.purpose === "dialogue")) {
+        lastRequest = event;
+      }
+    }
+    const sent = lastRequest?.act === "model_request_sent" ? lastRequest : undefined;
+    const modelLabel = typeof sent?.modelName === "string" ? sent.modelName : undefined;
+    const lastStep = runItems.reduce<EventRow | undefined>((previous, item) =>
+      item.role !== "user" ? item.event : previous, undefined);
+    if (lastStep) {
+      return { phase: "continuing", startedAt: latestEventAtMs ?? startedAt,
+        modelLabel: sent && sent.seq > lastStep.seq ? modelLabel : undefined };
+    }
+    if (sent) {
+      return { phase: "waiting_model", startedAt, modelLabel };
+    }
+    const preparing = runStatus === "preparing" || runStatus === "running" || runEvents.some(event =>
+      event.act === "run_config" || event.act === "execution_config" || event.act === "prep" || event.act === "user",
+    );
+    if (preparing) {
+      return { phase: "preparing", startedAt };
+    }
+    return { phase: "accepted", startedAt };
+  }
+
+  // 刚点发送、后端尚未回传 runId 的 0ms 窗口：立刻给出受理反馈，不等第一次轮询。
+  if (pendingActive && typeof pendingSubmittedAt === "number") {
+    return { phase: "sending", startedAt: pendingSubmittedAt };
+  }
+  return null;
+}
+
+export function AgentWaitingPresence({
+  phase,
+  startedAt,
+  modelLabel,
+}: AgentWaitingState) {
+  const { t } = useUiLanguage();
+  const [elapsedSec, setElapsedSec] = useState(() =>
+    Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+  );
+
+  useEffect(() => {
+    const sync = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    sync();
+    const timer = window.setInterval(sync, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+
+  const primaryCopy = (() => {
+    switch (phase) {
+      case "creating":
+        return t("Modot 已受理，正在建立会话…");
+      case "sending":
+        return t("Modot 已受理，正在送入本轮…");
+      case "accepted":
+        return t("Modot 已受理，正在启动本轮…");
+      case "preparing":
+        return t("Modot 已受理，正在准备上下文…");
+      case "continuing":
+        return modelLabel
+          ? t("步骤已完成，等待 {model} 继续…", { model: modelLabel })
+          : t("步骤已完成，正在等待模型继续…");
+      case "stopping":
+        return t("正在停止本轮运行…");
+      case "waiting_model":
+      default:
+        return modelLabel
+          ? t("已发送给 {model}，正在等待响应…", { model: modelLabel })
+          : t("已发送给模型，正在等待响应…");
+    }
+  })();
+
+  const showSlowHint =
+    (phase === "waiting_model" || phase === "continuing") && elapsedSec >= 6;
+
+  return (
+    <article
+      className="conversation-item agent-waiting"
+      data-agent-waiting={phase}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="agent-waiting-row">
+        <span className="agent-waiting-mark" data-stopping={phase === "stopping" || undefined} aria-hidden="true">
+          <span className="agent-waiting-ring" />
+          <span className="agent-waiting-core" />
+        </span>
+        <span className="agent-waiting-label" data-shimmer={phase !== "stopping" || undefined}>
+          {primaryCopy}
+        </span>
+        {elapsedSec >= 1 && (
+          <span className="agent-waiting-elapsed">{t("{n} 秒", { n: elapsedSec })}</span>
+        )}
+      </div>
+      {showSlowHint && (
+        <p className="agent-waiting-hint">
+          {t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…")}
+        </p>
+      )}
+    </article>
+  );
+}

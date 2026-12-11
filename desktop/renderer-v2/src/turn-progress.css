@@ -1,0 +1,483 @@
+/* 本轮角色进度弹窗与步骤定位列表：统一采用暖灰层级卡片与状态圆点，收敛噪音步骤 */
+.legacy-tool-dialog .role-heartbeats {
+  padding: var(--space-2) var(--space-3);
+  margin-block-end: var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+}
+
+.stage-progress.l0-run-presentation {
+  display: grid;
+  gap: var(--space-3);
+  margin-block-end: var(--space-4);
+}
+
+.stage-progress-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.stage-progress-title-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.stage-progress-header h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--fg-default);
+}
+
+.stage-progress-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1_5);
+  flex-wrap: wrap;
+}
+
+.stage-progress-stat {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-full);
+  background: var(--bg-sidebar);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-progress-stat[data-tone="danger"] {
+  border-color: var(--danger-border);
+  background: var(--danger-subtle);
+  color: var(--danger-text);
+}
+
+.stage-progress-stat[data-tone="warning"] {
+  border-color: var(--warning-border);
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+}
+
+.stage-progress-evidence-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1_5);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.stage-progress-evidence-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.stage-progress-goal {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.stage-progress-goal strong {
+  color: var(--fg-muted);
+  font-weight: 600;
+  margin-inline-end: var(--space-1);
+}
+
+.stage-progress-notice {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.stage-progress-summary {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+
+.stage-progress .stage-roles {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.stage-progress .stage-roles article {
+  display: grid;
+  gap: var(--space-1_5);
+  padding: var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sidebar);
+}
+
+.stage-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.stage-role-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--fg-default);
+}
+
+.stage-role-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--fg-subtle);
+  flex: none;
+}
+
+.stage-roles article[data-state="running"] .stage-role-dot {
+  background: var(--accent);
+}
+
+.stage-roles article[data-state="completed"] .stage-role-dot {
+  background: var(--success);
+}
+
+.stage-roles article:is([data-state="failed"], [data-state="disconnected"], [data-state="timed_out"]) .stage-role-dot {
+  background: var(--danger);
+}
+
+.stage-roles article:is([data-state="waiting_human"], [data-state="paused"]) .stage-role-dot {
+  background: var(--warning);
+}
+
+.stage-role-attempts {
+  font-size: var(--text-2xs);
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-role-reason {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.stage-progress-disclosure {
+  font-size: var(--text-xs);
+  color: var(--fg-subtle);
+}
+
+.stage-progress-disclosure > summary {
+  cursor: pointer;
+  color: var(--fg-subtle);
+  padding: var(--space-0_5) 0;
+  user-select: none;
+}
+
+.stage-progress-disclosure > summary:hover {
+  color: var(--fg-default);
+}
+
+.stage-progress-disclosure pre {
+  margin: var(--space-1_5) 0 0;
+  padding: var(--space-2) var(--space-3);
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.stage-progress-meta {
+  display: grid;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.stage-progress-judgment {
+  margin: var(--space-1_5) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border-inline-start: 2px solid var(--border-control);
+  background: var(--bg-sidebar);
+  border-radius: var(--radius-sm);
+}
+
+.stage-progress-judgment small {
+  display: block;
+  color: var(--fg-subtle);
+  margin-bottom: var(--space-0_5);
+}
+
+.stage-progress-judgment p {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+/* ── 对话进度定位列表 ─────────────────────────────────────────────────────── */
+.turn-progress-nav {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.turn-progress-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.turn-progress-nav-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--fg-muted);
+  letter-spacing: 0.02em;
+}
+
+.turn-progress-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--fg-subtle);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.turn-progress-filter-toggle:hover,
+.turn-progress-filter-toggle[aria-pressed="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border-control);
+  color: var(--fg-default);
+}
+
+.turn-progress-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sidebar);
+  overflow: hidden;
+}
+
+.turn-progress-list > * + * {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.turn-progress-nav button.node.turn-progress-step {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 34px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.turn-progress-nav button.node.turn-progress-step:hover {
+  background: var(--bg-hover);
+}
+
+.turn-progress-nav button.node.turn-progress-step[data-subtle="true"] {
+  color: var(--fg-muted);
+}
+
+.turn-progress-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--fg-subtle);
+  flex: none;
+}
+
+.turn-progress-step-dot[data-state="completed"],
+.turn-progress-step-dot[data-state="success"] {
+  background: var(--success);
+}
+
+.turn-progress-step-dot[data-state="failed"],
+.turn-progress-step-dot[data-state="error"] {
+  background: var(--danger);
+}
+
+.turn-progress-step-dot[data-state="running"] {
+  background: var(--accent);
+}
+
+.turn-progress-step-dot[data-state="waiting_approval"] {
+  background: var(--warning);
+}
+
+.turn-progress-step-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.45;
+}
+
+.turn-progress-step-meta {
+  flex: none;
+  font-size: var(--text-2xs);
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-progress-step-arrow {
+  flex: none;
+  color: var(--fg-subtle);
+  opacity: 0.6;
+}
+
+.turn-progress-nav button.node.turn-progress-step:hover .turn-progress-step-arrow {
+  opacity: 1;
+  color: var(--fg-default);
+}
+
+.turn-progress-nav details.progress-tool-group {
+  margin: 0;
+  background: transparent;
+}
+
+.turn-progress-nav details.progress-tool-group > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: var(--space-2) var(--space-3);
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.turn-progress-nav details.progress-tool-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.turn-progress-nav details.progress-tool-group > summary:hover {
+  background: var(--bg-hover);
+}
+
+.turn-progress-group-count {
+  flex: none;
+  padding: 0 var(--space-1_5);
+  border-radius: var(--radius-full);
+  background: var(--bg-hover);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-progress-group-state {
+  flex: none;
+  font-size: var(--text-2xs);
+  color: var(--fg-subtle);
+}
+
+.turn-progress-group-state[data-state="failed"] {
+  color: var(--danger-text);
+}
+
+.turn-progress-group-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0 0 var(--space-1_5) var(--space-5);
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.turn-progress-nav button.node.turn-progress-substep {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 28px;
+  padding: var(--space-1) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+
+.turn-progress-nav button.node.turn-progress-substep:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.turn-progress-empty {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+  color: var(--fg-subtle);
+  font-size: var(--text-xs);
+  text-align: center;
+}

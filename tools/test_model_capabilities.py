@@ -29,11 +29,14 @@ class Catalog:
     def __init__(self, responses):
         self.responses = responses
         self.requests = []
+        self.headers = []
 
     def open(self, request, **_):
         parsed = urlsplit(request.full_url)
         self.requests.append((parsed.hostname, parsed.path))
-        payload = self.responses[parsed.path]
+        self.headers.append(dict(request.header_items()))
+        key = parsed.path + ("?" + parsed.query if parsed.query else "")
+        payload = self.responses[key] if key in self.responses else self.responses[parsed.path]
         return BytesIO(json.dumps(payload).encode("utf-8"))
 
 
@@ -109,6 +112,107 @@ class ModelCapabilitiesTests(unittest.TestCase):
         self.assertEqual(caps["reasoningEfforts"], ["low", "high", "xhigh"])
         self.assertNotIn("maxInputTokens", caps)
         self.assertNotIn("maxOutputTokens", caps)
+
+    def test_gemini_native_supplement_probing_extracts_limits_and_thinking(self):
+        gemini_base = "https://generativelanguage.googleapis.com/v1beta/openai"
+        ident = self.make_profile(gemini_base, "gemini-4-neon")
+        catalog = self.catalog(**{
+            # 模拟官方 OpenAI 兼容 /v1beta/openai/models：既不带容量字段，也可能只返回第一页而不含新模型。
+            "/v1beta/openai/models": {
+                "object": "list",
+                "data": [{"id": "models/gemini-2.5-flash", "object": "model", "owned_by": "google"}],
+            },
+            "/v1beta/models/gemini-4-neon": {
+                "name": "models/gemini-4-neon",
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "thinking": True,
+            },
+        })
+        result = self.action("capabilities", ident)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result.get("capabilitiesEmpty"))
+        self.assertEqual(
+            catalog.requests,
+            [
+                ("generativelanguage.googleapis.com", "/v1beta/openai/models"),
+                ("generativelanguage.googleapis.com", "/v1beta/models/gemini-4-neon"),
+            ],
+        )
+        # 原生端点必须走 X-Goog-Api-Key 头，不能发 Authorization: Bearer。
+        native_headers = {k.lower(): v for k, v in catalog.headers[-1].items()}
+        self.assertEqual(native_headers.get("x-goog-api-key"), "fixture-metadata-key")
+        self.assertNotIn("authorization", native_headers)
+
+        caps = models.public()["effective"]["main"]["capabilities"]
+        self.assertEqual(caps["maxInputTokens"], 1048576)
+        self.assertEqual(caps["maxOutputTokens"], 65536)
+        self.assertEqual(caps["reasoningEfforts"], ["low", "medium", "high", "xhigh"])
+
+        # 2.5 Flash 支持关闭思考（none）；验证能保存并生效。
+        flash_id = self.make_profile(gemini_base, "gemini-2.5-flash")
+        catalog.responses["/v1beta/models/gemini-2.5-flash"] = {
+            "name": "models/gemini-2.5-flash",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536,
+            "thinking": True,
+        }
+        self.assertTrue(self.action("capabilities", flash_id)["ok"])
+        self.assertTrue(self.action("select", flash_id, role="main")["ok"])
+        flash_caps = models.public()["effective"]["main"]["capabilities"]
+        self.assertEqual(flash_caps["reasoningEfforts"], ["none", "low", "medium", "high"])
+        self.assertTrue(self.action("reasoning", flash_id, reasoningEffort="none")["ok"])
+        self.assertEqual(models.resolve()["reasoningEffort"], "none")
+
+    def test_gemini_38_flash_rejects_minimal_but_keeps_known_supported_efforts(self):
+        ident = self.make_profile("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash")
+        self.catalog(**{
+            "/v1beta/openai/models": {"data": [{"id": "gemini-3.8-flash"}]},
+            "/v1beta/models/gemini-3.8-flash": {
+                "name": "models/gemini-3.8-flash",
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "thinking": True,
+            },
+        })
+        result = self.action("capabilities", ident)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["capabilities"], {
+            "source": "endpoint",
+            "maxInputTokens": 1048576,
+            "maxOutputTokens": 65536,
+            "reasoningEfforts": ["low", "medium", "high"],
+        })
+        self.assertEqual(self.action("reasoning", ident, reasoningEffort="minimal")["code"],
+                         "reasoning_unsupported")
+        self.assertTrue(self.action("reasoning", ident, reasoningEffort="medium")["ok"])
+        self.assertEqual(models.resolve()["reasoningEffort"], "medium")
+
+    def test_gemini_reasoning_fallback_uses_exact_documented_models(self):
+        expected = {
+            "gemini-3.6-flash": ["minimal", "low", "medium", "high"],
+            "gemini-3-pro-preview": ["low", "high"],
+            "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+            "gemini-3.8-flash-unrecognized": [],
+        }
+        for model, efforts in expected.items():
+            with self.subTest(model=model):
+                caps = model_capabilities.from_model("gemini", {
+                    "name": "models/" + model,
+                    "inputTokenLimit": 1048576,
+                    "thinking": True,
+                })
+                self.assertEqual(caps.get("reasoningEfforts", []), efforts)
+                self.assertEqual(caps["maxInputTokens"], 1048576)
+
+        caps = model_capabilities.from_model("gemini", {
+            "id": "gemini-3.8-flash",
+            "effort": {"supported_levels": ["low", "high"], "default_level": "low"},
+            "thinking": True,
+        })
+        self.assertEqual(caps, {
+            "source": "endpoint", "reasoningEfforts": ["low", "high"], "defaultReasoningEffort": "low",
+        })
 
     def test_profile_capabilities_do_not_follow_endpoint_key_or_model_changes(self):
         ident = self.make_profile(DEEPSEEK, "deepseek-flash")

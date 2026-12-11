@@ -386,6 +386,7 @@
   border-radius:var(--radius-xl);
   background:var(--bg-hover);
   color:var(--fg-default);
+  transform-origin:bottom right;
 }
 .conversation-item[data-followup-receipt] .msg.user { flex-direction:column;align-items:flex-end;gap:.25em; }
 .conversation-item[data-followup-receipt] .msg.user .body { white-space:pre-wrap;overflow-wrap:anywhere; }
