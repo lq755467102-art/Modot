@@ -4,6 +4,8 @@
 
 # Modot
 
+<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
+
 **Chat, a code workroom and a 4D architecture atlas in one desktop workbench.**
 
 *A source-available, local-first and vendor-neutral AI engineering agent. See what the model changed and where its context went, and step in whenever you need to.*
@@ -23,7 +25,7 @@
   <a href="#architecture-and-extensions">Architecture</a>
 </p>
 
-[Download Windows x64 Preview .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35) · [简体中文](README.md)
+[Download Windows x64 Preview .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35)
 
 <br />
 
