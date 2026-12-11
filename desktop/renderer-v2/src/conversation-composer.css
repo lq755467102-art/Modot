@@ -155,7 +155,30 @@
 }
 .attachment-preview-actions button:hover {background:var(--bg-hover)}
 .attachment-preview-note {margin:0 0 8px;font-size:var(--text-xs);color:var(--fg-muted)}
-.attachment-text-preview {max-height:66vh;overflow:auto;padding-inline-end:4px}
+.attachment-text-preview {max-height:66vh;overflow:auto;padding:4px 8px 8px 2px}
+.attachment-text-preview.md {font-size:var(--text-sm);line-height:1.72;color:var(--fg-default)}
+.attachment-text-preview.md .message-reading > p {margin:0 0 12px}
+.attachment-text-preview.md .message-reading > p:last-child {margin-block-end:0}
+.attachment-text-preview.md .message-reading > h1 {font-size:var(--text-xl);padding-block-end:6px;border-block-end:1px solid var(--border-hairline)}
+.attachment-text-preview.md .message-reading > h2 {font-size:var(--text-lg)}
+.attachment-text-preview.md .message-reading > h3 {font-size:var(--text-md)}
+.attachment-text-preview.md :not(pre) > code {
+  padding:1px 5px;border-radius:var(--radius-sm);border:1px solid var(--border-hairline);
+  background:var(--bg-code);font-family:var(--font-mono);font-size:var(--text-xs);
+}
+.attachment-text-preview.md .message-table-scroll > table {
+  border-collapse:collapse;border:1px solid var(--border-hairline);border-radius:var(--radius-md);font-size:var(--text-xs);
+}
+.attachment-text-preview.md .message-table-scroll th,
+.attachment-text-preview.md .message-table-scroll td {
+  padding:7px 11px;border-block-end:1px solid var(--border-hairline);border-inline-end:1px solid var(--border-hairline);
+  text-align:start;vertical-align:top;
+}
+.attachment-text-preview.md .message-table-scroll th {background:var(--bg-sidebar);font-weight:600;color:var(--fg-default)}
+.attachment-text-preview.md .message-table-scroll tr:last-child td {border-block-end:0}
+.attachment-text-preview.md .message-table-scroll th:last-child,
+.attachment-text-preview.md .message-table-scroll td:last-child {border-inline-end:0}
+.attachment-text-preview.md .message-table-scroll tbody tr:nth-child(even) {background:var(--bg-surface)}
 .attachment-raw-preview {
   margin:0;padding:12px;border-radius:var(--radius-md);border:1px solid var(--border-hairline);
   background:var(--bg-canvas);color:var(--fg-default);font-family:var(--font-mono);

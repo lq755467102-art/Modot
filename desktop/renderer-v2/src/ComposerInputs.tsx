@@ -55,10 +55,13 @@ function AttachmentTile({conversationId,item,busy,localPreviewUrl,onRemove,onPre
   const {t}=useUiLanguage();
   const tile=useRef<HTMLDivElement>(null);
   const [seen,setSeen]=useState(!!onRemove);
+  const [localFailed,setLocalFailed]=useState(false);
+  useEffect(()=>{setLocalFailed(false);},[localPreviewUrl]);
   const needsReselection=attachmentNeedsReselection(item);
   const isImage=isAttachmentImage(item.mime) && !needsReselection;
   const canPreviewFile = !needsReselection;
-  const thumbnail=useAttachmentImage(conversationId,item.id,true,seen&&isImage&&!localPreviewUrl);
+  const effectiveLocal = localFailed ? undefined : localPreviewUrl;
+  const thumbnail=useAttachmentImage(conversationId,item.id,true,seen&&isImage&&!effectiveLocal);
   useEffect(()=>{
     if(!isImage||seen||!tile.current)return;
     const observer=new IntersectionObserver(entries=>{
@@ -71,13 +74,13 @@ function AttachmentTile({conversationId,item,busy,localPreviewUrl,onRemove,onPre
   const mimeIcon = item.mime.startsWith("video/") ? "video" : item.mime.startsWith("audio/") ? "audio" : "document";
   const extension = item.name.includes(".") ? item.name.split(".").pop()?.toUpperCase().slice(0, 6) : "";
   const sizeLabel = formatAttachmentSize(item.bytes);
-  const thumbSrc = localPreviewUrl || (thumbnail.data && !thumbnail.error ? thumbnail.data.dataUrl : undefined);
+  const thumbSrc = effectiveLocal || (thumbnail.data && !thumbnail.error ? thumbnail.data.dataUrl : undefined);
   return <div ref={tile} className="message-attachment" data-attachment-id={item.id} data-kind={isImage ? "image" : "file"}
     data-clickable={isImage || canPreviewFile || undefined}>
     {isImage
       ? <button type="button" className="attachment-thumbnail" title={item.name}
           aria-label={t("预览图片 {name}",{name:item.name})} onClick={()=>onPreview(item)}>
-          {thumbSrc?<img src={thumbSrc} alt=""/>:<UiIcon name="image" size="md"/>}
+          {thumbSrc?<img src={thumbSrc} alt="" onError={()=>{if(effectiveLocal)setLocalFailed(true);}}/>:<UiIcon name="image" size="md"/>}
         </button>
       : canPreviewFile
       ? <button type="button" className="attachment-type-badge" data-tone={mimeTone} title={item.name}
@@ -185,7 +188,7 @@ export function LocalFileChips({
           {objectUrls[preview.id] ? (
             <ImageViewport key={preview.id} name={preview.file.name} src={objectUrls[preview.id]} />
           ) : (
-            <div className="attachment-text-preview">
+            <div className={"attachment-text-preview" + (preview.file.name.toLowerCase().endsWith(".md") ? " md" : "")}>
               {preview.file.name.toLowerCase().endsWith(".md")
                 ? <Message text={preview.text ?? ""} />
                 : <pre className="attachment-raw-preview">{preview.text ?? ""}</pre>}
@@ -239,6 +242,7 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
   const [copied,setCopied]=useState(false);
   const [exportNote,setExportNote]=useState("");
   const [previewAction,setPreviewAction]=useState(false);
+  const [localOriginalFailed,setLocalOriginalFailed]=useState(false);
   const attachmentRoute = "/api/v2/conversations/threads/"+encodeURIComponent(conversationId)+"/attachments";
   // The historical card keeps its original identity while availability is checked live.
   const sources=useQuery<{attachments:Attachment[]}>({
@@ -254,12 +258,22 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
   const selectedIsImage = !!selected && isAttachmentImage(selected.mime);
   const selectedIsText = !!selected && isTextPreviewable(selected);
   const selectedIsDoc = !!selected && isDocumentAttachment(selected);
-  const localOriginal = selectedIsImage && selected ? localPreviews?.[selected.id] : undefined;
+  const localOriginal = selectedIsImage && selected && !localOriginalFailed ? localPreviews?.[selected.id] : undefined;
   const original=useAttachmentImage(conversationId,selected?.id??"",false,selectedIsImage&&!localOriginal);
   type TextPage = {text:string;nextOffset:number | null};
   const textPreview=useQuery<TextPage>({
     queryKey:["attachment-text",conversationId,selected?.id],
-    queryFn:()=>api<TextPage>(attachmentRoute,{preview:selected!.id}),
+    queryFn:async ()=>{
+      // 预览弹窗最多连续拉取 4 页（通常足以覆盖完整 Markdown 文档），避免超长文件被截断在第一页。
+      const pages: string[] = [];
+      let offset: number | null = 0;
+      for (let i = 0; i < 4 && offset !== null; i++) {
+        const page: TextPage = await api<TextPage>(attachmentRoute,{preview:selected!.id, offset});
+        pages.push(page.text);
+        offset = page.nextOffset;
+      }
+      return { text: pages.join(""), nextOffset: offset };
+    },
     enabled:selectedIsText,
     retry:false,
     gcTime:0,
@@ -268,6 +282,7 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
     setRawMode(false);
     setCopied(false);
     setExportNote("");
+    setLocalOriginalFailed(false);
   },[selected?.id]);
   if(!items.length && !pending?.length)return null;
   const originalSrc = localOriginal || original.data?.dataUrl;
@@ -356,12 +371,13 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
       {exportNote && <p className="attachment-preview-note" role="status">{exportNote}</p>}
       {selectedIsImage ? (
         original.error && !originalSrc ? <p role="alert">{t("图片原件不可用。")}</p>
-        : originalSrc ? <ImageViewport key={selected.id} name={selected.name} src={originalSrc}/>
+        : originalSrc ? <ImageViewport key={selected.id} name={selected.name} src={originalSrc}
+            onError={localOriginal ? ()=>setLocalOriginalFailed(true) : undefined}/>
         : <p role="status">{t("正在读取图片…")}</p>
       ) : selectedIsText ? (
         textPreview.error ? <p role="alert">{textPreview.error.message}</p>
         : textPreview.isPending ? <p role="status">{t("正在读取文件…")}</p>
-        : <div className="attachment-text-preview">
+        : <div className={"attachment-text-preview" + (isMarkdown && !rawMode ? " md" : "")}>
             {isMarkdown && !rawMode
               ? <Message text={textContent}/>
               : <pre className="attachment-raw-preview">{textContent}</pre>}

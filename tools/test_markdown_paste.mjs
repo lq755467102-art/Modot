@@ -91,7 +91,23 @@ function runTests() {
     "请看后来修改的内容结束  \n\n新内容",
   );
 
-  console.log("PASS markdownPaste unit tests (7/7)");
+  // 8. 围栏代码块里的 `# 注释` 不得被误当成文档标题命名。
+  const fencedShell = [
+    "这是一份不带一级标题的合并说明，用来确认代码块里的井号注释不会被抓成文件名。",
+    "",
+    "```powershell",
+    "# 方式一：两个分支一起合（推荐）",
+    "git checkout master",
+    "git merge --ff-only feature",
+    "```",
+    "",
+    ...Array.from({ length: 18 }, (_, i) => `- 清单项 ${i + 1}`),
+  ].join("\n");
+  const fromFenced = detectMarkdownPaste(fencedShell);
+  assert.ok(fromFenced);
+  assert.equal(fromFenced.fileName, "粘贴文档.md");
+
+  console.log("PASS markdownPaste unit tests (8/8)");
 }
 
 runTests();
