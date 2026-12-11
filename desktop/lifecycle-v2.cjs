@@ -36,6 +36,7 @@ module.exports = function lifecycle({
     if (error.code !== "ENOENT") console.warn("Could not read display language:", error.message);
   }
   let tray = null;
+  let inBackground = false;
   let behavior = "background";
   try {
     if (JSON.parse(fs.readFileSync(preference, "utf8")) === "quit") behavior = "quit";
@@ -46,6 +47,10 @@ module.exports = function lifecycle({
     if (zoomPercentages.includes(saved)) zoom = saved;
   } catch (error) {
     if (error.code !== "ENOENT") console.warn("Could not read interface zoom:", error.message);
+  }
+  function currentLocale() {
+    const supported = app.getPreferredSystemLanguages().find(tag => /^(?:en|zh)(?:-|$)/i.test(tag));
+    return language === "system" ? (/^zh/i.test(supported || "") ? "zh-CN" : "en") : language;
   }
   // 未给参数时只读当前设置。变更先安全替换偏好文件，再改变内存行为。
   function closeBehavior(value) {
@@ -67,9 +72,8 @@ module.exports = function lifecycle({
       fs.renameSync(languageFile + ".tmp", languageFile);
       language = value;
     }
-    const supported = app.getPreferredSystemLanguages().find(tag => /^(?:en|zh)(?:-|$)/i.test(tag));
-    const locale = language === "system" ? (/^zh/i.test(supported || "") ? "zh-CN" : "en") : language;
-    if (tray && trayLocale !== locale) updateTray(locale);
+    const locale = currentLocale();
+    if (tray && !tray.isDestroyed()) syncTray({ locale });
     return { preference: language, locale };
   }
   function interfaceZoom(value) {
@@ -92,33 +96,72 @@ module.exports = function lifecycle({
     }
     return savedChromeTheme || (nativeTheme.shouldUseDarkColors ? "dark" : "light");
   }
-  let trayLocale;
-  function updateTray(locale) {
+  let trayState = "";
+  function createTrayIcon() {
+    if (process.platform === "win32") {
+      const ico = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.ico"));
+      if (!ico.isEmpty()) return ico;
+    }
+    const png = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.png"));
+    return png.isEmpty() ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64")) : png.resize({ width: 24 });
+  }
+  function syncTray({ locale = currentLocale(), force = false } = {}) {
+    if (!tray || tray.isDestroyed()) return;
+    const stateKey = `${locale}:${inBackground ? "background" : "foreground"}`;
+    if (!force && trayState === stateKey) return;
     const en = locale === "en";
-    tray.setToolTip(en ? "Modot · Running in the background" : "Modot · 后台运行");
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: en ? "Open Modot" : "打开 Modot", click: show },
-      { label: en ? "Quit Modot" : "结束并退出", click: quit },
-    ]));
-    trayLocale = locale;
+    tray.setToolTip(
+      inBackground
+        ? (en ? "Modot · Running in the background" : "Modot · 后台运行")
+        : (en ? "Modot · Running" : "Modot · 运行中"),
+    );
+    const template = inBackground
+      ? [
+          { label: en ? "Open Modot" : "打开 Modot", click: show },
+          { type: "separator" },
+          { label: en ? "Quit Modot" : "结束并退出", click: quit },
+        ]
+      : [
+          { label: en ? "Show Modot" : "显示主窗口", click: show },
+          { label: en ? "Hide to Background" : "隐藏到后台", click: background },
+          { type: "separator" },
+          { label: en ? "Quit Modot" : "结束并退出", click: quit },
+        ];
+    tray.setContextMenu(Menu.buildFromTemplate(template));
+    trayState = stateKey;
+  }
+  function ensureTray({ sync = true } = {}) {
+    if (!tray || tray.isDestroyed()) {
+      tray = new Tray(createTrayIcon());
+      tray.on("click", show);
+      tray.on("double-click", show);
+      trayState = "";
+    }
+    if (sync) syncTray();
+    return tray;
+  }
+  function shouldCreateStartupTray(win) {
+    if (process.env.HARNESS_TEST_ROOT) return false;
+    if (process.env.MODOT_PREVIEW_SMOKE === "1") return false;
+    if (win?.webContents?.isOffscreen?.()) return false;
+    return true;
   }
   // 托盘点击时恢复原窗口，保留已有的会话与工作间状态。
   function show() {
+    inBackground = false;
     const w = getWindow();
     if (w && !w.isDestroyed()) {
       if (w.isMinimized()) w.restore();
       w.show();
       w.focus();
     }
+    syncTray();
   }
-  // 首次隐藏时建立托盘入口，后端继续运行并保留原窗口。
+  // 隐藏窗口并保持后端与托盘常驻，保留原窗口会话状态。
   function background() {
-    if (!tray) {
-      const icon = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.png"));
-      tray = new Tray(icon.isEmpty() ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64")) : icon.resize({ width: 24 }));
-      tray.on("double-click", show);
-    }
-    displayLanguage();
+    inBackground = true;
+    ensureTray({ sync: false });
+    syncTray({ force: true });
     getWindow()?.hide();
   }
   return {
@@ -127,8 +170,14 @@ module.exports = function lifecycle({
     chromeTheme,
     closeBehavior,
     show,
-    // 拦截普通关闭并按偏好后台驻留或退出；应用正在退出和隔离测试走原生关闭。
+    background,
+    hasTray: () => !!(tray && !tray.isDestroyed()),
+    // 应用启动即挂载常驻托盘（隔离测试与离屏检查除外），拦截关闭按偏好驻留或退出。
     attach(win) {
+      win.on("show", () => {
+        inBackground = false;
+        syncTray();
+      });
       win.on("close", (e) => {
         if (isQuitting() || process.env.HARNESS_TEST_ROOT) return;
         e.preventDefault();
@@ -137,11 +186,16 @@ module.exports = function lifecycle({
           catch (error) { console.error("保留后台窗口失败：", error.message); }
         } else quit();
       });
+      if (shouldCreateStartupTray(win)) {
+        try { ensureTray(); }
+        catch (error) { console.error("初始化系统托盘失败：", error.message); }
+      }
     },
     // 主进程清理时释放原生托盘句柄。
     dispose() {
       tray?.destroy();
       tray = null;
+      trayState = "";
     },
   };
 };

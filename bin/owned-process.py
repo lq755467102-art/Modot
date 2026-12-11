@@ -51,29 +51,115 @@ def member(config):
             console.close()
 
 
+def _watch_owner(owner_pid, owner_identity, stopped, stop_watch):
+    """Wake immediately via the Windows kernel handle when the parent process exits."""
+    if os.name != "nt" or not owner_pid or owner_identity in (None, "unknown"):
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = k32.OpenProcess(0x00100000 | 0x1000, False, int(owner_pid))
+    if not handle:
+        if ctypes.get_last_error() == 87:
+            stopped.set()
+        return
+    try:
+        vals = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k32.GetProcessTimes(handle, *(ctypes.byref(v) for v in vals)):
+            return
+        if vals[1].value != 0 or str(vals[0].value) != str(owner_identity):
+            stopped.set()
+            return
+        while not stop_watch.is_set() and not stopped.is_set():
+            res = k32.WaitForSingleObject(handle, 250)
+            if res == 0:  # WAIT_OBJECT_0: owner process terminated
+                stopped.set()
+                return
+            if res != 0x00000102:  # Not WAIT_TIMEOUT
+                return
+    finally:
+        k32.CloseHandle(handle)
+
+
 def controller(config, server=False):
     cfg = json.loads(Path(config).read_text(encoding="utf8"))
     if os.name != "nt":
         raise RuntimeError("当前进程树所有权控制器仅支持 Windows")
     stopped = threading.Event()
+    stop_watch = threading.Event()
+    closing = threading.Event()
+    family_lock = threading.Lock()
+    pending_attach = []
+    owner_pid = cfg.get("ownerPid")
+    owner_identity = cfg.get("ownerIdentity")
+    family = None
+
+    def owner_dead():
+        if not owner_pid:
+            return False
+        if owner_identity is None:
+            return True
+        if owner_identity == "unknown":
+            return False
+        return RT.identity(owner_pid) != owner_identity
+
     if server:
 
         def control():
-            for line in sys.stdin:
-                if line.strip() == "stop":
+            while True:
+                line = sys.stdin.readline()
+                if not line:
                     break
+                text = line.strip()
+                if not text:
+                    continue
+                if text == "stop":
+                    break
+                if text.startswith("attach ") and owner_pid:
+                    raw_pid = text[7:].strip()
+                    if raw_pid.isdigit():
+                        pid = int(raw_pid)
+                        with family_lock:
+                            if closing.is_set():
+                                continue
+                            if family is not None:
+                                family.assign_pid(pid, expected_parent=owner_pid)
+                            else:
+                                pending_attach.append(pid)
+                    continue
             stopped.set()
 
         threading.Thread(target=control, daemon=True).start()
+    if owner_pid and owner_identity not in (None, "unknown"):
+        threading.Thread(
+            target=_watch_owner,
+            args=(owner_pid, owner_identity, stopped, stop_watch),
+            daemon=True,
+        ).start()
     process = subprocess.Popen(
         core_runtime.command("owned-process.py", "--member", config, isolated=True),
         stdin=subprocess.PIPE,
     )
-    family = None
     code = 125
     confirmed = False
     try:
-        family = Family(process)
+        created = Family(process)
+        with family_lock:
+            family = created
+            for pid in pending_attach:
+                family.assign_pid(pid, expected_parent=owner_pid)
+            pending_attach.clear()
         ownership = dict(
             nonce=cfg["nonce"],
             controllerPid=os.getpid(),
@@ -94,6 +180,8 @@ def controller(config, server=False):
                 raise PermissionError("未开启本机完全访问")
         if server:
             print("HARNESS_OWNERSHIP " + json.dumps(ownership), flush=True)
+        if stopped.is_set() or owner_dead():
+            return code
         process.stdin.write(b"G")
         process.stdin.flush()
         process.stdin.close()
@@ -104,11 +192,7 @@ def controller(config, server=False):
             if deadline is not None and time.monotonic() >= deadline:
                 code = 124
                 break
-            if (
-                not server
-                and cfg.get("ownerPid")
-                and RT.identity(cfg["ownerPid"]) != cfg.get("ownerIdentity")
-            ):
+            if owner_dead():
                 break
             try:
                 stop = json.loads(Path(cfg["stopFile"]).read_text(encoding="utf8"))
@@ -119,8 +203,12 @@ def controller(config, server=False):
         else:
             code = process.returncode
     finally:
-        if family:
-            family.close()
+        stop_watch.set()
+        with family_lock:
+            closing.set()
+            active_family = family
+        if active_family:
+            active_family.close()
             confirmed = True
         elif process.poll() is None:
             process.kill()  # Original Popen handle; member has not received gate.
@@ -142,6 +230,7 @@ def main():
     parser.add_argument("--member")
     parser.add_argument("--config")
     parser.add_argument("--server", action="store_true")
+    parser.add_argument("--owner-pid", type=int)
     args, rest = parser.parse_known_args()
     if args.member:
         return member(args.member)
@@ -151,17 +240,18 @@ def main():
         directory = data_root() / "runs" / "desktop-owners" / uuid.uuid4().hex
         directory.mkdir(parents=True, exist_ok=True)
         args.config = str(directory / "config.json")
-        atomic_json(
-            args.config,
-            dict(
-                mode="server",
-                args=rest,
-                nonce=uuid.uuid4().hex,
-                readyFile=str(directory / "ownership.json"),
-                stopFile=str(directory / "stop.json"),
-                exitFile=str(directory / "exit.json"),
-            ),
+        server_cfg = dict(
+            mode="server",
+            args=rest,
+            nonce=uuid.uuid4().hex,
+            readyFile=str(directory / "ownership.json"),
+            stopFile=str(directory / "stop.json"),
+            exitFile=str(directory / "exit.json"),
         )
+        if args.owner_pid:
+            server_cfg["ownerPid"] = args.owner_pid
+            server_cfg["ownerIdentity"] = RT.identity(args.owner_pid)
+        atomic_json(args.config, server_cfg)
     return controller(args.config, args.server)
 
 
