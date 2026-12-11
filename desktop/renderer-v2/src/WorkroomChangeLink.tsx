@@ -15,6 +15,9 @@ type ChangeTarget = {
 export type WorkroomFileTarget = {
   conversationId: string; resourceId: string; path: string; revision: string; line?: number;
   scopeRevision?: string;
+  absolutePath?: string;
+  mode?: "edit" | "readonly" | "binary";
+  mimeType?: string;
   agentRequestId?: string;
   gitComparison?: {checkoutPath:string; localHead:string|null; prHead:string; matches:boolean};
   kind?: "conversation-record" | "linked-file-readonly";

@@ -248,6 +248,39 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   }
   function openWorkroomFile(file: WorkroomFileTarget) {
     if (settingsPage) return;
+    // 本机非项目目录文件（如普通会话或跨目录打开）直接在对话右侧新标签页展示，无需切去空工作间。
+    if (file.resourceId === "local" && file.absolutePath) {
+      const label = file.path.split(/[\\/]/).at(-1) || file.path;
+      const once = file.scopeRevision?.startsWith("local:");
+      openFileReview({
+        kind: "file",
+        href: file.absolutePath,
+        label,
+        path: file.path,
+        line: file.line,
+        conversationId: file.conversationId,
+        agentRequestId: once ? file.agentRequestId : undefined,
+        file: {
+          conversationId: file.conversationId,
+          resourceId: "local",
+          path: file.path,
+          scopeRevision: file.scopeRevision || "local",
+          revision: file.revision,
+          mode: file.mode || "readonly",
+          mimeType: file.mimeType || "text/plain",
+          absolutePath: file.absolutePath,
+          defaultOpen: true,
+        },
+      });
+      if (file.agentRequestId && !once) {
+        void api("/api/v2/workroom/file-open-response", {
+          conversationId: file.conversationId,
+          id: file.agentRequestId,
+          state: "opened",
+        }).catch(() => {});
+      }
+      return;
+    }
     setWorkroomTabs(old=>({...old,[conversationId]:""}));
     setWorkroomFile({ ...file, serial: ++fileSerial.current });
     switchSurface("workbench");
@@ -263,7 +296,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   }
   function openFileReview(target:LinkedFileTarget) {
     if(settingsPage||!conversationId)return;
-    const label=target.file.path.split("/").at(-1)||target.label;
+    const label=target.file.path.split(/[\\/]/).at(-1)||target.label;
     setSidebarPages(old=>[...old,{kind:"file",id:crypto.randomUUID(),owner:conversationId,label,target}]);
     switchSurface("agent");
   }

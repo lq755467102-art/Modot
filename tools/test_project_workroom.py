@@ -163,5 +163,106 @@ class ProjectWorkroomTests(ConversationFixture, unittest.TestCase):
             R.linked_file_content(*bound, chosen['absolutePath'])
         self.assertEqual(revoked.exception.code, 'workroom_changed')
 
+    def test_cross_directory_local_markdown_open_in_full_and_auto_blocks_baseline(self):
+        from loop import permissions as P
+        outside_dir = self.root / 'readme-bilingual-worktree'
+        outside_dir.mkdir()
+        readme = outside_dir / 'README.md'
+        readme.write_text('# Modot Bilingual README\n\nHello from outside.\n', encoding='utf8')
+        # 普通无项目会话，在 full 档下可直接通过绝对路径在新标签页打开任意非底线本机 .md 文件。
+        status, thread = self.call('POST', body=dict(permissionMode='full', confirmFullAccess=True))
+        self.assertEqual(status, 200, thread)
+        target = R.linked_file(thread['id'], str(readme))
+        self.assertEqual(target['resourceId'], 'local')
+        self.assertEqual(target['scopeRevision'], 'local')
+        self.assertEqual(Path(target['absolutePath']), readme.resolve())
+        content = R.linked_file_content(thread['id'], target['path'], target['resourceId'], target['scopeRevision'], target['absolutePath'])
+        self.assertIn('# Modot Bilingual README', content['text'])
+        # auto 档同样允许非底线只读打开。
+        cur = P.profile(thread['id'])
+        P.change_preset(dict(mode='auto', expectedRevision=cur['revision']), thread['id'])
+        target_auto = R.linked_file(thread['id'], str(readme))
+        self.assertEqual(target_auto['resourceId'], 'local')
+        # ask 档未经批准，被动 GET 拒绝项目外路径；硬底线（如 .ssh/id_rsa）即使在 full 档也绝不放行。
+        cur = P.profile(thread['id'])
+        P.change_preset(dict(mode='ask', expectedRevision=cur['revision']), thread['id'])
+        with self.assertRaises(W.Problem):
+            R.linked_file(thread['id'], str(readme))
+        cur = P.profile(thread['id'])
+        P.change_preset(dict(mode='full', expectedRevision=cur['revision'], confirm=True), thread['id'])
+        ssh_key = Path.home() / '.ssh' / 'id_rsa'
+        with self.assertRaises(W.Problem):
+            R.linked_file(thread['id'], str(ssh_key))
+
+    def test_large_external_markdown_pages_and_manual_ask_link_authorization(self):
+        outside_dir = self.root / 'large-external-docs'
+        outside_dir.mkdir()
+        big_md = outside_dir / 'BIG.md'
+        sibling = outside_dir / 'sibling.md'
+        body = '# Large External Markdown\n\n' + ('Line content for pagination check.\n' * 70000)
+        self.assertGreater(len(body.encode('utf8')), W.LIMIT)
+        big_md.write_text(body, encoding='utf8')
+        sibling.write_text('# Sibling Doc\n', encoding='utf8')
+
+        # 1. full 档打开 >2 MiB 外部 Markdown：linked_file 返回有效 revision，linked_file_content 自动分页并可续读。
+        status, full_chat = self.call('POST', body=dict(permissionMode='full', confirmFullAccess=True))
+        self.assertEqual(status, 200, full_chat)
+        meta = R.linked_file(full_chat['id'], str(big_md))
+        self.assertEqual(meta['mode'], 'readonly')
+        self.assertTrue(meta['revision'])
+        page1 = R.linked_file_content(full_chat['id'], meta['path'], meta['resourceId'], meta['scopeRevision'], meta['absolutePath'])
+        self.assertTrue(page1['hasMore'])
+        self.assertIn('# Large External Markdown', page1['text'])
+        self.assertGreater(page1['sizeBytes'], W.LIMIT)
+        page2 = R.linked_file_content(
+            full_chat['id'], meta['path'], meta['resourceId'], meta['scopeRevision'], meta['absolutePath'],
+            after=page1['nextOffset'], revision=page1['revision'],
+        )
+        self.assertIn('hasMore', page2)
+        self.assertGreater(page2['nextOffset'], page1['nextOffset'])
+        self.assertTrue(page2['text'])
+
+        # 2. ask 档被动 GET 返回 404 local_file_approval_required；手动授权 once 只放该文件，session 放该目录且隔离其他会话。
+        status, ask_chat = self.call('POST', body=dict(permissionMode='ask'))
+        self.assertEqual(status, 200, ask_chat)
+        status, other_ask = self.call('POST', body=dict(permissionMode='ask'))
+        self.assertEqual(status, 200, other_ask)
+        with self.assertRaises(W.Problem) as need_confirm:
+            R.linked_file(ask_chat['id'], str(big_md))
+        self.assertEqual((need_confirm.exception.status, need_confirm.exception.code), (404, 'local_file_approval_required'))
+
+        status, once_meta = R.route('POST', ['linked-file', 'authorize'], {}, {
+            'conversationId': ask_chat['id'], 'path': str(big_md), 'scope': 'once',
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(once_meta['scopeRevision'].startswith('local:'))
+        once_page = R.linked_file_content(
+            ask_chat['id'], once_meta['path'], once_meta['resourceId'], once_meta['scopeRevision'], once_meta['absolutePath'],
+        )
+        self.assertTrue(once_page['hasMore'])
+        self.assertIn('# Large External Markdown', once_page['text'])
+        # once 句柄不能跨文件读取同目录其他文件，也不能免审直接 GET。
+        with self.assertRaises(W.Problem):
+            R.linked_file(ask_chat['id'], str(sibling), 'local', once_meta['scopeRevision'])
+        with self.assertRaises(W.Problem):
+            R.linked_file(ask_chat['id'], str(sibling))
+
+        status, sess_meta = R.route('POST', ['linked-file', 'authorize'], {}, {
+            'conversationId': ask_chat['id'], 'path': str(big_md), 'scope': 'session',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(sess_meta['scopeRevision'], 'local')
+        self.assertEqual(R.linked_file(ask_chat['id'], str(sibling))['resourceId'], 'local')
+        # 其他 ask 会话仍不可绕过。
+        with self.assertRaises(W.Problem):
+            R.linked_file(other_ask['id'], str(sibling))
+        # 硬底线文件即使走手动授权端点也必须无条件拒绝 403。
+        ssh_key = Path.home() / '.ssh' / 'id_rsa'
+        with self.assertRaises(W.Problem) as baseline_blocked:
+            R.route('POST', ['linked-file', 'authorize'], {}, {
+                'conversationId': ask_chat['id'], 'path': str(ssh_key), 'scope': 'once',
+            })
+        self.assertEqual(baseline_blocked.exception.status, 403)
+
 
 if __name__ == '__main__': unittest.main(verbosity=2)

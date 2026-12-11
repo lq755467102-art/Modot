@@ -2486,7 +2486,10 @@ def _register_conversation_tools(reg, repo_root, *, sub_dir, mem, delegation_too
             _description = ('只读字面搜索已授权代码。用relative_path限定范围；truncated=true时用nextCursor续查，'
                             '超过2 MiB的UTF-8文件分块查找。未扫完或skippedByReason列出的文件不能判为无匹配。fileRevisions标明逐文件版本。'
                             'inspect_code可一次读取相关行段，无需运行检查命令。旧offset仅按文件位置续查。')
-        reg.add(Tool(_name,_description,{'type':'object','properties':dict(_properties,resource_id={'type':'string'}),'required':['resource_id']+_required},
+        _res_optional = _operation in {'inspect', 'search', 'edit', 'write'}
+        if _res_optional:
+            _description += ' relative_path 也支持直接传本机绝对路径（单项目会话可省略 resource_id；项目外路径在完全访问或授权后自动受硬底线保护生效）。'
+        reg.add(Tool(_name,_description,{'type':'object','properties':dict(_properties,resource_id={'type':'string'}),'required':([] if _res_optional else ['resource_id'])+_required},
             code_adapter(repo_root,_operation),
             zone='offflow',readonly=_kind=='read',kind=_kind))
     from .image_processing import tool_transform

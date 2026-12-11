@@ -18,7 +18,7 @@ class OverlayActions(unittest.TestCase):
         self.case = fixtures.CheckoutPermissions('test_open_existing_project_in_each_preset')
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
-        self.chat = self.case.chat('ask')
+        self.chat = self.case.chat('ask', sandbox_draft=True)
         self.case.start(self.chat)
         self.folder = self.case.folder
         self.rid = self.case.rid
@@ -56,7 +56,7 @@ class OverlayActions(unittest.TestCase):
                                    dict(path=str(folder), confirm=True), self.case.sv)
         self.assertEqual(status, 200, project)
         self.case.pid, self.case.rid = project["id"], project["folderResourceId"]
-        thread = self.case.chat("ask")
+        thread = self.case.chat("ask", sandbox_draft=True)
         self.case.start(thread)
 
         with self.case.owner(thread) as root:

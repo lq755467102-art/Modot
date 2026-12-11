@@ -710,6 +710,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const approvals = usePermissionRequests(true, selected);
   const savedPermission = approvals.isError ? undefined : approvals.data;
   const permissionMode = (!selected && setup.permissionMode) || savedPermission?.mode;
+  const sandboxDraft = !selected && typeof setup.sandboxDraft === "boolean"
+    ? setup.sandboxDraft
+    : !!savedPermission?.sandboxDraft;
   const readOnlyPermission = !!savedPermission && (selected || !setup.permissionMode) && savedPermission.sandboxMode === "read-only";
   const chosen=execution.data?.next||newExecution;
   useEffect(()=>{setContextOpen(false);setWorkflowPane("records");},[selected]);
@@ -736,7 +739,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   async function changePolicy(value: PermissionMode) {
     const owner = selected;
     const draftOwner = inputOwner;
-    if (!savedPermission || (value === "full" && !window.confirm(t("为这条会话开启完全访问权限？本机文件和联网免常规审批，项目改动按文件暂存。系统关键位置禁止写入。")))) return;
+    if (!savedPermission || (value === "full" && !window.confirm(t("为这条会话开启完全访问权限？可读写本机非底线文件、在宿主终端运行命令并联网免审批；私钥凭据与系统关键目录始终受保护。")))) return;
     if (!owner) {
       destination.save(draftOwner, {...setup, permissionMode: value});
       return;
@@ -750,6 +753,22 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         queryClient.invalidateQueries({queryKey: ["permission-requests", owner], exact:true}),
         queryClient.invalidateQueries({queryKey: ["scope", owner], exact:true}),
       ]);
+    }
+  }
+  async function toggleSandboxDraft(next: boolean) {
+    const owner = selected;
+    const draftOwner = inputOwner;
+    if (!owner) {
+      destination.save(draftOwner, {...setup, sandboxDraft: next});
+      return;
+    }
+    if (!savedPermission) return;
+    try {
+      await api(permissionPath(owner), {sandboxDraft: next, expectedRevision: savedPermission.revision});
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error), owner);
+    } finally {
+      await approvals.refetch();
     }
   }
   const sidebar=<ConversationSidebar projects={projects.data?.projects} removedProjects={projects.data?.removedProjects}
@@ -1022,9 +1041,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       }}/>};
   const sendFeedback = sendReason(draft);
   const permissionControl = !thread?.scheduledPlanId && !thread?.subtaskOf && <ComposerPermissions key={"permissions:" + inputOwner} policy={permissionMode} readOnly={!!readOnlyPermission}
+    sandboxDraft={sandboxDraft}
     count={selected ? approvals.data?.requests.filter(row=>row.state==="pending").length ?? 0 : 0}
     pending={approvals.isFetching} disabled={!!(thread?.archived || thread?.readonlyEvidence || (!selected && (busy || setup.attempt)))}
-    onChange={changePolicy} onRetry={()=>void approvals.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
+    onChange={changePolicy} onToggleSandboxDraft={toggleSandboxDraft} onRetry={()=>void approvals.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
   const recoveredDrafts = Object.entries(drafts).filter(([key])=>key.startsWith("local-draft:"));
   const recoverDrafts = recoveredDrafts.length > 0 && <details className="composer-recovered">
     <summary>未建档的本机草稿 · {recoveredDrafts.length}</summary>

@@ -3,14 +3,14 @@
 import { useUiLanguage } from "./UiLanguage";
 import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
 import {createPortal} from "react-dom";
-import {api} from "./client";
-import type {FileContent,LinkedWorkroomFile} from "./generated";
+import {api, APIError} from "./client";
+import type {FileContent,LinkedWorkroomFile,WorkspaceTextPage} from "./generated";
 import type {WorkroomFileTarget} from "./WorkroomChangeLink";
 import {resourceOpeners, type ResourceLink, type ResourceOpener, type ResourceTarget} from "./resourceOpeners";
 import "./workroom-file-context-menu.css";
 
 export type WebLinkPage = {kind:"web"; id:string; owner:string; url:string; label:string};
-export type LinkedFileTarget = Extract<ResourceTarget,{kind:"file"}>&{file:LinkedWorkroomFile};
+export type LinkedFileTarget = Extract<ResourceTarget,{kind:"file"}>&{file:LinkedWorkroomFile;agentRequestId?:string};
 export type ImageArtifactPage = {kind:"artifact-image"; id:string; owner:string; label:string; artifactId:string; versionId:string};
 export type ResourceSidePage = WebLinkPage | ImageArtifactPage | {kind:"file"; id:string; owner:string; label:string; target:LinkedFileTarget};
 export const ResourceLinkOwner = createContext<string | undefined>(undefined);
@@ -26,15 +26,51 @@ const Actions = createContext<LinkActions | undefined>(undefined);
 type Menu = {
   serial:number; scope:string; target:ResourceTarget; opener:HTMLElement;
   x:number; y:number; pending:boolean; error?:string;
+  approvalRequired?:boolean; autoOpen?:boolean;
 };
 
-function fileQuery(conversationId:string,path:string,file?:LinkedWorkroomFile,expectedPath?:string) {
-  return new URLSearchParams({conversationId,path,...(file?{resourceId:file.resourceId,scopeRevision:file.scopeRevision}:{}),
-    ...(expectedPath?{absolutePath:expectedPath}:{})}).toString().replaceAll("..","%2E%2E");
+export type LinkedFileContentPage = FileContent | WorkspaceTextPage;
+
+function fileQuery(
+  conversationId:string,
+  path:string,
+  file?:LinkedWorkroomFile,
+  expectedPath?:string,
+  page?:{after:number;revision:string},
+) {
+  return new URLSearchParams({
+    conversationId,
+    path,
+    ...(file?{resourceId:file.resourceId,scopeRevision:file.scopeRevision}:{}),
+    ...(expectedPath?{absolutePath:expectedPath}:{}),
+    ...(page?{after:String(page.after),revision:page.revision}:{}),
+  }).toString().replaceAll("..","%2E%2E");
 }
 
-export function readLinkedFile(file:LinkedWorkroomFile) {
-  return api<FileContent>("/api/v2/workroom/linked-file/content?"+fileQuery(file.conversationId,file.path,file,file.absolutePath));
+export function readLinkedFile(file:LinkedWorkroomFile, page?:{after:number;revision:string}) {
+  return api<LinkedFileContentPage>(
+    "/api/v2/workroom/linked-file/content?"+fileQuery(file.conversationId,file.path,file,file.absolutePath,page),
+  );
+}
+
+async function readWholeLinkedFile(file:LinkedWorkroomFile, stillCurrent:()=>boolean) {
+  const first=await readLinkedFile(file);
+  if(!("hasMore" in first))return first.text;
+
+  const {revision,sizeBytes}=first;
+  const parts=[first.text];
+  let page=first;
+  while(page.hasMore){
+    if(!stillCurrent())return;
+    const after=page.nextOffset;
+    const next=await readLinkedFile(file,{after,revision});
+    if(!("hasMore" in next)||next.revision!==revision||next.sizeBytes!==sizeBytes||
+      next.nextOffset<=after||next.nextOffset>sizeBytes)throw Error("文件分页已变化，请重新复制");
+    parts.push(next.text);
+    page=next;
+  }
+  if(page.nextOffset!==sizeBytes)throw Error("文件分页未读完，请重新复制");
+  return parts.join("");
 }
 
 async function resolveFile(target:ResourceTarget):Promise<LinkedFileTarget> {
@@ -96,7 +132,11 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     {id:"file-save",label:t("另存为…"),accepts:localFile,open:native("save")},
     {id:"file-copy-path",label:t("复制路径"),accepts:localFile,open:t=>{if(localFile(t))return copy(t.file.absolutePath,"文件路径已复制");}},
     {id:"file-copy-content",label:t("复制文件内容"),accepts:reviewable,open:async t=>{
-      if(reviewable(t))await copy((await readLinkedFile(t.file)).text,"文件内容已复制");
+      if(!reviewable(t))return;
+      const openedFor={serial:serial.current,scope:currentScope.current};
+      const stillCurrent=()=>serial.current===openedFor.serial&&currentScope.current===openedFor.scope;
+      const text=await readWholeLinkedFile(t.file,stillCurrent);
+      if(text!==undefined&&stillCurrent())await copy(text,"文件内容已复制");
     }},
     {id:"system",label:t("在系统浏览器中打开"),accepts:t=>t.kind==="web",open:t=>{window.open(t.href,"_blank");}},
     {id:"mail",label:t("使用系统邮件应用打开"),accepts:t=>t.kind==="mail",open:t=>{window.open(t.href,"_blank");}},
@@ -132,9 +172,35 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     void resolveFile(next.target).then(file=>{
       if(owns(next))onResolved(file);
     },error=>{
-      if(owns(next))setMenu({...next,target:{...next.target,file:undefined},pending:false,
+      if(!owns(next))return;
+      if(error instanceof APIError && error.code==="local_file_approval_required" && next.target.kind==="file" && next.target.conversationId){
+        setMenu({...next,target:{...next.target,file:undefined},pending:false,approvalRequired:true,error:undefined});
+        return;
+      }
+      setMenu({...next,target:{...next.target,file:undefined},pending:false,approvalRequired:false,
         error:String(error instanceof Error?error.message:error)});
     });
+  }
+  async function approveExternalLink(origin:Menu, scopeChoice:"once"|"session") {
+    if(origin.pending||!owns(origin)||origin.target.kind!=="file"||!origin.target.conversationId)return;
+    setMenu({...origin,pending:true,error:undefined});
+    try {
+      const file=await api<LinkedWorkroomFile>("/api/v2/workroom/linked-file/authorize",{
+        conversationId:origin.target.conversationId,
+        path:origin.target.path,
+        scope:scopeChoice,
+      });
+      if(!owns(origin))return;
+      const resolved:LinkedFileTarget={...origin.target,file};
+      if(origin.autoOpen && reviewable(resolved)){
+        close();
+        onReview(resolved);
+      }else{
+        setMenu({...origin,target:resolved,pending:false,approvalRequired:false,error:undefined});
+      }
+    }catch(error){
+      if(owns(origin))setMenu({...origin,pending:false,error:String(error instanceof Error?error.message:error)});
+    }
   }
   function showTargetMenu(event:MouseEvent<HTMLElement>,target:ResourceTarget) {
     const next=menuAt(event,target);
@@ -148,7 +214,7 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     event.preventDefault();
     const target=linkTarget(event,link,source);
     if(target.kind==="file"){
-      const next=menuAt(event,target);
+      const next={...menuAt(event,target),autoOpen:true};
       setMenu(undefined);
       resolveMenuFile(next,resolved=>{
         if(reviewable(resolved))onReview(resolved);
@@ -216,7 +282,15 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
   return <Actions.Provider value={{activate,showMenu,showFileMenu:showTargetMenu}}>{children}
     {visible&&createPortal(<div className="workroom-file-context-menu resource-link-menu" aria-label={t("链接打开方式")}
       role="group" tabIndex={-1} ref={panel}>
-      {resourceOpeners(visible.target,builtins).map(opener=><button key={opener.id} type="button"
+      {visible.approvalRequired && visible.target.kind==="file" ? <div className="resource-link-approval">
+        <p>{t("该本机文件不在当前项目目录内，确认后将在右栏只读打开")}</p>
+        <code className="resource-link-approval-path">{visible.target.path}</code>
+        <button type="button" className="resource-link-approve-primary" disabled={visible.pending}
+          onClick={()=>void approveExternalLink(visible,"once")}>{t("仅打开这一次")}</button>
+        <button type="button" disabled={visible.pending}
+          onClick={()=>void approveExternalLink(visible,"session")}>{t("本会话允许该目录")}</button>
+        <button type="button" disabled={visible.pending} onClick={close}>{t("取消")}</button>
+      </div> : resourceOpeners(visible.target,builtins).map(opener=><button key={opener.id} type="button"
         disabled={visible.pending} onClick={()=>void choose(opener.id,visible)}>{opener.label}</button>)}
       {visible.pending&&<p role="status">正在处理链接…</p>}
       {visible.error&&<p role="alert">{visible.error}</p>}

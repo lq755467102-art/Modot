@@ -12,11 +12,11 @@ import "./new-conversation-setup.css";
 export type ConversationSetup = { projectId: string | null; title: string; workFolder: boolean };
 export type CreationAttempt = {
   id: string;
-  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean };
+  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean };
   worktreeResourceId?: string;
   firstMessage?: string;
 };
-export type SetupDraft = ConversationSetup & { permissionMode?: PermissionMode; worktreeResourceId?: string; attempt?: CreationAttempt };
+export type SetupDraft = ConversationSetup & { permissionMode?: PermissionMode; sandboxDraft?: boolean; worktreeResourceId?: string; attempt?: CreationAttempt };
 
 export function projectCodeRoots(project?: Project) {
   return Object.values(project?.resources ?? {}).filter(root => root.kind === "code" && root.permission === "read" && !root.worktreeOf);

@@ -17,7 +17,7 @@ class ProjectWork(unittest.TestCase):
         self.case = test_checkout_permissions.CheckoutPermissions('test_open_existing_project_in_each_preset')
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
-        self.chat = self.case.chat('ask')
+        self.chat = self.case.chat('ask', sandbox_draft=True)
         self.case.start(self.chat)
         self.rid = self.case.rid
         self.target = self.case.folder / 'existing.txt'

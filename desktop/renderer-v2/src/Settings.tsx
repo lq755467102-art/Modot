@@ -84,6 +84,7 @@ const options = [
   ["models", "key", "供应商与 API Key", "模型 密钥 凭据 连接 DeepSeek"],
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
+  ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan 隔离 暂存 sandbox draft"],
   ["storage", "storage", "存储空间", "磁盘 容量 占用 刷新 storage"],
   ["storage", "archive", "已归档的会话", "历史 恢复 archive"],
   ["extensions", "extensions", "插件与外部工具", "MCP Skill Hook 连接"],
@@ -258,6 +259,8 @@ export function Settings({
     .sort((a, b) => score(t(a[2]), a[3]) - score(t(b[2]), b[3]));
   const [advanced, setAdvanced] = useState(false);
   const [connectionError, setConnectionError] = useState("");
+  const [sandboxDraftBusy, setSandboxDraftBusy] = useState(false);
+  const settingsQueryClient = useQueryClient();
   const policy = useQuery({
     queryKey: ["policy-v2"],
     queryFn: () => api(workbenchBootstrapPath),
@@ -280,7 +283,31 @@ export function Settings({
     } catch (error) {
       onError(error);
     } finally {
-      await policy.refetch();
+      await Promise.all([
+        policy.refetch(),
+        settingsQueryClient.invalidateQueries({ queryKey: ["permission-requests", ""], exact: true }),
+      ]);
+    }
+  }
+
+  async function toggleDefaultSandboxDraft(next: boolean) {
+    const current = policy.data?.permissions;
+    if (!current || sandboxDraftBusy) return;
+    setSandboxDraftBusy(true);
+    try {
+      await api("/api/v2/permissions", {
+        sandboxDraft: next,
+        expectedRevision: current.revision,
+      });
+      setNote("仅用于之后新建的会话");
+    } catch (error) {
+      onError(error);
+    } finally {
+      await Promise.all([
+        policy.refetch(),
+        settingsQueryClient.invalidateQueries({ queryKey: ["permission-requests", ""], exact: true }),
+      ]);
+      setSandboxDraftBusy(false);
     }
   }
 
@@ -290,7 +317,7 @@ export function Settings({
     if (value === "full") {
       setConfirmState({
         title: t("开启默认完全访问权限"),
-        body: t("为新会话默认开启完全访问权限？本机文件和联网免常规审批，项目改动按文件暂存。系统关键位置禁止写入。"),
+        body: t("为新会话默认开启完全访问权限？可读写本机非底线文件、在宿主终端运行命令并联网免审批；私钥凭据与系统关键目录始终受保护。"),
         confirmLabel: t("确认开启"),
         tone: "danger",
         onConfirm: () => {
@@ -933,6 +960,20 @@ export function Settings({
                   <option key={value} value={value}>{t(label)}</option>
                 ))}
               </select>
+            </label>
+            <label className="settings-line simple-switch" data-setting-item="sandbox-draft" data-highlight={highlight("sandbox-draft")}>
+              <span className="settings-line-copy">
+                <strong>{t("默认开启沙箱草稿")}</strong>
+                <small>{t("开启后，新会话的文件改动与终端命令默认先落入 Dokan 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。")}</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("默认开启沙箱草稿")}
+                checked={!!policy.data?.permissions?.sandboxDraft}
+                disabled={!permissionChoice || sandboxDraftBusy}
+                onChange={e => void toggleDefaultSandboxDraft(e.currentTarget.checked)}
+              />
             </label>
             {!permissionChoice && !policy.isFetching && (
               <InlineAlert

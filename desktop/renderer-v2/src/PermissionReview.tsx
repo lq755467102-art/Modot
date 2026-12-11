@@ -1,5 +1,5 @@
-// 查询待处理权限请求，呈现范围并记录用户的授权决定。
-// 主要引用方包括 `AgentHome.tsx` 和 `ComposerPermissions.tsx`。
+// 查询待处理权限请求，呈现动作范围并记录用户的授权决定（支持「批准这一次 / 本会话允许 / 拒绝并附理由」）。
+// 主要引用方包括 `AgentHome.tsx`、`Settings.tsx` 和 `WorkroomConversation.tsx`。
 import type { UiMessage } from "./uiMessages";
 import { useUiLanguage } from "./UiLanguage";
 import {useState} from 'react';
@@ -10,8 +10,20 @@ import {api, APIError} from './client';
 import './repository-import.css';
 
 // 后端权限队列返回原申请。
-// `sessionId` 和 `runId` 定位申请的运行，`fingerprint` 将用户的决定绑定到看到的具体动作。
-type Request={id:string;fingerprint:string;sessionId:string;runId:string;state:string;reviewer:string;reason:string;action:unknown};
+// `sessionId` 和 `runId` 定位申请的运行，`fingerprint` 将用户的决定绑定到看到的具体动作；
+// `sessionScope` 标识该动作是否可按目录/命令类型授予「本会话允许」临时白名单。
+type SessionScope = { kind: string; target: string; label?: string };
+type Request = {
+  id: string;
+  fingerprint: string;
+  sessionId: string;
+  runId: string;
+  state: string;
+  reviewer: string;
+  reason: string;
+  action: unknown;
+  sessionScope?: SessionScope;
+};
 const labels:Partial<Record<string,UiMessage>>={pending:'等待批准',reviewing:'安全审查中',consumed:'已批准并使用',denied:'已拒绝',expired:'已过期',revoked:'已撤销',approved:'已批准'};
 
 function repositoryAction(action: unknown) {
@@ -27,20 +39,31 @@ function repositoryScope(action: unknown) {
     fingerprint: typeof value.sshFingerprint === "string" ? value.sshFingerprint : undefined };
 }
 
+function reviewerLabel(reviewer: string): UiMessage {
+  if (reviewer === "safety-agent") return "安全审查";
+  if (reviewer === "rule-engine") return "规则引擎";
+  if (reviewer === "session-grant") return "本会话白名单";
+  return "用户";
+}
+
 export function permissionPath(owner = "") {
  return owner ? "/api/v2/conversations/threads/" + encodeURIComponent(owner) + "/permissions" : "/api/v2/permissions";
 }
 export function usePermissionRequests(watch=true, owner=""){
- return useQuery<{mode:string;sandboxMode:string;revision:number;requests:Request[]}>({
+ return useQuery<{mode:string;sandboxMode:string;sandboxDraft?:boolean;revision:number;requests:Request[]}>({
    queryKey:['permission-requests',owner],queryFn:()=>api(permissionPath(owner)),
    enabled:watch,refetchInterval:watch?750:false,refetchIntervalInBackground:true});
 }
 function usePermissionDecision(refetch:()=>Promise<unknown>){
  const { t } = useUiLanguage();
  const [busy,setBusy]=useState(''),[error,setError]=useState('');
- async function decide(row:Request,decision:string){
+ async function decide(row:Request,decision:string,note?:string){
   setBusy(row.id);setError('');
-  try{await api(`/api/v2/permissions/${row.id}`,{decision,fingerprint:row.fingerprint});}
+  try{
+    const payload: Record<string, unknown> = { decision, fingerprint: row.fingerprint };
+    if (decision === 'deny' && note?.trim()) payload.note = note.trim();
+    await api(`/api/v2/permissions/${row.id}`, payload);
+  }
   catch(e){
     setError(repositoryAction(row.action) && e instanceof APIError && e.status === 409
       ? t("这次导入批准已失效，请发起新的导入请求。") : String(e));
@@ -49,20 +72,39 @@ function usePermissionDecision(refetch:()=>Promise<unknown>){
  }
  return {busy,error,decide};
 }
-function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;enabled:boolean;busy:boolean;onDecide:(row:Request,decision:string)=>void;composer?:boolean}){
+function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;enabled:boolean;busy:boolean;onDecide:(row:Request,decision:string,note?:string)=>void;composer?:boolean}){
   const { t } = useUiLanguage();
+ const [denyNote, setDenyNote] = useState("");
  const detail=useQuery<Request>({queryKey:['permission-request',row.id],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
  // 详情查询独立于列表轮询，三项身份都匹配后才开放批准，以免列表已经更新而用户确认了旧动作。
  const checked=detail.data?.fingerprint===row.fingerprint && detail.data?.sessionId===row.sessionId && detail.data?.runId===row.runId;
+ const action = checked ? detail.data?.action as Record<string, unknown> | undefined : undefined;
+ const kind = typeof action?.kind === "string" ? action.kind : "";
  const scope = checked ? repositoryScope(detail.data?.action) : undefined;
  const download = checked ? detail.data?.action as {kind?:string;url?:string;destination?:string;replaceExisting?:boolean} | undefined : undefined;
- const media = download?.kind === 'generate-image' || download?.kind === 'generate-video'
+ const media = kind === 'generate-image' || kind === 'generate-video'
    ? detail.data?.action as {kind:string; model?:string; prompt?:string; duration?:number; resolution?:string} : undefined;
- const hostShell = checked && (detail.data?.action as {kind?:string}|undefined)?.kind === "host-shell";
+ const hostShell = kind === "host-shell"
+   ? detail.data?.action as { kind: string; argv?: string[]; cwd?: string } : undefined;
+ const localFile = (kind === "open-local-file" || kind === "local-read" || kind === "local-search" || kind === "local-edit" || kind === "local-write")
+   ? detail.data?.action as { kind: string; path?: string; directory?: string } : undefined;
+ const sessionScope = checked ? detail.data?.sessionScope : undefined;
+ const heading: UiMessage = media
+   ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成")
+   : kind === 'account-balance' ? "查询 DeepSeek 账户余额"
+   : kind === 'project-download' ? "批准这次文件下载"
+   : kind === 'open-local-file' ? "批准在新标签页打开本机文件"
+   : kind === 'local-read' || kind === 'local-search' ? "批准读取项目外本机文件"
+   : kind === 'local-edit' || kind === 'local-write' ? "批准修改项目外本机文件"
+   : hostShell ? "批准在宿主终端运行命令"
+   : scope?.ssh ? "核对这次私库导入"
+   : "等待你的安全批准";
+ const canApprove = !busy && checked && !detail.error && detail.data?.state === 'pending';
  return <>
   {composer && <>
-    <strong>{t(media ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成") : download?.kind === 'account-balance' ? "查询 DeepSeek 账户余额" : download?.kind === 'project-download' ? "批准这次文件下载" : scope?.ssh ? "核对这次私库导入" : "等待你的安全批准")}</strong>
+    <strong>{t(heading)}</strong>
     <small>{t(scope?.ssh ? "本机 SSH 身份会读取此仓库。批准仅用于这次导入和下方目标文件夹。"
+      : sessionScope ? "当前动作已等待你的决定。可仅批准这一次，或允许本会话同类操作。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
   {!(composer && scope?.ssh && row.reason === "等待批准") &&
@@ -73,7 +115,8 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     <dt>{t("发送给 Grok 的提示词")}</dt><dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{media.prompt}</dd>
     <dd>{[media.model, media.resolution, media.duration && t("{count} 秒", {count:media.duration})].filter(Boolean).join(" · ")}</dd>
     <dd>{t("生成会消耗当前 Grok 账户额度。")}</dd>
-  </dl> : download?.kind === 'account-balance' ? <p>{t("仅向 DeepSeek 查询本轮账户的总余额和币种。")}</p> : download?.kind === 'project-download' ? <dl className="repository-approval-scope">
+  </dl> : kind === 'account-balance' ? <p>{t("仅向 DeepSeek 查询本轮账户的总余额和币种。")}</p>
+  : kind === 'project-download' && download ? <dl className="repository-approval-scope">
     <dt>{t("文件网址")}</dt><dd><code>{download.url}</code></dd>
     <dt>{t("本轮暂存文件")}</dt><dd><code>{download.destination}</code></dd>
     <dd>{t(download.replaceExisting ? "允许替换该文件，验证后写回。" : "新建文件，验证后写回。")}</dd>
@@ -81,15 +124,49 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     <dt>{t("仓库地址")}</dt><dd><code>{scope.url}</code></dd>
     <dt>{t("目标文件夹")}</dt><dd><code>{scope.destination}</code></dd>
     {scope.fingerprint && <><dt>{t("公钥指纹")}</dt><dd><code>{scope.fingerprint}</code></dd></>}
+  </dl> : localFile ? <dl className="repository-approval-scope">
+    <dt>{t(kind === "open-local-file" ? "文件路径" : "目标路径")}</dt>
+    <dd><code>{localFile.path || localFile.directory}</code></dd>
+    {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
+  </dl> : hostShell ? <dl className="repository-approval-scope">
+    <dt>{t("执行命令")}</dt><dd><code>{(hostShell.argv ?? []).join(" ")}</code></dd>
+    {hostShell.cwd && <><dt>{t("工作目录")}</dt><dd><code>{hostShell.cwd}</code></dd></>}
+    {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
   </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
-  {row.state==='pending'&&<div className="composer-approval-actions"><button type="button" disabled={busy||!checked||!!detail.error||detail.data?.state!=='pending'} onClick={()=>onDecide(row,'allow')}>{t("批准这一次")}</button><button type="button" disabled={busy} onClick={()=>onDecide(row,'deny')}>{t("拒绝")}</button></div>}
+  {row.state==='pending' && <>
+    <input
+      type="text"
+      className="composer-approval-note"
+      value={denyNote}
+      maxLength={400}
+      disabled={busy}
+      placeholder={t("拒绝原因（可选，模型将据此调整方案）")}
+      aria-label={t("拒绝原因（可选，模型将据此调整方案）")}
+      onChange={e => setDenyNote(e.target.value)}
+    />
+    <div className="composer-approval-actions">
+      <button type="button" disabled={!canApprove} onClick={()=>onDecide(row,'allow')}>{t("批准这一次")}</button>
+      {sessionScope && (
+        <button
+          type="button"
+          className="approval-allow-session"
+          disabled={!canApprove}
+          title={sessionScope.label || sessionScope.target}
+          onClick={()=>onDecide(row,'allow_session')}
+        >
+          {t("本会话允许")}
+        </button>
+      )}
+      <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
+    </div>
+  </>}
  </>;
 }
-function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string)=>void}){
+function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string)=>void}){
   const { t } = useUiLanguage();
  const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
  return <details open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
-  <summary>{labels[row.state] ? t(labels[row.state]!) : row.state} · {row.sessionId.slice(0,10)} · {row.reviewer==='safety-agent'?t("安全审查"):t("用户")}</summary>
+  <summary>{labels[row.state] ? t(labels[row.state]!) : row.state} · {row.sessionId.slice(0,10)} · {t(reviewerLabel(row.reviewer))}</summary>
   <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
  </details>;
 }
@@ -110,6 +187,6 @@ export function PermissionReview(){
  return <div className="permission-review">
   {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}{error&&<p role="alert">{error}</p>}
   {!data.isPending&&data.data?.requests?.length===0&&<p>{t("暂无批准请求")}</p>}
-  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d)=>void decide(r,d)}/>)}
+  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n)=>void decide(r,d,n)}/>)}
  </div>;
 }
