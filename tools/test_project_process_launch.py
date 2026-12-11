@@ -64,12 +64,14 @@ class ProjectProcessLaunchTests(unittest.TestCase):
         host_call.assert_not_called()
         self.sync_run.assert_not_called()
 
-    def host_view(self):
-        context = SimpleNamespace(marker=Path("fixture-draft.json"))
+    def host_view(self, *, staged=True, bound=True):
+        context = SimpleNamespace(marker=Path("fixture-draft.json")) if staged else None
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(
-            patch.object(project_processes.C, "context_resource", return_value=(None, None, None, None))
+            patch.object(project_processes.project_shell, "_resolve_shell_target", return_value=(
+                None, {"id": self.resource} if bound else None, None, None, "."
+            ))
         )
         stack.enter_context(patch.object(project_processes.project_task_view, "for_action", return_value=context))
 
@@ -83,6 +85,22 @@ class ProjectProcessLaunchTests(unittest.TestCase):
         host_call.assert_called_once_with(
             "shell-start", resource_id=self.resource, argv=self.argv, timeout=None,
             outside_reason=None, yield_time_ms=0, await_result=True, draft_id="fixture-draft",
+        )
+        self.sync_run.assert_not_called()
+
+    def test_host_command_without_a_draft_still_uses_background_service(self):
+        self.host_view(staged=False, bound=False)
+        cwd = str(self.root.resolve())
+        reply = {"ok": True, "operationId": "original-operation", "background": True}
+        with patch.dict(os.environ, self.host, clear=True), patch.object(
+            project_processes.agent_gateway, "call", return_value=reply
+        ) as host_call:
+            result = project_processes.launch(self.root, argv=self.argv, cwd=cwd, yield_time_ms=0,
+                                             await_result=True)
+        self.assertEqual(result, reply)
+        host_call.assert_called_once_with(
+            "shell-start", resource_id=None, argv=self.argv, cwd=cwd, timeout=None, outside_reason=None,
+            yield_time_ms=0, await_result=True, draft_id=None,
         )
         self.sync_run.assert_not_called()
 

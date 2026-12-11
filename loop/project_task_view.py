@@ -124,7 +124,7 @@ def check_state(ws, view, *, fingerprint_folder=True):
     return dict(state, revision=view.revision(), folderObservation=True)
 
 
-def for_action(root, thread, resource, ws, source, capability, *, stop=None):
+def for_action(root, thread, resource, ws, source, capability, *, stop=None, force_stage=False):
     key = thread['id'], source.get('runId'), resource['id']
     if not source.get('nativeExecutor') or not key[1]:
         return None
@@ -135,10 +135,12 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None):
         if v is not None:
             v.guard()
             return v
+        if not force_stage and not permissions.sandbox_draft(thread['id']):
+            return None
         checkout = W.file_workspace_state(ws)
         delivery = dict(conversationId=key[0], taskId=source.get('logicalTaskId') or key[1],
                         resourceId=key[2], workspaceId=ws['id'], checkout=checkout)
-        revision = permissions.profile(thread['id'])['revision']
+        start_mode = permissions.profile(thread['id'])['mode']
         v = (_claim(Path(ws['path']), key, delivery) if active is None else
              project_transaction.View.create(store(), Path(ws['path']), list(key)))
         v.output_scope = delivery
@@ -148,8 +150,8 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None):
         def access(need):
             if stop and stop():
                 raise W.Problem('cancelled', '用户已停止本轮，已保留草稿', 409)
-            if permissions.profile(key[0])['revision'] != revision:
-                raise W.Problem('approval_revoked', '本轮的权限已变化', 403)
+            if permissions.RANK[permissions.profile(key[0])['mode']] < permissions.RANK[start_mode]:
+                raise W.Problem('approval_revoked', '本轮的权限已收紧', 403)
             _, actual, _, _ = C.context_resource(root, key[2], need, register_workspace=False)
             if actual['path'] != ws['path']:
                 raise W.Problem('resource_denied', '工作目录或授权已变化', 403)
@@ -184,7 +186,7 @@ def resume(root, session, run, task, stop):
                 thread, resource, ws, _ = C.context_resource(root, rid)
                 if Path(ws['path']) != view.project:
                     raise W.Problem('checkout_changed', '目前选择的目录与草稿所属目录不同', 409)
-                active = for_action(root, thread, resource, ws, source, None, stop=stop)
+                active = for_action(root, thread, resource, ws, source, None, stop=stop, force_stage=True)
                 resumed.append(dict(draftId=active.marker.stem, resourceId=rid, state='resumed'))
             except (W.Problem, OSError, ValueError) as error:
                 resumed.append(dict(draftId=view.marker.stem, resourceId=rid, state='retained',

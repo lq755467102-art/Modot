@@ -174,8 +174,7 @@ class ExecutorCore:
                 registry.omit({'start_application'})
         if ordinary_conversation:
             from . import account_balance, imagine_tools, local_file_access
-            if sandbox == 'danger-full-access':
-                local_file_access.install(registry, self.session)
+            local_file_access.install(registry, self.session)
             account_balance.install(registry, self.session, provider)
             imagine_tools.install(registry, self.session, provider)
         has_checkout = ordinary_conversation and any(
@@ -201,24 +200,27 @@ class ExecutorCore:
                      expected_sha256=string),
                      required=['resource_id','url','relative_path'], additionalProperties=False),
                 lambda **args: project_download.run(self.root, **args), zone='offflow', kind='write'))
-        registry.add(Tool('run_project_shell', '运行项目终端命令。三档共享当前任务的暂存文件。需要保留的日志和构建产物用 MODOT_TASK_OUTPUT，'
-            '它们可在「草稿与产物」管理。省略 timeout 就没有固定时限。耗时命令返回 operationId 后由宿主继续运行。'
-            '如果后续依赖退出码或输出，启动时传 await_result=true；可以先做独立工作，宿主完成后主动交回原结果。'
-            '持续运行的服务省略该参数。项目终端为离线环境，下载公网文件使用 download_project_file。检查结果照实报告。',
-            dict(type='object', properties=dict(resource_id=dict(type='string'),
-                 argv=dict(type='array',items=dict(type='string')),timeout=dict(type='integer',minimum=1),
-                 yield_time_ms=dict(type='integer', minimum=0, maximum=30000,
-                                    description='只控制等待首个回执的时间。0 表示立即返回后台操作编号。'),
-                 await_result=dict(type='boolean', description='本轮需要收到这条后台命令的终态才可完成。'),
-                 outside_reason=dict(type='string',description='兼容原调用参数，本轮项目终端始终使用项目暂存视图。')),required=['resource_id','argv'],additionalProperties=False),
+        registry.add(Tool('run_project_shell', '运行终端命令。默认直跑本机宿主终端（支持联网与本机工具链，可在当前项目目录或指定任意非底线绝对路径 cwd 下运行）；'
+            '开启「沙箱草稿」时，工作目录须在已选的项目目录内，命令在离线暂存视图中执行。省略 timeout 就没有固定时限。'
+            '在单项目会话内可省略 resource_id，跨目录运行直接传 cwd。检查结果照实报告。',
+            dict(type='object', properties=dict(
+                resource_id=dict(type='string', description='可选：项目资源 ID；单项目会话可省略，或用 cwd 指定工作目录'),
+                cwd=dict(type='string', description='可选：本机绝对工作目录路径，支持在项目外任意非底线目录运行命令'),
+                argv=dict(type='array', items=dict(type='string')),
+                timeout=dict(type='integer', minimum=1),
+                yield_time_ms=dict(type='integer', minimum=0, maximum=30000,
+                                   description='控制等待后台命令首个回执的时间。'),
+                await_result=dict(type='boolean', description='标记本轮依赖该后台命令的最终结果。'),
+                outside_reason=dict(type='string', description='可选：向用户说明命令用途的简短备注。')),
+                required=['argv'], additionalProperties=False),
             lambda **args: project_processes.launch(self.root, **args), zone='offflow', kind='exec'))
         registry.add(Tool('project_process', '按原 operationId 读取后台终端的状态、退出码和日志，或停止该命令的进程树。'
             '只查状态可立即返回。对已标记 await_result 的操作，wait_ms 会交给宿主等待终态。'
-            '日志续读用 next 作为 after。切换话题或追加要求不需要重启原命令。',
+            '日志续读用 next 作为 after。原回执有 resource_id 时原样带上。切换话题或追加要求不需要重启原命令。',
             dict(type='object', properties=dict(resource_id=string,operation_id=string,
                  action=dict(type='string',enum=['read','stop']),
                  after=dict(type='integer',minimum=0),wait_ms=dict(type='integer',minimum=0,maximum=30000)),
-                 required=['resource_id','operation_id'],additionalProperties=False),
+                 required=['operation_id'],additionalProperties=False),
             agent_gateway.adapter('shell-operation'), zone='offflow', kind='meta'))
         registry.add(Tool("inspect_git_repository",
             "用内置 Git 查看已授权项目的状态、提交、分支或差异；仓库在子目录时传 directory。log 看近期记录，show 看一次提交的说明及改动文件（默认 HEAD）。diff/staged 看变更概览，传 file 看文件补丁。",
@@ -281,9 +283,7 @@ class ExecutorCore:
                 dict(type="object", properties=dict(url=string, name=string),
                      required=["url"], additionalProperties=False),
                 repository_import.private_tool, zone="offflow", kind="lifecycle"))
-        if (thread and not any(thread.get(key) for key in ("readonlyEvidence", "subtaskOf", "archived", "scheduledRun", "scheduledPlanId"))
-                and any(r.get("kind") == "code" and r.get("permission") == "read"
-                        for r in (projects.resource_snapshot(thread) or {}).get("resources", ()))):
+        if thread and not any(thread.get(key) for key in ("readonlyEvidence", "subtaskOf", "archived", "scheduledRun", "scheduledPlanId")):
             from . import project_workroom
             def open_workroom_file(path, resource_id=None, from_current_pr=False, line=None):
                 if from_current_pr:
@@ -292,9 +292,9 @@ class ExecutorCore:
                                                           github=self.github if self.github.result else None, line=line)
 
             registry.add(Tool("open_workroom_file",
-                "用户要求在工作间打开文件时调用。path 为当前授权检出目录中的文件路径，"
-                "多个检出目录可指定 resource_id。只读取文件并切换当前窗口的标签页。"
-                "只有 workroomTabOpened 为 true 才能向用户确认已打开。"
+                "用户要求在新标签页或工作间打开文件时调用。支持项目内路径，也支持任意本机非底线文件的绝对路径（普通会话同样可用，"
+                "在完全访问/帮我批准或经确认后会直接在右侧新标签页打开，Markdown 文件默认带渲染阅读与源码切换）。"
+                "多个检出目录可指定 resource_id。只有 workroomTabOpened 为 true 才能向用户确认已打开。"
                 "若文件来自已读取的当前 PR，传 from_current_pr=true 和仓库内相对路径，核对实际本地 HEAD。",
                 dict(type="object", properties=dict(path=string, resource_id=string, from_current_pr=dict(type="boolean"),
                                                     line=dict(type="integer",minimum=1)),
@@ -793,7 +793,8 @@ class ExecutorCore:
         for op in operations:
             oid, rid = op['id'], op['resourceId']
             workspace = workspaces.get(op.get('workspaceId'))
-            if (rid not in allowed or (workspace and workspace['path'] != allowed[rid])
+            external_shell = op['operation'] == 'shell' and rid is None
+            if ((not external_shell and (rid not in allowed or (workspace and workspace['path'] != allowed[rid])))
                     or (op.get('workspaceId') and workspace is None)
                     or (workspace is None and op['source']['runId'] != self.session.run_id)):
                 if oid not in observed:
@@ -810,7 +811,9 @@ class ExecutorCore:
                 if (oid not in retained and (prior.get('execution') or {}).get('state') == state
                         and prior.get('code') == value.get('code')):
                     continue
-                value['readOutput'] = dict(tool='project_process', resource_id=rid, operation_id=oid)
+                value['readOutput'] = dict(tool='project_process', operation_id=oid)
+                if rid is not None:
+                    value['readOutput']['resource_id'] = rid
             else:
                 if op['state'] == 'running':
                     pending.append(oid)

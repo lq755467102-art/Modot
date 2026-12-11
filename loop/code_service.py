@@ -1611,8 +1611,71 @@ def _search_code(ws, args, stopped):
     return page()
 
 
+def selected_code_resources(thread):
+    return [resource for resource in projects._scope(thread)["resources"]
+            if resource.get("kind") == "code" and resource.get("permission") == "read" and resource.get("path")]
+
+
+def matching_code_resource(thread, target, resource_id=None):
+    """Prefer the deepest selected code root containing the resolved target."""
+    matches = []
+    for resource in selected_code_resources(thread):
+        if resource_id and resource_id != resource["id"]:
+            continue
+        base = resolve_path(resource["path"])
+        if target.is_relative_to(base):
+            matches.append((len(base.parts), resource, target.relative_to(base).as_posix()))
+    if not matches:
+        return None
+    _, resource, relative = max(matches, key=lambda match: match[0])
+    return resource["id"], relative
+
+
+def _resolve_resource_or_local(operation, resource_id, args):
+    """兼容绝对路径与省略 resource_id：命中项目目录时自动补齐 resource_id，项目外绝对路径转交本机受控层。"""
+    if operation not in {"inspect", "search", "edit", "write"}:
+        return resource_id, args, None
+    from .tools import current_call
+    source = current_call() or {}
+    session_id = source.get("sessionId")
+    raw_path = args.get("relative_path")
+    if raw_path is None and isinstance(args.get("path"), str):
+        raw_path = args["path"]
+        args = {k: v for k, v in args.items() if k != "path"}
+        args["relative_path"] = raw_path
+    # 1. 传了本机绝对路径时，优先匹配当前会话已绑定的项目目录；未命中则交由本机绝对路径层处理。
+    if isinstance(raw_path, str) and raw_path.strip():
+        candidate = Path(raw_path).expanduser()
+        if candidate.is_absolute():
+            if session_id:
+                try:
+                    resolved = candidate.resolve()
+                    thread = projects.conversation(session_id)
+                    match = matching_code_resource(thread, resolved, resource_id)
+                    if match:
+                        selected, relative = match
+                        return selected, dict(args, relative_path=relative), None
+                except (W.Problem, OSError, RuntimeError):
+                    pass
+            from . import local_file_access
+            return None, args, local_file_access.handle_local(operation, raw_path, args)
+    # 2. 未传 resource_id 但会话只有唯一代码目录时自动补齐，省去模型猜 ID。
+    if not resource_id and session_id:
+        try:
+            thread = projects.conversation(session_id)
+            code_roots = selected_code_resources(thread)
+            if len(code_roots) == 1:
+                return code_roots[0]["id"], args, None
+        except W.Problem:
+            pass
+    return resource_id, args, None
+
+
 def invoke(root, operation, resource_id, **args):
     from . import project_task_view
+    resource_id, args, local_result = _resolve_resource_or_local(operation, resource_id, args)
+    if local_result is not None:
+        return local_result
     gate = project_task_view.action_gate(resource_id) if operation in {'check','edit','write','restore','undo','branch','initialize'} else nullcontext()
     with ExitStack() as action, W.git_observation.operation() as costs:
         action.enter_context(gate)
@@ -1689,14 +1752,23 @@ def _locked_preflight(root, resource_id, capability, operation, args, project_vi
             "此操作需要已提交的 Git 基线。普通目录可直接隔离运行命令，并用文件编辑工具保存改动。",
             409,
         )
-    if operation != "branch" and not isolated_check and project_view is None and (
-        state.get("protected") or state.get("branch") == "(detached)"
-    ):
-        raise W.Problem(
-            "protected_branch",
-            "请先让 Agent 创建 agent/ 功能分支，禁止直接修改保护分支",
-            403,
-        )
+    # `auto`/`full` 档允许在用户本地主分支直接改代码（仅阻止游离 HEAD，远端强推仍受拦截）；
+    # `ask` 档未启用沙箱草稿时保留主分支写保护。
+    from . import permissions as _permissions
+    current_mode = _permissions.effective_mode()
+    if operation != "branch" and not isolated_check and project_view is None:
+        if state.get("branch") == "(detached)":
+            raise W.Problem(
+                "protected_branch",
+                "当前处于游离 HEAD 状态，请先切到具体分支再修改文件",
+                403,
+            )
+        if state.get("protected") and current_mode == "ask":
+            raise W.Problem(
+                "protected_branch",
+                "请求批准模式下受保护分支（main/master）禁止直接写入；请先建功能分支、切换到「帮我批准/完全访问权限」或开启沙箱草稿",
+                403,
+            )
     return bindings, state
 
 

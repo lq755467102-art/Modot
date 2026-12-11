@@ -105,8 +105,8 @@ export function validateReply(
   if (method === "POST" && /^\/api\/v2\/atlas\/shared-projects\/[^/]+\/open$/.test(route)) return valid("AtlasSharedOpened", body);
   if(route==='/api/v2/workroom')return valid('WorkroomContext',body);
   if(route==='/api/v2/workroom/open')return valid('WorkroomOpened',body);
-  if(route==='/api/v2/workroom/linked-file')return valid('LinkedWorkroomFile',body);
-  if(route==='/api/v2/workroom/linked-file/content')return valid('FileContent',body);
+  if(route==='/api/v2/workroom/linked-file'||route==='/api/v2/workroom/linked-file/authorize')return valid('LinkedWorkroomFile',body);
+  if(route==='/api/v2/workroom/linked-file/content')return valid('FileContent',body)||valid('WorkspaceTextPage',body);
   if(route==='/api/v2/plugins/memory')return valid('MemoryProviderSettings',body);
   if(route==='/api/v2/memory/inventory')return valid('MemoryInventory',body);
   if(route==='/api/v2/memory'||route==='/api/v2/memory/preview'||(/^\/api\/v2\/conversations\/threads\/[^/]+\/memory$/.test(route)&&method==='GET'))return valid('MemoryView',body);

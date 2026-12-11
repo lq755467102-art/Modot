@@ -36,7 +36,8 @@ from . import snapshot as _SNAP
 from .policy import Policy
 from .workbench import Problem
 
-APPROVAL_STOPS = {"approval_denied", "approval_expired", "approval_revoked", "security_stopped"}
+# 软拒绝（approval_denied）把用户拒绝原因交回模型调整方案；仅超时、撤销或达到连续拒绝上限（security_stopped）时停轮。
+APPROVAL_STOPS = {"approval_expired", "approval_revoked", "security_stopped"}
 TOOL_PRELUDE_INSTRUCTION = (
     "\n进入新的工作阶段或获得有用发现时，在公开正文用用户使用的语言简短交代对象、目的或结论。"
     "例如「检查构建配置缺少模型名时会怎样处理」。同一步中的连续读写、日志查询和进程状态更新无需重复播报。"
@@ -1268,7 +1269,7 @@ def run(task: str, provider, registry, verify, *,
             msgs.append(Msg("tool", json.dumps({"ok": False,
                 "execution_state": "cancelled_before_start"}), tool_call_id=call["id"]))
 
-    def _authorize_tool_batch(calls, action_ids):
+    def _authorize_tool_batch(calls, action_ids, soft_denied=None):
         """Check the whole batch before dispatch; return a reason if approval is needed."""
         # Approvals are checked in call order before any tool starts.
         _blocked = []
@@ -1284,7 +1285,11 @@ def run(task: str, provider, registry, verify, *,
                 try:
                     _AP.authorize(dict(kind="tool", tool=_c.get("name"), arguments=_c.get("args") or {},
                         cwd=str(_pol.root)), human_only=_t.zone=="consumed")
-                except Problem:
+                except Problem as _perm_err:
+                    # 软拒绝：跳过该工具并把原因回传给模型；仅硬停止（如连续拒绝达上限/撤销/超时）才整轮停下。
+                    if _perm_err.code == "approval_denied" and soft_denied is not None:
+                        soft_denied[id(_c)] = _perm_err.message
+                        continue
                     _record_unstarted_tools()
                     raise
                 finally:
@@ -1339,7 +1344,7 @@ def run(task: str, provider, registry, verify, *,
                     % (len(calls), len(_blocked), _b0t.zone if _b0t else "?", len(calls)))
         return None
 
-    def _plan_tool_jobs(turn, calls, action_ids):
+    def _plan_tool_jobs(turn, calls, action_ids, soft_denied=None):
         """Plan jobs in call order, returning None if repetition blocks the batch."""
         nonlocal same, last_sig, review_boundary
         # ── 这一批调用：**先分类，再执行** ─────────────────────
@@ -1375,7 +1380,8 @@ def run(task: str, provider, registry, verify, *,
 
             jobs.append({"i": i, "name": name, "args": args, "cid": call_id,
                           "action_id": action_ids[id(call)],
-                          "bad": bad_call, "tool": registry.get(name)})
+                          "bad": bad_call, "denied_reason": (soft_denied or {}).get(id(call)),
+                          "tool": registry.get(name)})
         review_boundary = bool(role_coordinator and any(j["name"] == "run_project_check"
                                                        and not j["args"].get("capture_changes") for j in jobs)
                                and role_coordinator.pause_check_for_feedback())
@@ -1710,6 +1716,15 @@ def run(task: str, provider, registry, verify, *,
         _tool = _j["tool"]
         if _j.get("bad"):
             _out = {"ok": False, "error": _j["bad"]}
+        elif _j.get("denied_reason"):
+            _out = {
+                "ok": False,
+                "code": "approval_denied",
+                "denied": True,
+                "error": _j["denied_reason"],
+                "hint": "用户拒绝了本次操作，请根据拒绝原因调整方案或直接向用户说明，不要盲目重试同一动作。",
+            }
+            rec("denied", tool=_j["name"], why=_j["denied_reason"], args=_j["args"])
         elif _tool is None:
             _out = {"ok": False,
                     "error": "没有这个工具：%s" % _j["name"],
@@ -2076,11 +2091,12 @@ def run(task: str, provider, registry, verify, *,
                                 tool_calls=assistant_tool_calls(reply.tool_calls, turn)))
 
                 _call_actions = {id(call): uuid.uuid4().hex for call in reply.tool_calls}
-                approval_reason = _authorize_tool_batch(reply.tool_calls, _call_actions)
+                _soft_denied = {}
+                approval_reason = _authorize_tool_batch(reply.tool_calls, _call_actions, _soft_denied)
                 if approval_reason is not None:
                     return _done("needs_human", turn, why=approval_reason)
 
-                _jobs = _plan_tool_jobs(turn, reply.tool_calls, _call_actions)
+                _jobs = _plan_tool_jobs(turn, reply.tool_calls, _call_actions, _soft_denied)
                 if _jobs is None:
                     status = "stuck"
                     _record_unstarted_tools()

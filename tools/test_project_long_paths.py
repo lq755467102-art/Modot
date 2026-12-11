@@ -35,7 +35,7 @@ class LongProjectPaths(ConversationFixture, unittest.TestCase):
         self.assertEqual(Path(selected['path']), project)
         self.assertFalse(selected['write'])
         self.assertFalse(selected['execute'])
-        chat = self.chat('ask')
+        chat = self.chat('ask', sandbox_draft=True)
         self.assertEqual(self.start(chat), 'workspace')
 
         ws = W.register(str(project))

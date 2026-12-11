@@ -2,12 +2,78 @@
 
 import json
 import os
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from loop import check_sessions, code_service, project_processes, project_task_view
 from loop import project_transaction, workbench
+from loop.executor_core import ExecutorCore
+from loop.tools import reset_call, set_call
 from tools.test_conversations import ConversationFixture
+
+
+@unittest.skipUnless(os.name == "nt", "Windows host process")
+class HostCommandReceiptTests(ConversationFixture, unittest.TestCase):
+    def test_host_command_yields_and_keeps_its_result_without_a_draft(self):
+        environment = patch.dict(os.environ, HARNESS_DATA=str(self.root))
+        environment.start()
+        self.addCleanup(environment.stop)
+        status, thread = self.call("POST", body={"permissionMode": "full", "confirmFullAccess": True,
+                                                 "sandboxDraft": False})
+        self.assertEqual(status, 200, thread)
+        ident = thread["id"]
+        directory = self.root / "runs" / ident
+        directory.mkdir(parents=True, exist_ok=True)
+        runtime = workbench.RT.register(directory, os.getpid())
+        task_id = uuid4().hex
+        source = dict(sessionId=ident, runId=runtime["run_id"], actionId=uuid4().hex,
+                      nativeExecutor=True, role="executor", logicalTaskId=task_id)
+        executor = SimpleNamespace(session=SimpleNamespace(dir=directory, run_id=source["runId"]),
+                                   task={"id": task_id})
+        messages = []
+        operation = check_sessions.operation_identity(source)
+        outside = self.root / "external-cwd"
+        outside.mkdir()
+        gate = outside / "finish.txt"
+        script = (
+            "import time\nfrom pathlib import Path\n"
+            "while not Path('finish.txt').exists():\n    time.sleep(0.02)\n"
+            "print('background host marker', flush=True)\n"
+        )
+        token = set_call(source)
+        job = None
+        try:
+            receipt = project_processes.start(self.root, source, dict(
+                argv=[sys.executable, "-c", script], cwd=str(outside), timeout=10, outside_reason=None,
+                yield_time_ms=0, await_result=True, resource_id=None, draft_id=None,
+            ), directory, lambda: None)
+            with project_processes._lock:
+                job = project_processes._jobs.get((str(workbench.home()), operation))
+            self.assertTrue(receipt.get("background"), receipt)
+            self.assertEqual(receipt["operationId"], operation)
+            self.assertEqual(receipt["readOutput"], {"tool": "project_process", "operation_id": operation})
+            self.assertIsNotNone(job)
+            self.assertEqual(ExecutorCore.awaited_background(executor, messages), ([operation], False))
+            gate.touch()
+            self.assertTrue(job.done.wait(12))
+            result = project_processes.query(self.root, source, {"operation_id": operation, "after": 0},
+                                             directory, lambda: None)
+            self.assertEqual(result["execution"], {"state": "completed", "exitCode": 0}, result)
+            self.assertEqual(result["isolation"], "host-full-access")
+            self.assertIn("background host marker", result["output"])
+            saved = code_service.operation(ident, operation)
+            self.assertTrue(saved["backgroundPublished"])
+            self.assertIsNone(saved["draftId"])
+            self.assertEqual(ExecutorCore.awaited_background(executor, messages), ([], True))
+            self.assertIn("background host marker", messages[-1].content)
+        finally:
+            if job is not None and not job.done.is_set():
+                job.cancel.set()
+                job.done.wait(12)
+            reset_call(token)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows checkout and process identities")

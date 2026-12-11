@@ -140,7 +140,8 @@ def run(root, resource_id, url, relative_path, replace_existing=False, expected_
         if (not owner.get('nativeExecutor') or owner.get('role') != 'executor' or
                 not accepts_thread(thread)):
             raise W.Problem('download_scope', '文件下载需要当前项目会话的执行权限', 403)
-        view = project_task_view.for_action(root, thread, resource, ws, owner, 'write')
+        # 公网文件下载始终通过暂存区流式落盘并核对 SHA-256，不受日常代码编辑的沙箱草稿开关影响。
+        view = project_task_view.for_action(root, thread, resource, ws, owner, 'write', force_stage=True)
         if view is None:
             raise W.Problem('download_scope', '当前运行没有项目暂存区', 403)
         try:

@@ -255,11 +255,14 @@ def call(operation, **args):
         from .check_sessions import operation_identity
         source=current_call()
         if source:
-            result=dict(result,background=True,operationId=operation_identity(source),
+            original = operation_identity(source)
+            read_output = dict(tool='read_check_output' if operation=='check-start' else 'project_process',
+                               operation_id=original)
+            if args.get('resource_id') is not None:
+                read_output['resource_id'] = args['resource_id']
+            result=dict(result,background=True,operationId=original,
                 execution=dict(state='unknown',exitCode=None),
-                readOutput=dict(tool='read_check_output' if operation=='check-start' else 'project_process',
-                    resource_id=args.get('resource_id'),
-                    operation_id=operation_identity(source)))
+                readOutput=read_output)
     return result
 
 

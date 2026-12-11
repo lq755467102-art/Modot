@@ -148,8 +148,10 @@ class WorkspaceChanges:
         def check():
             live()
             state = W.file_workspace_state(self.ws)
-            if state.get("protected") or state.get("branch") == "(detached)":
-                raise W.Problem("protected_branch", "请先切换到可写功能分支，项目终端的结果尚未写回", 403)
+            if state.get("branch") == "(detached)":
+                raise W.Problem("protected_branch", "当前处于游离 HEAD 状态，项目终端的结果尚未写回", 403)
+            if state.get("protected") and permissions.effective_mode() == "ask":
+                raise W.Problem("protected_branch", "请求批准模式下受保护分支禁止直接写回，请切到功能分支或调高权限档位", 403)
             if state != self.checkout:
                 raise W.Problem("revision_conflict", "终端运行期间工作树或分支已切换，未使用旧版本", 409)
 
@@ -223,36 +225,109 @@ class WorkspaceChanges:
         return dict(ok=True, applied=applied, changeId=change_id)
 
 
-def run(root, resource_id, argv, timeout=None, outside_reason=None):
+def _shell_session_scope(argv, cwd):
+    """生成本会话可复用的命令白名单作用域（按可执行程序/子命令前缀 + 工作目录）。"""
+    exe = Path(str(argv[0])).name.lower() if argv else ""
+    sub = ""
+    if exe in {"git", "git.exe", "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd", "cargo", "go", "dotnet"} and len(argv) >= 2:
+        sub = " " + str(argv[1]).lower()
+    elif exe in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"} and len(argv) >= 3 and argv[1] == "-m":
+        sub = " -m " + str(argv[2]).lower()
+    prefix = f"{exe}{sub}".strip()
+    if not prefix:
+        return None
+    dir_name = Path(cwd).name or str(cwd)
+    return dict(
+        kind="shell-prefix",
+        target=f"{prefix}@{str(Path(cwd).resolve()).replace(chr(92), '/').rstrip('/').lower()}",
+        label=f"本会话允许在 {dir_name} 运行 {prefix}",
+    )
+
+
+def _resolve_shell_target(root, resource_id, cwd):
+    """Resolve the authorized checkout and the command's directory inside it."""
+    from . import baseline, local_file_access, projects
+    from .tools import current_call
+
+    source = current_call() or {}
+    session_id = source.get("sessionId")
+    if not session_id:
+        raise W.Problem("identity_required", "运行终端命令需要有效会话身份", 403)
+    thread = projects.conversation(session_id)
+    if (not source.get("nativeExecutor") or source.get("role") != "executor"
+            or any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "scheduledRun", "archived"))):
+        raise W.Problem("shell_scope", "项目终端限当前用户会话的原生执行者", 403)
+
+    if cwd:
+        target_dir = local_file_access._local_path(cwd)
+        if hit := baseline.hit("write", target_dir):
+            raise W.Problem("resource_denied", f"工作目录触及安全底线（{hit.get('why', '受保护路径')}），禁止运行", 403)
+        match = C.matching_code_resource(thread, target_dir, resource_id)
+        if not match and resource_id:
+            match = C.matching_code_resource(thread, target_dir)
+        if match:
+            selected, relative = match
+            return (*C.context_resource(root, selected, "execute"), relative)
+        if permissions.sandbox_draft(session_id):
+            raise W.Problem("sandbox_draft_scope",
+                            "沙箱草稿需要绑定终端工作目录。请先关联并选择该目录，或关闭沙箱草稿后再运行宿主终端。",
+                            409)
+        if not io_path(target_dir).is_dir():
+            raise W.Problem("local_path_missing", "指定的工作目录不存在或不是文件夹。", 404)
+        ws = W.register(str(target_dir))
+        owner = dict(source, actor="agent", taskId=thread["taskId"], threadId=thread["id"])
+        return thread, None, ws, owner, "."
+
+    if not resource_id:
+        code_roots = C.selected_code_resources(thread)
+        if len(code_roots) == 1:
+            resource_id = code_roots[0]["id"]
+        else:
+            raise W.Problem("invalid_arguments", "请提供 cwd（本机绝对工作目录）或 resource_id。")
+    return (*C.context_resource(root, resource_id, "execute"), ".")
+
+
+def run(root, resource_id=None, argv=None, timeout=None, outside_reason=None, *, cwd=None):
     from .project_task_view import action_gate
-    with action_gate(resource_id):
-        return _run(root, resource_id, argv, timeout, outside_reason)
+    _validate_command(argv, timeout)
+    target = _resolve_shell_target(root, resource_id, cwd)
+    resource = target[1]
+    gate = action_gate(resource["id"]) if resource is not None else ExitStack()
+    with gate:
+        return _run(root, resource_id, argv, timeout, outside_reason, cwd=cwd, target=target)
 
 
-def _run(root, resource_id, argv, timeout, outside_reason, *, background=None):
-    if (not isinstance(argv, list) or not argv or any(not isinstance(a,str) or "\0" in a for a in argv)
+def _validate_command(argv, timeout):
+    if (not isinstance(argv, list) or not argv or any(not isinstance(a, str) or "\0" in a for a in argv)
             or timeout is not None and (type(timeout) is not int or timeout < 1)):
         raise W.Problem("invalid_command", "请提供 argv，指定超时时请使用正整数秒")
-    thread, resource, ws, owner = C.context_resource(root, resource_id, "execute")
-    if (not owner.get("nativeExecutor") or owner.get("role") != "executor" or
-            any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "scheduledRun", "archived"))):
-        raise W.Problem("shell_scope", "项目终端限当前用户会话的原生执行者", 403)
+
+
+def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, cwd=None, target=None):
+    if target is None:
+        _validate_command(argv, timeout)
+        target = _resolve_shell_target(root, resource_id, cwd)
+    thread, resource, ws, owner, working_directory = target
+    actual_cwd = Path(ws["path"]) / working_directory
     mode = permissions.effective_sandbox()
-    if not resource.get("write"):
+    if resource is not None and not resource.get("write"):
         mode = "read-only"
-    revision = permissions.profile(thread["id"])["revision"]
+    start_mode = permissions.profile(thread["id"])["mode"]
     stop = current_stop()
+
     def live():
         if background:
             background.live()
         else:
             if stop and stop():
                 raise W.Problem("cancelled", "用户已停止命令", 409)
-            if permissions.profile(thread["id"])["revision"] != revision:
-                raise W.Problem("approval_revoked", "终端权限已变化", 403)
-            C.context_resource(root, resource_id, "execute", register_workspace=False)
-        if mode != "read-only":
-            C.context_resource(root, resource_id, "write", register_workspace=False)
+            now_mode = permissions.profile(thread["id"])["mode"]
+            if permissions.RANK[now_mode] < permissions.RANK[start_mode]:
+                raise W.Problem("approval_revoked", "终端权限已收紧", 403)
+            if resource is not None:
+                C.context_resource(root, resource["id"], "execute", register_workspace=False)
+        if resource is not None and mode != "read-only":
+            C.context_resource(root, resource["id"], "write", register_workspace=False)
 
     from .policy import Policy
     policy = Policy("trusted", root=Path(ws["path"]))
@@ -261,19 +336,31 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None):
         raise W.Problem("policy_denied", why, 403)
     grant = None
     from . import project_task_view
-    project_view = background.view if background else project_task_view.for_action(root, thread, resource, ws, owner, 'execute')
-    if (outside_reason is not None or mode == "danger-full-access") and argv[0].casefold() in {"git", "git.exe"}:
+    # 只有用户显式开启「沙箱草稿」开关且位于绑定项目内时才挂载 Dokan 暂存视图；默认直跑宿主本机终端。
+    project_view = (
+        background.view if background
+        else (project_task_view.for_action(root, thread, resource, ws, owner, 'execute') if resource is not None else None)
+    )
+    if (project_view is None or outside_reason is not None or mode == "danger-full-access") and argv[0].casefold() in {"git", "git.exe"}:
         executable = W.git_exe()
         if executable:
             argv = [executable, *argv[1:]]
-    if outside_reason is not None:
-        if mode == "read-only" or not isinstance(outside_reason, str) or not 1 <= len(outside_reason.strip()) <= 1000:
-            raise W.Problem("shell_scope", "只读模式不能启动沙箱外命令，跨界请求需要说明原因", 403)
-        if mode == "workspace-write" and project_view is None:
-            grant = permissions.authorize(dict(kind="host-shell", cwd=ws["path"], argv=argv, reason=outside_reason),
-                                          validate_live=live)
+    if project_view is None:
+        if permissions.sandbox_draft(thread["id"]):
+            raise W.Problem("sandbox_draft_scope", "本轮未取得沙箱草稿，命令未启动。", 409)
+        if mode == "read-only":
+            raise W.Problem("shell_scope", "当前目录为只读，无法运行宿主终端命令", 403)
+        if not io_path(actual_cwd).is_dir():
+            raise W.Problem("local_path_missing", "指定的工作目录不存在或不是文件夹。", 404)
+        if mode != "danger-full-access":
+            # ask / auto 档直跑宿主终端时走毫秒级规则引擎（auto）或会话白名单/一次审批（ask）。
+            grant = permissions.authorize(
+                dict(kind="host-shell", cwd=str(actual_cwd), argv=argv, reason=outside_reason or "运行本机终端命令"),
+                validate_live=live,
+                session_scope=_shell_session_scope(argv, actual_cwd),
+            )
     live()
-    isolated = project_view is not None or mode != "danger-full-access" and not grant
+    isolated = project_view is not None
     with ExitStack() as staging:
         source_revision = None
         sync = None
@@ -292,9 +379,11 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None):
                 folder = staging.enter_context(tempfile.TemporaryDirectory(prefix="modot-shell-writes-"))
                 sync = WorkspaceChanges(ws, Path(folder), hidden)
         tested_stage = project_view.revision() if project_view is not None else None
-        process = W.launch(ws, argv, source=owner, operation_id=owner.get("actionId"), check=live,
+        launch_workspace = ws if isolated else dict(ws, path=str(actual_cwd))
+        process = W.launch(launch_workspace, argv, source=owner, operation_id=owner.get("actionId"), check=live,
                            force_isolated=isolated, host_grant=grant if project_view is None else None,
                            expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
+                           working_directory=working_directory if isolated else ".",
                            readonly_source=mode == "read-only", stage_material=sync.capture_base if sync else None,
                            retain_output=sync.collect if sync else None)
         deadline = time.monotonic() + timeout if timeout is not None else None
@@ -337,7 +426,7 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None):
             diagnostics = C.check_diagnostics(dict(process=row))
             report = diagnostics['testReport']
             project_task_view.note_check(project_view, ident, report, passed=result['ok'],
-                                         check_key=C.check_key(dict(argv=argv)), revision=tested_stage,
+                                         check_key=C.check_key(dict(argv=argv, directory=working_directory)), revision=tested_stage,
                                          exit_code=row.get('exitCode'), diagnostics=diagnostics)
             if diagnostics.get('outputFailure'):
                 result['outputFailure'] = diagnostics['outputFailure']

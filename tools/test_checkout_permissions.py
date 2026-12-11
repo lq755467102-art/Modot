@@ -1,4 +1,6 @@
 """Project checkout access follows the conversation preset, including persisted projects."""
+import os
+import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -6,8 +8,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from bin import server
-from loop import code_service, permissions, projects, workbench as W
-from loop.tools import reset_call, set_call
+from loop import code_service, permissions, project_shell, project_task_view, projects, workbench as W
+from loop.tools import current_call, reset_call, set_call
 from tools.test_conversations import ConversationFixture
 
 
@@ -24,8 +26,16 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
         self.assertFalse(project["resources"][self.rid]["write"])
         self.assertFalse(project["resources"][self.rid]["execute"])
 
-    def chat(self, mode="ask"):
-        status, thread = self.call("POST", body=dict(projectId=self.pid, permissionMode=mode, confirmFullAccess=mode == "full"))
+    def chat(self, mode="ask", sandbox_draft=False):
+        status, thread = self.call(
+            "POST",
+            body=dict(
+                projectId=self.pid,
+                permissionMode=mode,
+                confirmFullAccess=mode == "full",
+                sandboxDraft=sandbox_draft,
+            ),
+        )
         self.assertEqual(status, 200, thread)
         return thread["id"]
 
@@ -56,25 +66,92 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
 
     def test_open_existing_project_in_each_preset(self):
         for mode in ("ask", "auto", "full"):
-            with self.subTest(mode=mode):
-                ident = self.chat(mode)
+            with self.subTest(mode=mode, sandbox_draft=False):
+                ident = self.chat(mode, sandbox_draft=False)
                 self.assertEqual(self.start(ident), "workspace")
                 with self.owner(ident) as root:
                     for capability in (None, "write", "execute"):
                         code_service.context_resource(root, self.rid, capability)
-                    result = code_service.invoke(root, "write", self.rid, relative_path=mode + ".md", create=True, text=mode)
+                    result = code_service.invoke(root, "write", self.rid, relative_path=mode + "-direct.md", create=True, text=mode)
                     self.assertTrue(result["ok"], result)
-                    self.assertTrue(result['staged'])
-                    self.assertFalse((self.folder / (mode + '.md')).exists())
-                    page = code_service.invoke(root, 'inspect', self.rid, relative_path=mode + '.md')
-                    self.assertEqual(page.get('text'), mode, page)
-                    from loop import project_task_view
-                    from loop.tools import current_call
-                    project_task_view.settle(ident, current_call()['runId'], 'paused')
+                    self.assertFalse(result.get("staged"))
+                    self.assertTrue((self.folder / (mode + "-direct.md")).exists())
+                    page = code_service.invoke(root, "inspect", self.rid, relative_path=mode + "-direct.md")
+                    self.assertEqual(page.get("text"), mode, page)
+                self.assertIn(str(self.folder), code_service.selected_write_paths(ident))
+            with self.subTest(mode=mode, sandbox_draft=True):
+                ident = self.chat(mode, sandbox_draft=True)
+                self.assertEqual(self.start(ident), "workspace")
+                with self.owner(ident) as root:
+                    for capability in (None, "write", "execute"):
+                        code_service.context_resource(root, self.rid, capability)
+                    result = code_service.invoke(root, "write", self.rid, relative_path=mode + "-staged.md", create=True, text=mode)
+                    self.assertTrue(result["ok"], result)
+                    self.assertTrue(result["staged"])
+                    self.assertFalse((self.folder / (mode + "-staged.md")).exists())
+                    page = code_service.invoke(root, "inspect", self.rid, relative_path=mode + "-staged.md")
+                    self.assertEqual(page.get("text"), mode, page)
+                    project_task_view.settle(ident, current_call()["runId"], "paused")
                 self.assertIn(str(self.folder), code_service.selected_write_paths(ident))
         stored = projects.project(self.pid)["resources"][self.rid]
         self.assertFalse(stored["write"])
         self.assertFalse(stored["execute"])
+
+    def test_terminal_in_project_subdirectory_uses_the_selected_draft(self):
+        nested = self.folder / "tests"
+        nested.mkdir()
+        source = nested / "subject.txt"
+        source.write_text("original", encoding="utf8")
+        ident = self.chat("full", sandbox_draft=True)
+        self.start(ident)
+        with self.owner(ident) as root:
+            self.addCleanup(project_task_view.settle, ident, current_call()["runId"], "paused")
+            opened = code_service.invoke(root, "inspect", None, path=str(source))
+            staged = code_service.invoke(root, "write", None, path=str(source), text="draft",
+                                         expected_revision=opened["revision"])
+            self.assertTrue(staged["staged"], staged)
+            self.assertEqual(source.read_text(encoding="utf8"), "original")
+            argv = ["python", "-c", (
+                "from pathlib import Path; "
+                "assert Path.cwd().name == 'tests'; "
+                "assert Path('subject.txt').read_text(encoding='utf8') == 'draft'; "
+                "Path('marker.txt').write_text('staged', encoding='utf8')"
+            )]
+            result = project_shell.run(root, argv=argv, timeout=30, cwd=str(nested))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["isolation"], "appcontainer-project-overlay")
+            self.assertIn("tests/marker.txt", result["stagedFiles"])
+            self.assertFalse((nested / "marker.txt").exists())
+
+    def test_terminal_in_project_subdirectory_uses_its_host_directory_without_draft(self):
+        nested = self.folder / "tests"
+        nested.mkdir()
+        ident = self.chat("full", sandbox_draft=False)
+        self.start(ident)
+        with self.owner(ident) as root:
+            argv = [sys.executable, "-c", "from pathlib import Path; print('HOST_CWD:' + Path.cwd().name)"]
+            with patch.dict(os.environ, HARNESS_DATA=str(self.root)):
+                result = project_shell.run(root, argv=argv, timeout=10, cwd=str(nested))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["isolation"], "host-full-access")
+            self.assertIn("HOST_CWD:tests", result["output"])
+
+    def test_unbound_directory_does_not_fall_back_to_direct_writes_in_draft_mode(self):
+        external = self.root / "unbound"
+        external.mkdir()
+        source = external / "example.txt"
+        source.write_text("original", encoding="utf8")
+        ident = self.chat("full", sandbox_draft=True)
+        self.start(ident)
+        with self.owner(ident) as root:
+            self.assertEqual(code_service.invoke(root, "inspect", None, path=str(source))["text"], "original")
+            with self.assertRaises(W.Problem) as file_error:
+                code_service.invoke(root, "write", None, path=str(source), text="changed")
+            self.assertEqual(file_error.exception.code, "sandbox_draft_scope")
+            with self.assertRaises(W.Problem) as shell_error:
+                project_shell.run(root, argv=["python", "--version"], cwd=str(external))
+            self.assertEqual(shell_error.exception.code, "sandbox_draft_scope")
+            self.assertEqual(source.read_text(encoding="utf8"), "original")
 
     def test_legacy_primary_directory_switch_cannot_override_any_preset(self):
         for mode in ('ask', 'auto', 'full'):

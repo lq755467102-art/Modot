@@ -27,8 +27,8 @@ class HostAccessTests(ConversationFixture, unittest.TestCase):
         self.note = self.folder / 'example.txt'
         self.note.write_text('ordinary local note', encoding='utf8')
 
-    def open_chat(self, mode='full', endpoint='https://api.deepseek.com/v1'):
-        code, row = self.call('POST', body={'permissionMode': mode, 'confirmFullAccess': mode == 'full'})
+    def open_chat(self, mode='full', endpoint='https://api.deepseek.com/v1', sandbox_draft=False):
+        code, row = self.call('POST', body={'permissionMode': mode, 'confirmFullAccess': mode == 'full', 'sandboxDraft': sandbox_draft})
         self.assertEqual(code, 200)
         self.ident = row['id']
         self.call('POST', '/' + self.ident + '/send', {'text':'Read the note and check my provider balance.'})
@@ -51,12 +51,14 @@ class HostAccessTests(ConversationFixture, unittest.TestCase):
         self.addCleanup(reset_call, owner)
         return root
 
-    def test_frozen_run_does_not_gain_file_access_when_chat_is_upgraded(self):
+    def test_live_upgrade_grants_local_file_access_immediately_while_keeping_baseline(self):
         root = self.open_chat('ask')
+        self.assertIn('read_local_file', self.tools)
         permissions.change_preset(dict(mode='full', confirm=True, expectedRevision=1), self.ident)
-        registry = default_registry(root)
-        self.core.install(registry, provider=self.provider)
-        self.assertNotIn('read_local_file', registry.names())
+        self.assertEqual(self.registry.get('read_local_file')({'local_path': str(self.note)})['text'], 'ordinary local note')
+        ssh_key = Path.home() / '.ssh' / 'id_rsa'
+        with self.assertRaises(W.Problem):
+            self.registry.get('read_local_file')({'local_path': str(ssh_key)})
 
     def test_private_content_is_filtered_before_paging(self):
         self.open_chat()
@@ -155,7 +157,7 @@ class HostAccessTests(ConversationFixture, unittest.TestCase):
 
     def test_absolute_reads_and_directory_listing_use_the_current_staged_version(self):
         from loop import code_service, project_task_view
-        root = self.open_chat()
+        root = self.open_chat(sandbox_draft=True)
         def link(db):
             db.setdefault('projects', {})['owned'] = dict(id='owned', folderResourceId='extra', resources=dict(
                 extra=dict(id='extra', name='project', kind='code', path=str(self.folder), permission='none')))
@@ -217,8 +219,10 @@ class HostAccessTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(read({'local_path':str(env)})['text'], 'PORT=8190')
         self.assertIn('.env', [item['name'] for item in read({'local_path':str(self.folder)})['entries']])
         permissions.change_preset({'mode':'ask','expectedRevision':1}, self.ident)
-        with self.assertRaises(W.Problem):
-            read({'local_path':str(self.note)})
+        with patch.object(permissions, 'authorize', side_effect=W.Problem('approval_denied', '用户拒绝', 403)) as gate:
+            with self.assertRaises(W.Problem):
+                read({'local_path':str(self.note)})
+            gate.assert_called_once()
 
     def test_balance_returns_only_currency_and_total_from_bound_provider(self):
         self.open_chat()
@@ -332,6 +336,19 @@ class HostAccessTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(endpoint.get_method(), 'GET')
         self.assertEqual(endpoint.full_url, 'https://api.deepseek.com/user/balance')
         self.assertIsNone(redirect.redirect_request(endpoint, None, 302, '', {}, 'https://example.invalid'))
+
+    def test_full_mode_host_shell_runs_directly_in_arbitrary_cwd_when_sandbox_draft_off(self):
+        import sys
+        from loop import project_shell
+        root = self.open_chat(mode='full', sandbox_draft=False)
+        self.assertFalse(permissions.sandbox_draft(self.ident))
+        argv = [sys.executable, '-c', "from pathlib import Path; print('HOST_OK:' + str(Path.cwd().resolve()) + '|' + Path('example.txt').read_text(encoding='utf8'))"]
+        with patch.dict(os.environ, HARNESS_DATA=str(self.root)):
+            result = project_shell.run(root, None, argv, 15, cwd=str(self.folder))
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['exitCode'], 0, result)
+        self.assertIn('HOST_OK:' + str(self.folder.resolve()) + '|ordinary local note', result['output'])
+        self.assertEqual(result['isolation'], 'host-full-access')
 
 
 if __name__ == '__main__':

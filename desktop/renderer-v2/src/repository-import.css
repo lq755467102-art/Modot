@@ -33,3 +33,19 @@
 .repository-approval-scope { margin: 8px 0; min-width: 0; }
 .repository-approval-scope dt { font-weight: 600; }
 .repository-approval-scope dd { margin: 2px 0 6px; }
+.permission-review .composer-approval-note {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 6px 0 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-control, var(--app-line));
+  border-radius: var(--radius-md);
+  background: var(--bg-surface, var(--app-panel));
+  color: var(--fg-default, var(--app-ink));
+  font-size: var(--text-xs);
+}
+.permission-review .composer-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

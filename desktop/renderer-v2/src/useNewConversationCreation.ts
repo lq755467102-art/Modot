@@ -127,6 +127,7 @@ export function useNewConversationCreation({
         projectId: requested.projectId,
         workFolder: !requested.projectId,
         ...(requested.permissionMode && { permissionMode: requested.permissionMode, confirmFullAccess: requested.permissionMode === "full" }),
+        ...(typeof requested.sandboxDraft === "boolean" && { sandboxDraft: requested.sandboxDraft }),
       },
       worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
       firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
