@@ -1,5 +1,7 @@
 # Ship a first Modot tool · 给 Modot 接一个工具
 
+[English](develop-a-tool.en.md)
+
 The [review-notes example](../examples/plugin-catalog/studio-v1/) is a complete, read-only MCP service. It runs locally and needs only standard Python to answer requests on stdin. Modot supplies the package installer, connection, permissions and chat UI. You can edit the service and see the result without writing an agent loop.
 
 [审阅便签样包](../examples/plugin-catalog/studio-v1/)提供可直接运行的只读 MCP 服务。它从标准输入读取请求，用标准 Python 就能回复。Modot 负责安装、连接、授权和在会话中展示工具结果。下面的例子先核对服务自己的返回，再把同一目录接进桌面。

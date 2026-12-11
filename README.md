@@ -117,6 +117,18 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 
 > 完整测试条件、逐题耗时与 token 明细、原始脱敏 JSON 以及复跑脚本见 **[Modot 工程评测成绩单](docs/benchmarks/modot-engineering-scorecard.md)**。
 
+### 同一任务的桌面内存占用
+
+在同一台 Windows 11 上，三款桌面客户端在逐字节相同的 626 个文件工程副本里修复同一个生成文件。独立核验确认三者都只改了这一个文件，`verify.cmd` 退出码都从 **1 → 0**。
+
+| 桌面客户端 | 刚启动 | 打开工程 | 执行任务 |
+| --- | ---: | ---: | ---: |
+| Modot Preview `.1` | 143.1 / 146.2 | 166.9 / 170.3 | **249.1 / 275.2** |
+| Codex | 558.2 / 1,628.4 | 1,105.4 / 1,110.0 | 1,340.0 / 1,481.2 |
+| WorkBuddy | 1,184.6 / 1,189.5 | 822.3 / 825.8 | 1,405.8 / 1,518.3 |
+
+> 数值是整个应用进程树私有工作集的 **中位数 / 采样峰值**（MiB）。每个客户端各跑一次，所用模型、已加载的账号内容和审批设置各不相同。测量窗口和全部 320 个采样点见 **[桌面内存完整实验](docs/benchmarks/matched-desktop-memory.md)** · [原始采样](docs/benchmarks/matched-desktop-memory.json)。
+
 ---
 
 ## 快速开始
@@ -183,5 +195,5 @@ flowchart LR
 
 ## 许可证与致谢
 
-- 本仓库的发布源码采用 **[Modot Source-Available License 1.0](LICENSE)**。中文译文和历史 MIT 声明随发布提供。 [中文译文](LICENSE.zh-CN.md) · [历史 MIT 声明](docs/licenses/previous-modot-mit.txt)
+- 本仓库的发布源码采用 **[Modot Source-Available License 1.0](LICENSE)**：个人使用和组织（含企业）内部使用免费；销售 Modot、收费提供其功能或将其纳入收费产品，须事先取得书面授权。此前的 MIT 授权继续有效。 [中文译文](LICENSE.zh-CN.md) · [历史 MIT 声明](docs/licenses/previous-modot-mit.txt)
 - 离线内置字体（Noto Sans SC Variable、Inter Variable，SIL OFL 1.1）、厂商矢量图标（`@lobehub/icons-static-svg`）及其他开源组件授权声明见 **[第三方声明](desktop/THIRD_PARTY.md)**。

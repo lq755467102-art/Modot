@@ -1,82 +1,125 @@
-# Modot — Windows Coding Agent
+<div align="center">
 
-**A lightweight AI coding assistant for local projects, with chat-linked workrooms and memory you can inspect, edit and replace.**
+<img src="docs/images/modot-mark.svg" alt="Modot" width="68" height="68" />
 
-[Download Windows x64 Preview .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35) · [简体中文](README.md) · [Source-available license](LICENSE)
+# Modot
 
-Open source files, review changes and run tests from the same conversation. The workroom and chat share the project, permissions and action receipts. Bring your own model, extend it with Agent Skills and Model Context Protocol (MCP) tools, or choose a specialist model for a task.
+**Chat, a code workroom and a 4D architecture atlas in one desktop workbench.**
 
-In one matched desktop test, Modot Preview `.1` ran the task with a **249.1 MiB median** and **275.2 MiB sampled peak** private working set across its process tree. [Three-phase comparison and measurement method](#install-size-and-desktop-memory)
+*A source-available, local-first and vendor-neutral AI engineering agent. See what the model changed and where its context went, and step in whenever you need to.*
 
-This repository contains validated release source, release notes and installers. Development and test builds use a separate repository.
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-242433?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Providers-25%2B%20Official%20%26%20Local-242433?style=flat-square" alt="25+ Providers" />
+  <img src="https://img.shields.io/badge/Protocol-MCP%20%7C%20Skills%20%7C%20Atlas%204D-242433?style=flat-square" alt="MCP Skills Atlas" />
+</p>
 
-[Quickstart](#quickstart) · [Workrooms, task cores and memory](#workrooms-task-cores-and-memory) · [Build an extension](#build-an-extension) · [Design notes and measurements](#design-notes-and-measurements) · [License](#license)
+<p>
+  <a href="#key-features">Features</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#write-your-first-skill-in-one-minute">Your first Skill</a> ·
+  <a href="#architecture-and-extensions">Architecture</a>
+</p>
 
-## Workrooms, task cores and memory
+[Download Windows x64 Preview .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35) · [简体中文](README.md)
 
-**Continue the same chat from a workroom.** When the agent fixes a test, open the source from review in the directory or Git worktree used by the chat. The side panel keeps that chat’s history, streaming replies and approvals. Attach the file or selection to ask a follow-up. The GitHub Workroom uses the same interaction. Open a PR and ask about a failed check, navigate to that check, or inspect the file in the local checkout. Website sign-in and GitHub App authorization have separate controls. [Workrooms and chat](docs/modules.md#工作间和会话)
+<br />
 
-**Choose a task core for specialist work.** The main agent can work independently. A child agent uses the parent’s model to handle a scoped part of the task. A task core uses a specialist model you select and works within its own chat and permissions. The parent reviews the result and owns the final delivery. The Vision Core is the first built-in preset and is available under **Settings → Models**. [Vision Core quickstart](examples/worker-vision/) · [Task cores and delegation](docs/modules.md#任务核心与委派)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-hero-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/readme-hero-light.png" />
+  <img src="docs/images/readme-hero-dark.png" alt="The Modot desktop workbench" width="100%" />
+</picture>
 
-**Choose what the agent remembers and how it remembers it.** Keep an investigation note in one chat, save a test convention to a project, or adopt a practice as a habit across projects. In the built-in memory tree you can edit entries, set weights, and choose full, lean or disabled memory inclusion per chat. Switch to per-chat notes or turn off the memory provider entirely. Each provider keeps its data when you switch, and retrieval checks current access to the sources. [Memory settings and providers](docs/modules.md#记忆怎么自定义) · [Chat notes example](examples/memory-notes/)
+</div>
 
-## Quickstart
+---
 
-1. **Start Modot on Windows.** Download the .32 installer above or launch a source checkout with CPython 3.13 and Node.js 24. MinGit is included. Windows project commands use Dokan 2. If the driver is missing, approve its installation during setup or install it later from the command log in chat. [Install or run from source](docs/install.md)
-2. **Connect your model.** In **Settings → Models**, enter the provider endpoint, model name and API key. Requests use the service and account you configure.
-3. **Open a project and give it a task.** Create a project from an existing folder. Replace the test command below with one that reproduces a failure in your project, then send it in chat.
+## Why Modot?
 
-> Run `<test command>` to reproduce the failure. Find the first failing test, make the smallest fix, and run the same command again. Tell me which file changed, both exit codes, and the outcome of that test.
+When you use AI on real engineering work, the model is rarely the bottleneck. The tooling is, because it keeps you outside a black box:
 
-After the task, open **Changes** to inspect the diff and expand the execution history to see the command and its output. With this repository, set up the source environment first, then run `python tools/generate_workbench_protocol.py --check` to verify the generated workspace protocol files. [Protocol check](tools/generate_workbench_protocol.py)
+- **A terminal can't show you the whole picture.** After a dozen files change, you still switch back to an IDE to read diffs, trace call chains and dig through logs.
+- **Context and compaction are a lucky dip.** Halfway through a chat the agent "forgets" something, and you can't tell which part was silently summarized or what was actually sent to the model.
+- **Every model has blind spots.** A strong coding model may be poor at reading screenshots or cheaply mapping a whole repository, and switching models feels like editing a config sheet.
 
-![Modot showing the two check results in chat alongside a one-line diff in generated.ts](docs/screenshots/protocol-fix.png)
+**Modot hands control back to the developer.** It ties **chat, the code workroom, the 4D architecture atlas, white-box context and multi-model orchestration** into one native desktop workflow. Chat history and model settings stay on your machine, and inference runs on the local or cloud model you choose. Modot works out of the box, and you can customize anything from a few lines of Markdown to the main agent loop.
 
-*From the desktop benchmark. Chat shows `verify.cmd` going from exit 1 to exit 0 while the review pane shows the generated-file fix.* [Task and independent grading](docs/benchmarks/matched-desktop-memory.md)
+---
 
-## What you can do in a project
+## Key features
 
-- **Use the Workroom for everyday editing.** Search for a file, review a diff, preview an attachment or run a check. Start in a plain folder or a Git project, and enable language plugins for TS/JS, C/C++, Rust or Python as needed. [Projects and language services](docs/modules.md#各模块如何自定义)
-- **Pick up where you left off.** Retrieve earlier operations and their original results as permissions allow. Open an image, read a range of rows from a spreadsheet, or ask for frames from a time range in an MP4 or WebM attachment. Open the matching run to verify the source of an earlier result. [Conversation, attachment and retrieval APIs](docs/protocols.md)
-- **Schedule a recurring check.** Each plan has one conversation. Scheduled runs, manual runs and catch-up runs appear there with individual records. [Scheduler and run history](docs/modules.md)
+### 1. Chat × Workroom: one checkout, edit what you see
 
-Projects, chat history and tool receipts are stored locally. Each model request sends the selected context to your configured provider. The local host enforces tool access and checks current permissions when retrieving history. [Data flow and permissions](docs/modules.md)
+No more jumping between a chat client and an editor. Pick a local project folder for the chat (a plain folder or a dedicated Git worktree), then open the **Workroom** to see the exact files the agent is working on: file tree and diffs on the left, an editor in the middle, and the docked chat with run output on the right.
 
-## Build an extension
+- **Interrupt at any time:** choose to *wait for the current step*, *interrupt and rethink now*, or *send after this turn*. Pull the model back the moment it drifts instead of waiting out a loop.
+- **Chat permissions:** switch between *Ask for approval*, *Approve for me* and *Full access* to decide when actions outside the project or network access need confirmation.
 
-Choose the project checkout, the chat’s execution settings and sources, the model provider, what goes into context, and when a plan runs. Developers can package workflows as Skills, connect MCP tools, or contribute application pages, memory providers and delegation methods. These entry points share the host’s projects, conversations, permissions and receipts. [Configuration and extension points by module](docs/modules.md#各模块如何自定义)
+<p align="center">
+  <img src="docs/images/readme-workroom.png" alt="The Modot workroom with the docked chat" width="100%" />
+</p>
 
-| What you want to add | Start from a working example |
+---
+
+### 2. Built-in 4D architecture atlas: understand it before you merge it
+
+The worst outcome of vibe coding is code that runs but an architecture nobody understands anymore. Modot ships a **live 4D architecture atlas** built from static analysis of your code and the changes made in real chats:
+
+- **Drill down through four layers:** follow call chains from **4D functional modules → 3D structural submodules → 2D files → 1D functions** straight into the source.
+- **Track vibe-coding changes:** each turn records its architectural impact and the before/after behavior, so you don't have to guess side effects from hundreds of diff lines.
+- **Plain-language notes from a secondary core:** assign a low-cost model as the *Atlas secondary core*. It writes beginner-friendly module and call explanations in the background without taking compute from the main core.
+
+<p align="center">
+  <img src="docs/images/readme-atlas.png" alt="The Modot 4D architecture atlas" width="100%" />
+</p>
+
+---
+
+### 3. Mix and match models: 30+ provider icons and capabilities reported by the endpoint
+
+Modot isn't tied to any single model or cloud plan. It uses a **main core + specialist secondary cores** design, so each job goes to the model that's best at it:
+
+- **25+ official and local provider presets:** DeepSeek, xAI Grok, Google Gemini, Anthropic Claude, OpenAI, Zhipu GLM, Kimi, Qwen, Doubao, MiniMax, OpenRouter, Mistral, Groq, Ollama, LM Studio and more. Official vector icons for 30 vendors and a `Ctrl+K` command palette make switching models as quick as switching tabs.
+- **Main core + secondary cores:** by default the **L0 main core** handles everyday chat, coding and execution on its own. Attach specialist **secondary cores / task cores** with their own models when needed, such as the **Vision core** (precise image reading, selection and review), the **Atlas secondary core** (plain-language 4D architecture notes generated in the background without disturbing the main task), or your own core built against the contract.
+- **Model capabilities and chat budget:** Modot reads the context window, output limit and reasoning levels reported by the endpoint, and falls back to the model configuration for anything it doesn't report. The chat budget can follow the selected model or be set by hand.
+
+<p align="center">
+  <img src="docs/images/readme-models.png" alt="Modot chat with the multi-model switcher" width="100%" />
+</p>
+
+---
+
+### 4. White-box context, two-tree memory and open extensions
+
+| Capability | How Modot does it |
 | --- | --- |
-| **Skill** · Apply your team’s workflow to a task | Adapt the example `SKILL.md` to say when it applies, which steps to take, and what to check. [Outline Skill](examples/plugin-catalog/legacy-skill/skills/outline/SKILL.md) |
-| **MCP tool** · Read your own data or call an existing service | `mcp.json` declares a local service, and standard Python implements `read_note`. The tutorial takes you from input validation to a tool result in chat. [Connect your first tool](docs/develop-a-tool.md) |
-| **Plugin page** · Add an entry point to the desktop | Declare a data page with content and actions. The example adds a suggestion to a chat draft. [Example page](examples/plugin-catalog/studio-v1/data-pages/overview.json) · [Page schema](docs/contracts/plugin-data-page-v1.schema.json) |
-| **Memory provider** · Choose a memory implementation for chats | The notes package uses `memoryProvider` to declare the preview’s data-only `session-notes` adapter. Install the package and select it under **Memory provider**. [Memory package](examples/memory-notes/) · [API reference](docs/protocols.md) |
-| **Delegation** · Add a child-agent method or a specialist task core | Declare inputs, outputs and requested capabilities in `plugin.json`. Task cores also declare a model role. The `modot.worker/1-draft` contract is a preview. [Scout example](examples/worker-scout/) · [Vision Core](examples/worker-vision/) · [Worker contract](docs/worker-plugin-contract.md) |
+| **White-box context and evidence** | Live token breakdown of the system prompt, two-tree memory, tool definitions, attachments and history index. Compaction runs on real pressure and leaves retrievable checkpoints, so the original text and tool receipts are always one click away. Nothing is dropped silently. |
+| **Transparent two-tree memory** | Separates **chat-private memory, project conventions and cross-project habits**. What's remembered is what you see, and every entry can be edited or deleted. You can also swap in your own memory store. |
+| **Markdown Skills & MCP tools** | Capture a repeatable workflow as a Skill in a few lines of Markdown, connect external tools over the standard MCP protocol, and add standalone plugin pages to the workbench through the page protocol. |
+| **Child agents, secondary cores and schedules** | Delegate long research to an independent child agent that reuses the main model, hand image reading or atlas notes to a secondary/task core with its own model, and run recurring checks with the built-in scheduler. |
+| **Local-first desktop polish** | Light and dark themes, Windows 11 Mica, bundled offline Noto Sans SC Variable and Inter fonts, and instant switching between English and Chinese. UI assets ship with the app. |
 
-With the source environment configured, run these commands from the repository root to check the sample package, verify the generated protocol, and run the relevant regressions.
+---
 
-```powershell
-& $env:HARNESS_PYTHON -B desktop/renderer-v2/tools/validate_plugin_manifest.py --json examples/plugin-catalog/studio-v1
-& $env:HARNESS_PYTHON tools/generate_workbench_protocol.py --check
-& $env:HARNESS_PYTHON -m unittest tools.test_worker_examples tools.test_public_preview
-```
+## Benchmarks
 
-Electron uses a restricted bridge to a local HTTP service that owns projects, conversations and permissions. The protocol reference maps endpoints and example payloads to tests. The module map points to context assembly, execution policy and change review. [APIs and schemas](docs/protocols.md) · [Modules and data flow](docs/modules.md)
+We'd rather show a reproducible scorecard than a slogan. In a 20-minute time-boxed comparison on a local Windows machine, covering 10 public scoring entries from **SWE-bench-Live Windows**, **Aider Polyglot**, **Terminal-Bench 2.1**, **SWE-bench Pro** and **Princeton HAL Mini**:
 
-## Design notes and measurements
+| Metric | Modot (default L0 + DeepSeek Flash) | Codex CLI (GPT-6.2 Sol `max`) |
+| --- | :---: | :---: |
+| **Entries passed / delivered independently (of 10)** | **9 / 10** | 9 / 10 |
+| **Total time on the 9 pairs both delivered** | **2,972.67 s (faster on 7/9, −21.3%)** | 3,778.37 s |
+| **Public API cost for the same 9 pairs** | **\$0.46 (about 8.7× lower)** | \$3.96 |
+| **Terminal-Bench 2.1 · G-code transcription** | **Official score 2/2 after 7 targeted diagnostic runs** | — |
 
-**A smaller first request can lead to more turns.** Moving 97 historical tool receipts behind on-demand retrieval cut the first input by 93.4%. One retest grew from 21 model requests to 57 and cost more overall. The request trace showed repeated receipts from the current task. We evaluate a context change against the full task’s cost, elapsed time and graded result. [Three recorded runs and how to read the requests](docs/engineering-efficiency.en.md)
+> Full test conditions, per-task timing and token details, redacted raw JSON and rerun scripts are in the **[Modot engineering scorecard](docs/benchmarks/modot-engineering-scorecard.md)**.
 
-**Trace a bad result to the model, the environment or the agent runtime.** Pin the source, working directory, dependencies and access settings. Run a known failure and a known fix against an independent grader. Investigate the execution environment if a command could not start. Inspect the tool receipt if it omitted the failing test. Count a false claim if the model saw that failure and still reported success. Follow each receipt into the actual model request to see what information was available. [Engineering scorecard](docs/benchmarks/modot-engineering-scorecard.md) · [Diagnostic workflow](docs/engineering-efficiency.en.md)
+### Desktop memory on the same task
 
-**Record image reads and model delivery separately.** When two operations read the same pixels, associate delivery with the originating action in the request that actually carried them. Recheck permissions before returning an attachment if access changed during the read. The source and targeted tests cover both cases. [Release review](docs/release-review.md) · [Regression tests](tools/test_public_preview.py)
-
-### Install size and desktop memory
-
-The first preview occupied about **597 MiB** after a full install. Preview `.18` bundles the verified LGPL video runtime, alongside MinGit and the offline Dokan installer. [First preview validation](docs/benchmarks/preview-validation.json) · [Current installation process](docs/install.md)
-
-On one Windows 11 machine, three desktop clients fixed the same generated file in identical copies of a 626-file project. An independent check confirmed the same single-file fix and command exits of **1 → 0** for all three.
+On one Windows 11 machine, three desktop clients fixed the same generated file in byte-identical copies of a 626-file project. An independent check confirmed that each changed only that file and that `verify.cmd` went from exit **1 → 0** for all three.
 
 | Desktop client | Fresh launch | Project open | Running the task |
 | --- | ---: | ---: | ---: |
@@ -84,18 +127,72 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 | Codex | 558.2 / 1,628.4 | 1,105.4 / 1,110.0 | 1,340.0 / 1,481.2 |
 | WorkBuddy | 1,184.6 / 1,189.5 | 822.3 / 825.8 | 1,405.8 / 1,518.3 |
 
-Figures are **median / sampled peak** private working set for the whole app process tree, in MiB. Each client ran once, with different models, loaded account content and approval settings. The report gives the exact measurement windows and all 320 samples. [Full desktop memory experiment](docs/benchmarks/matched-desktop-memory.md) · [Raw samples](docs/benchmarks/matched-desktop-memory.json)
+> Figures are the **median / sampled peak** private working set of each app's whole process tree, in MiB. Each client ran once, with different models, loaded account content and approval settings. Measurement windows and all 320 samples are in the **[full desktop memory experiment](docs/benchmarks/matched-desktop-memory.md)** · [raw samples](docs/benchmarks/matched-desktop-memory.json).
 
-In an earlier engineering comparison, Modot Pilot + DeepSeek Flash and Codex CLI + GPT-6.2 Sol each passed 9/10 scoring entries. Across the nine entries both completed, Modot took 21.3% less total time and used about twice the tokens. [Per-case scores and conditions](docs/benchmarks/modot-engineering-scorecard.md) · [Score data](docs/benchmarks/modot-2026-11-23-results.json)
+---
 
-## Source and issue reports
+## Quick start
 
-Start in `desktop/renderer-v2` for UI changes, `loop` for agent behavior, tools and results, and `tools` for tests. When reporting a reproducible issue, include your version, model, approval mode, the command you ran and what happened. [Run, test and package from source](docs/install.md) · [Module entry points](docs/modules.md)
+### Install on Windows x64
 
-## Platform roadmap
+Download and run the [Modot Preview .35 installer](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe). Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
 
-The current preview supports Windows x64. Future targets are Linux x64 and macOS on Apple Silicon. The first milestone on each platform covers native startup, controlled command execution and task recovery, followed by distributable packages.
+### Get going in 3 steps
 
-## License
+1. **Connect a model:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service you use, enter the key, fetch the models and set a default.
+2. **Bind a project:** click **New chat** and pick a local code folder. A plain folder works; a Git repository also unlocks diffs and worktrees.
+3. **Send your first task:** try:
+   > `Find this project's entry point, map the core modules it calls with file paths, and stay read-only for now.`
 
-This candidate uses the Modot Source-Available License. Personal use and internal use by businesses are free. Free variants may publish or keep their changes closed, with attribution and the license retained. Resale, paid access to Modot functionality, and inclusion in paid products require written permission. Earlier MIT grants remain in force. Third-party components keep their own terms. [License](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Third-party components and corresponding source](desktop/THIRD_PARTY.md)
+   Then open the **Workroom** on the left to check the source yourself, or the **Atlas** to browse the repository's 4D call chains.
+
+<details>
+<summary><strong>Run from source with separate preview data</strong></summary>
+
+- Running from source requires CPython 3.13 and Node.js 24. Source previews use a separate data directory by default. See the [installation guide](docs/install.md#run-from-source) for the commands.
+
+</details>
+
+---
+
+## Write your first Skill in one minute
+
+A Skill is a plain Markdown file that teaches the agent your team's conventions or your own habits. Take the bundled release-notes Skill `outline` as an example:
+
+1. Copy the sample package [examples/plugin-catalog/legacy-skill/](examples/plugin-catalog/legacy-skill/) and open [`skills/outline/SKILL.md`](examples/plugin-catalog/legacy-skill/skills/outline/SKILL.md). Keep the name and description in the header, and rewrite the body sections as the release-notes template you prefer.
+2. In the Modot sidebar, go to **Plugins → Install plugin**, select your copy, confirm the install and turn on **Enable Skill**.
+3. Click **`+`** in the composer (or **Add to current draft** on the Skill's page), add this turn's changes, and the output follows your structure every time.
+
+---
+
+## Architecture and extensions
+
+The Electron desktop shell talks to a Python backend over local IPC. The L0 main loop, the Workroom, the 4D atlas, two-tree memory and the plugin runtime share one foundation for permissions, grants and evidence receipts:
+
+```mermaid
+flowchart LR
+    UI["Electron desktop workbench<br/>Chat · Workroom · 4D Atlas · Ctrl+K"] <-->|IPC / Local HTTP| Core["Python L0 execution core"]
+    Core -->|Permission-gated| Repo["Project folder / Git worktree"]
+    UI -->|Live view of the same checkout| Repo
+    Atlas["4D Atlas & secondary core"] -->|Static analysis + per-turn impact| Repo
+    Memory["Two-tree transparent memory"] -->|Injected by scope| Core
+    Plugins["Skills · MCP · plugin pages · child agents / Vision core"] <-->|Loaded on demand, delegation receipts| Core
+```
+
+### Find the docs and source for what you want to change
+
+| What you want to customize | Design and interface contracts | Start here |
+| --- | --- | --- |
+| **Default agent (L0)** · main loop, tool set or context strategy | [Modules and source entry points](docs/modules.en.md#configuration-and-extension-points-by-module) | [Main loop](loop/loop.py) |
+| **Skills and MCP tools** · write a Markdown method or connect a callable tool | [APIs and minimal examples](docs/protocols.en.md) | [Connect a tool](docs/develop-a-tool.en.md) · [Notes plugin](examples/plugin-catalog/studio-v1/) |
+| **Workroom and plugin pages** · extend the editor or add a standalone workbench page | [Workrooms and chat](docs/modules.en.md#workrooms-and-chat) · [Plugin page schema](docs/contracts/plugin-data-page-v1.schema.json) | [Example page](examples/plugin-catalog/studio-v1/data-pages/overview.json) |
+| **Memory** · choose where memory is stored and what it covers | [Customizing memory](docs/modules.en.md#memory-settings-and-providers) | [Chat notes](examples/memory-notes/README.en.md) |
+| **Child agents** · delegate long, independent work with the parent's model | [Worker plugin contract](docs/worker-plugin-contract.en.md) | [Official reference plugins](docs/official-worker-examples.en.md) |
+| **Secondary / task cores** · assign a dedicated model for vision, the atlas or other specialist work | [Task-core model selection](docs/adr/0004-task-cores-use-user-selected-models.en.md) | [Vision core preset](examples/worker-vision/README.en.md) |
+
+---
+
+## License and acknowledgements
+
+- The release source in this repository is licensed under the **[Modot Source-Available License 1.0](LICENSE)**. Personal use and internal use within organizations, including businesses, are free. Selling Modot, charging for access to its functionality, or including it in a paid product requires written permission. Earlier MIT grants remain in force. [Chinese translation](LICENSE.zh-CN.md) · [Previous MIT notice](docs/licenses/previous-modot-mit.txt)
+- The bundled offline fonts (Noto Sans SC Variable and Inter Variable, SIL OFL 1.1), vendor vector icons (`@lobehub/icons-static-svg`) and other open-source components are listed in the **[third-party notices](desktop/THIRD_PARTY.md)**.
