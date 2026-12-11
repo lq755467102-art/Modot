@@ -4,6 +4,8 @@
 
 # Modot
 
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+
 **把对话、代码工作间与 4D 架构图谱装进同一个桌面工作台。**
 
 *源码公开、本地优先、不绑定厂商的 AI 工程 Agent —— 看得清模型改了什么、花了哪些上下文，也随时能插手接管。*
@@ -23,7 +25,7 @@
   <a href="#架构与二次开发">架构与扩展</a>
 </p>
 
-[下载 Windows x64 预览版 .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35) · [English](README.en.md)
+[下载 Windows x64 预览版 .35](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/Modot-Preview-0.2.0-preview.35-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v0.2.0-preview.35/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.35)
 
 <br />
 
