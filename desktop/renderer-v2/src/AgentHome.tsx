@@ -12,8 +12,8 @@ import { RetainedDialog } from "./RetainedDialog";
 import { Dialog } from "./Dialog";
 import { LegacyContextButton } from "./LegacyRunStatus";
 import { ComposerModel, modelInputCeiling, useComposerModel } from "./ComposerModel";
-import {callResult,groupToolActivity,timelineToolCall} from "./toolActivityGroups";
-import { parentEvent, pendingQuestion, projectConversation, recordedNativeRuns, roleLabel } from "./conversationProjection";
+import { parentEvent, pendingQuestion, recordedNativeRuns } from "./conversationProjection";
+import { TurnProgressNav } from "./TurnProgressNav";
 import { CodeReviewDrawer } from "./CodeReviewDrawer";
 import { RunningChanges, useRunChanges } from "./RunChanges";
 import { BackgroundTasksDock } from "./BackgroundTasksDock";
@@ -123,7 +123,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const { route: setupRoute, routeRef: setupRouteRef, inputOwner, setup } = destination;
   const composerDrafts = useComposerDrafts(inputOwner);
   const { drafts, draft, setDrafts, appendSavedDraft, busy, isSubmitting, setBusy,
-    pendingMessage, presentMessage, settleMessage } = composerDrafts;
+    pendingMessage, presentMessage, settleMessage, failedSendDrafts, restoreFailedSendDraft, openFailedSendDraft } = composerDrafts;
   const { sendComposerMessage, sendExistingReply } = useComposerRequests();
   const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>(() => {
     const saved = loadJSON<string>("composer-running-send-mode", "steer");
@@ -481,7 +481,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }, [nativeEnd?.run_id, thread?.runtime?.active, conversations.refetch]);
   const lastVisible = visibleHistory?.events.at(-1);
   const scroll = useConversationScroll(messageElement, selected,
-    `${visibleHistory?.generation}:${lastVisible?.sourceOffset}:${lastVisible?.seq}:${pendingMessage?.id??""}`, settingsVisible, historyBefore === 0);
+    `${visibleHistory?.generation}:${lastVisible?.sourceOffset}:${lastVisible?.seq}:${pendingMessage?.id??""}:${thread?.runtime?.run_id??""}:${thread?.runtime?.active?1:0}`, settingsVisible, historyBefore === 0);
   const historyNavigation = useConversationHistoryNavigation(selected, messageElement, historyState, scroll, setError);
   const { scheduleRequest, scheduledPlan, openScheduledPage, closeScheduledPage, openScheduledConversation } =
     useConversationScheduling(thread?.scheduledPlanId, conversationVisible, {
@@ -568,6 +568,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const id = selected, text = replyText;
     const githubPage = conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
     let outgoing: ReturnType<typeof presentMessage> | undefined;
+    let clearedDraft = false;
     setBusy(true,id);
     setError('',id);
     try {
@@ -582,6 +583,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       const attachmentList = queryClient.getQueryData<typeof attachments.data>(["attachments", id]);
       outgoing = presentMessage(id, text, attachmentsForSend.flatMap(attachmentId =>
         attachmentList?.attachments.find(item => item.id === attachmentId && item.permission === "read") ?? []));
+      // 确认发送瞬间清空输入框，让内容顺滑「离开输入框」；若发送失败会在 catch 里无损恢复原文。
+      if (replyText === draft && text) {
+        clearedDraft = true;
+        setDrafts((old) => (old[id] === text ? { ...old, [id]: "" } : old));
+      }
       historyNavigation.toLatest();
       const runId = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision,
@@ -591,13 +597,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       settleMessage(id, outgoing.id, runId);
       setWebSources(old => old[id] ? {...old,[id]:old[id].map(item =>
         text.includes("地址：" + item.url + "\n") ? {...item,sent:true} : item)} : old);
-      // 成功发送只清空原文，等待期间已被用户改写的草稿继续保留。
-      setDrafts((old) => ({ ...old, [id]: old[id] === text ? "" : old[id] }));
+      // 若之前未乐观清空，成功发送后只清空原文，等待期间已被用户改写的草稿继续保留。
+      if (!clearedDraft) {
+        setDrafts((old) => ({ ...old, [id]: old[id] === text ? "" : old[id] }));
+      }
       if(attachmentsForSend.length)discardAttachmentSelection(id,attachmentsForSend);
-      await conversations.refetch();
-      await history.refetch();
+      await Promise.all([conversations.refetch(), history.refetch()]);
     } catch (e) {
       if (outgoing) settleMessage(id,outgoing.id);
+      if (clearedDraft && outgoing) restoreFailedSendDraft(id, outgoing.id, text);
       fail(e,id);await conversations.refetch();
     } finally {
       setBusy(false,id);
@@ -802,40 +810,35 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         onOpenChange={next=>setDockedProjectPanel(next?"work":"")}/>}
   </> : null;
   // 进度入口可定位时间线和工具原动作。
-  const progress=(close:()=>void)=><><StageProgress conversationId={selected} onInspect={(run,gap)=>{
-    close();
-    inspectEvidence(null,run,"",gap);
-  }}/>
-    <nav aria-label="对话进度定位">{groupToolActivity(projectConversation(visibleHistory?.events||[]),timelineToolCall).map(group=>{
-      const first = group.items[0];
-      if(first.kind!=="activity") return null;
-      // 展开目标动作所在分组，再滚动到原记录对应的行。
-      const jump = (id:string) => {
-        const owner=selected;
-        const reveal = () => {
-          if(selectionRef.current!==owner)return;
-          const target=messageElement.current?.querySelector<HTMLElement>('[data-conversation-item-id="'+CSS.escape(id)+'"]');
-          if(!target)return;
-          const group=target.closest<HTMLDetailsElement>("details.tool-activity-group:not([open]),details.conversation-process:not([open])");
-          if(!group){target.scrollIntoView({block:"center"});return;}
-          group.querySelector<HTMLElement>(":scope > summary")?.click();
-          requestAnimationFrame(()=>{
-            if(group.open)reveal();
-          });
-        };
-        reveal();
+  const progress=(close:()=>void)=>{
+    const jump = (id:string) => {
+      const owner=selected;
+      const reveal = () => {
+        if(selectionRef.current!==owner)return;
+        const target=messageElement.current?.querySelector<HTMLElement>('[data-conversation-item-id="'+CSS.escape(id)+'"]');
+        if(!target)return;
+        const group=target.closest<HTMLDetailsElement>("details.tool-activity-group:not([open]),details.conversation-process:not([open])");
+        if(!group){target.scrollIntoView({block:"center"});return;}
+        group.querySelector<HTMLElement>(":scope > summary")?.click();
+        requestAnimationFrame(()=>{
+          if(group.open)reveal();
+        });
       };
-      if(group.items.length===1) return <button className="node" key={first.id} onClick={()=>jump(first.id)}>{first.text}</button>;
-      return <details className="progress-tool-group" data-tool-group={first.event.tool} key={first.id}>
-        <summary>{roleLabel(first.role)} · {group.label} ×{group.items.length} · {callResult(first.event.state)}</summary>
-        {group.items.map((item,index)=><button className="node" key={item.id} onClick={()=>{
-          jump(item.id);
-          inspectEvidence(item.event.action_id!, item.event.run_id ?? "");
-        }}>
-          第 {index+1} 次{item.event.t ? " · "+item.event.t : ""}
-        </button>)}
-      </details>;
-    })}</nav></>;
+      reveal();
+    };
+    return <>
+      <StageProgress conversationId={selected} onInspect={(run,gap)=>{
+        close();
+        inspectEvidence(null,run,"",gap);
+      }}/>
+      <TurnProgressNav
+        events={visibleHistory?.events || []}
+        onJump={jump}
+        onInspectEvidence={(actionId, runId) => inspectEvidence(actionId, runId)}
+        onClose={close}
+      />
+    </>;
+  };
   const availableScope = currentScope.error ? undefined : currentScope.data;
   const activeProject = projects.data?.projects.find(item => item.id === (availableScope?.projectId ?? thread?.projectId));
   const primaryProjectFolderId = activeProject?.folderResourceId;
@@ -1046,8 +1049,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     pending={approvals.isFetching} disabled={!!(thread?.archived || thread?.readonlyEvidence || (!selected && (busy || setup.attempt)))}
     onChange={changePolicy} onToggleSandboxDraft={toggleSandboxDraft} onRetry={()=>void approvals.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
   const recoveredDrafts = Object.entries(drafts).filter(([key])=>key.startsWith("local-draft:"));
-  const recoverDrafts = recoveredDrafts.length > 0 && <details className="composer-recovered">
-    <summary>未建档的本机草稿 · {recoveredDrafts.length}</summary>
+  const recoverDrafts = recoveredDrafts.length + failedSendDrafts.length > 0 && <details className="composer-recovered">
+    <summary>{failedSendDrafts.length ? t("可恢复的草稿 · {n}", { n: recoveredDrafts.length + failedSendDrafts.length }) : <>未建档的本机草稿 · {recoveredDrafts.length}</>}</summary>
+    {failedSendDrafts.map(([key, text]) => <div key={key}><pre>{text}</pre><button type="button"
+      disabled={!!thread?.archived || !!thread?.subtaskOf}
+      onClick={() => openFailedSendDraft(inputOwner, key)}>{t("换到输入框")}</button></div>)}
     {recoveredDrafts.map(([key,text])=><div key={key}><pre>{text}</pre><button type="button" disabled={!!thread?.archived||!!thread?.subtaskOf}
       onClick={()=>setDrafts(old=>{const next={...old,[inputOwner]:[old[inputOwner],old[key]].filter(Boolean).join("\n\n")};delete next[key];return next;})}>加入当前草稿</button></div>)}
   </details>;
@@ -1227,6 +1233,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               importRecovery={importRecovery}
               active={!historyBefore&&!!thread?.runtime?.active&&!nativeEnd} runId={historyBefore?undefined:thread?.runtime?.run_id}
               runStatus={historyBefore?undefined:thread?.runtime?.state}
+              awaitingApproval={!!pendingApproval}
+              awaitingQuestion={!!question}
+              submitting={busy}
               pendingMessage={conversationVisible && !historyBefore ? pendingMessage : undefined}
               showFollowups={conversationVisible && !historyBefore}
               onMessageSettled={settleMessage}

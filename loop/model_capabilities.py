@@ -23,6 +23,28 @@ _DISCOVERY_FAMILIES = frozenset((
 ))
 
 
+_GEMINI_STANDARD_EFFORTS = ("low", "medium", "high")
+# Use the documented model IDs when the native catalog only reports thinking=true.
+# https://aistudio.google.com/docs/openai#thinking
+# https://aistudio.google.com/docs/thinking#thinking-levels
+_GEMINI_EFFORTS_BY_MODEL = {
+    "gemini-2.5-flash": ("none", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-2.5-flash-lite": ("none", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-2.5-pro": _GEMINI_STANDARD_EFFORTS,
+    "gemini-3-flash-preview": ("minimal", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-3-pro-preview": ("low", "high"),
+    "gemini-3.1-flash-lite": ("minimal", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-3.1-pro-preview": _GEMINI_STANDARD_EFFORTS,
+    "gemini-3.5-flash-lite": ("minimal", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-3.6-flash": ("minimal", *_GEMINI_STANDARD_EFFORTS),
+    "gemini-3.8-flash": _GEMINI_STANDARD_EFFORTS,
+    "gemini-4-argon": _GEMINI_STANDARD_EFFORTS,
+    "gemini-4-carbon": _GEMINI_STANDARD_EFFORTS,
+    "gemini-4-hydrogen": (*_GEMINI_STANDARD_EFFORTS, "xhigh"),
+    "gemini-4-neon": (*_GEMINI_STANDARD_EFFORTS, "xhigh"),
+}
+
+
 def family(base_url):
     source = model_source(base_url) or {}
     kind = source.get("id")
@@ -83,6 +105,26 @@ def public(value):
     return {"source": "endpoint", **caps} if caps else {}
 
 
+def _gemini_reasoning(item):
+    """结合 Gemini 原生目录的 thinking 标记，推导出兼容接口支持的思考档。"""
+    effort = item.get("effort")
+    if isinstance(effort, dict):
+        explicit = _reasoning(effort.get("supported_levels"), effort.get("default_level"))
+        if explicit:
+            return explicit
+    caps = item.get("capabilities")
+    if isinstance(caps, dict):
+        explicit = _reasoning(caps.get("reasoning_effort"), caps.get("default_reasoning_effort"))
+        if explicit:
+            return explicit
+    if item.get("thinking") is not True:
+        return {}
+    raw_name = str(item.get("name") or item.get("id") or "").strip()
+    slug = raw_name[7:] if raw_name.startswith("models/") else raw_name
+    efforts = _GEMINI_EFFORTS_BY_MODEL.get(slug)
+    return {"reasoningEfforts": list(efforts)} if efforts else {}
+
+
 def from_model(kind, item):
     """Each total, input and output limit retains its endpoint-defined semantics."""
     if kind not in _DISCOVERY_FAMILIES or not isinstance(item, dict):
@@ -104,6 +146,21 @@ def from_model(kind, item):
         context = _pick_int(item, "context_length", "context_window")
         max_input = _pick_int(item, "max_input_tokens", "max_prompt_length")
         max_output = _pick_int(item, "max_output_tokens", "max_completion_tokens")
+    elif kind == "gemini":
+        reasoning = _gemini_reasoning(item)
+        nested = item.get("limits") if isinstance(item.get("limits"), dict) else {}
+        context = (
+            _pick_int(item, "context_window", "context_length", "max_context_length", "max_context_tokens")
+            or _pick_int(nested, "context_window", "context_length", "context")
+        )
+        max_input = (
+            _pick_int(item, "inputTokenLimit", "input_token_limit", "max_input_tokens", "max_prompt_tokens")
+            or _pick_int(nested, "max_input_tokens", "input")
+        )
+        max_output = (
+            _pick_int(item, "outputTokenLimit", "output_token_limit", "max_output_tokens", "max_completion_tokens")
+            or _pick_int(nested, "max_output_tokens", "output")
+        )
     else:
         reasoning = {}
         top = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}

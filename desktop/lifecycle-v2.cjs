@@ -15,6 +15,7 @@ module.exports = function lifecycle({
   getWindow,
   isQuitting,
   quit,
+  onBackgroundChange,
 }) {
   const preference = path.join(app.getPath("userData"), "window-close.json");
   const languageFile = path.join(app.getPath("userData"), "display-language.json");
@@ -152,6 +153,7 @@ module.exports = function lifecycle({
   // 托盘点击时恢复原窗口，保留已有的会话与工作间状态。
   function show() {
     inBackground = false;
+    onBackgroundChange?.(false);
     const w = getWindow();
     if (w && !w.isDestroyed()) {
       if (w.isMinimized()) w.restore();
@@ -166,6 +168,7 @@ module.exports = function lifecycle({
     ensureTray({ sync: false });
     syncTray({ force: true });
     getWindow()?.hide();
+    onBackgroundChange?.(true);
   }
   return {
     displayLanguage,

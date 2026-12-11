@@ -1,6 +1,6 @@
 appId: org.modot.preview.desktop
 productName: Modot Preview
-artifactName: Modot-Preview-${version}-${arch}-Setup.${ext}
+artifactName: Modot-${version}-${arch}-Setup.${ext}
 electronDist: node_modules/electron/dist
 asar: true
 # build-release.cjs supplies fresh app/output directories. No broad repo glob.

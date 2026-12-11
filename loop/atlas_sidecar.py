@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Condition, Event, Thread
 import time
 
-from . import atlas_annotations, baseline, index, leaks, models, native_atlas, native_atlas_preview, workbench as W
+from . import atlas_annotations, baseline, index, leaks, models, native_atlas, native_atlas_preview, win_efficiency, workbench as W
 from .evidence_redaction import redact
 from .provider import Interrupted, Msg, OpenAICompatProvider, ProviderError, assistant_tool_calls
 from .tools import Registry, Tool
@@ -224,6 +224,8 @@ def _provider_error_message(failure):
 
 # slot 隔离一个会话所选检出的任务。新请求可取代旧任务，只有当前仍有效的任务才能更新终态。
 def _work(slot):
+    # 图谱副核心后台线程主动运行在 Win11 线程级 EcoQoS 下，不与主核心或前台界面争抢性能核。
+    win_efficiency.set_current_thread_eco(True)
     while True:
         with _CONDITION:
             while slot.waiting:

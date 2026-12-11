@@ -199,6 +199,14 @@ class Observation:
         self.persist()
 
     @_quiet
+    def sent(self):
+        if self.closed or self.row.get('purpose') != 'dialogue':
+            return
+        self.session.emit('model_request_sent', run_id=self.row['runId'], role=self.row['role'],
+                          snapshot_id=self.row['snapshot_id'],
+                          modelName=_sanitize(self.row.get('modelName', ''), self.key))
+
+    @_quiet
     def json_bytes(self, count, malformed=False):
         if not self.closed:
             self.row['receivedBytes'] = count

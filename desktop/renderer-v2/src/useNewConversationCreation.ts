@@ -7,7 +7,7 @@ import { executorBody } from "./executorEntry";
 import { useUiLanguage } from "./UiLanguage";
 import type { Conversation, ConversationScope, ExecutionConfig, ExecutionView } from "./generated";
 import type { CreationAttempt, SetupDraft } from "./NewConversationSetup";
-import type { useComposerDrafts } from "./useComposerDrafts";
+import { moveFailedSendDrafts, type useComposerDrafts } from "./useComposerDrafts";
 import type { useComposerRequests } from "./useComposerRequests";
 
 const threadsPath = "/api/v2/conversations/threads";
@@ -69,7 +69,7 @@ type CreationOptions = {
   selectionRef: RefObject<string>;
   destination: ReturnType<typeof useNewConversationSetup>;
   composer: Pick<ReturnType<typeof useComposerDrafts>,
-    "isSubmitting" | "movePendingMessage" | "persistDrafts" | "presentMessage" | "readDraft" |
+    "isSubmitting" | "movePendingMessage" | "persistDrafts" | "presentMessage" | "readDraft" | "restoreFailedSendDraft" |
     "setBusy" | "setDrafts" | "settleMessage">;
   currentScope: Pick<UseQueryResult<ConversationScope>, "data" | "error" | "refetch">;
   defaultExecution: ExecutionConfig;
@@ -100,7 +100,7 @@ export function useNewConversationCreation({
   const worktreeStore = useRef(worktreeChoices);
   const chosenWorktree = worktreeChoices[selected];
   const worktreePending = chosenWorktree && (currentScope.error || !hasSelectedWorktree(currentScope.data, chosenWorktree));
-  const { isSubmitting, movePendingMessage, persistDrafts, presentMessage, readDraft, setBusy, setDrafts, settleMessage } = composer;
+  const { isSubmitting, movePendingMessage, persistDrafts, presentMessage, readDraft, restoreFailedSendDraft, setBusy, setDrafts, settleMessage } = composer;
   useEffect(() => {
     if (chosenWorktree && !worktreePending) rememberWorktree(selected);
   }, [selected, chosenWorktree, worktreePending]);
@@ -138,6 +138,13 @@ export function useNewConversationCreation({
     setBusy(true, owner);
     setError("", owner);
     if (!requested.attempt) destination.save(owner, { ...requested, attempt });
+    // 首条消息确认发送瞬间同步清空首页输入框，避免一边飞出气泡一边残留重复文本；任一建档或附件环节失败时再无损恢复。
+    if (outgoing && attempt.firstMessage && firstText === attempt.firstMessage) {
+      setDrafts(old => (old[owner] === firstText ? { ...old, [owner]: "" } : old));
+    }
+    const restoreFirstDraft = (targetOwner: string) => {
+      if (attempt.firstMessage) restoreFailedSendDraft(targetOwner, attempt.id, attempt.firstMessage);
+    };
     let created: Conversation | undefined;
     try {
       const record = await api<Conversation>(threadsPath, attempt.body, false, attempt.id);
@@ -169,6 +176,7 @@ export function useNewConversationCreation({
         const text = [...new Set([old[record.id], old[owner]].filter(Boolean))].join("\n\n");
         const drafts = { ...old, [record.id]: text };
         delete drafts[owner];
+        moveFailedSendDrafts(drafts, owner, record.id);
         return drafts;
       });
       persistDrafts();
@@ -206,19 +214,26 @@ export function useNewConversationCreation({
           );
           settleMessage(record.id, outgoing.id, result.runId);
           discardAttachmentSelection(record.id, uploadedAttachmentIds);
-          setDrafts(old => old[record.id] === attempt.firstMessage ? { ...old, [record.id]: "" } : old);
-          persistDrafts();
         } catch (failure) {
           settleMessage(record.id, outgoing.id);
+          restoreFirstDraft(record.id);
           fail(failure, record.id);
         }
-      } else if (outgoing) settleMessage(record.id, outgoing.id);
+      } else if (outgoing) {
+        settleMessage(record.id, outgoing.id);
+        restoreFirstDraft(record.id);
+      }
       void refreshConversations();
     } catch (failure) {
       if (outgoing) settleMessage(pendingOwner, outgoing.id);
       const receiptStorageUnavailable = requested.attempt && failure instanceof APIError && failure.code.startsWith("receipt_");
-      if (!creationMayHaveCompleted(failure) && !receiptStorageUnavailable)
+      if (!creationMayHaveCompleted(failure) && !receiptStorageUnavailable) {
         destination.save(owner, { ...requested, attempt: undefined });
+        restoreFirstDraft(pendingOwner);
+      } else if (created || !readDraft(owner)) {
+        // An unconfirmed creation still owns its original text in the persisted attempt.
+        restoreFirstDraft(pendingOwner);
+      }
       fail(failure, owner);
     } finally {
       creatingChat.current = false;

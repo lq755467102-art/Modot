@@ -418,7 +418,7 @@ def capture(provider, body, *, request_parameters=None):
                 state="prepared",
                 notice="实际请求构建快照，不保证网络送达或模型理解；摘要/截断后的正文哈希按实际请求记录",
                 model=dict(
-                    name=str(getattr(provider, "model", ""))[:256],
+                    name=str(body.get("model") or getattr(provider, "model", ""))[:256],
                     endpoint=endpoint,
                     source=str(getattr(provider, "model_source", "unknown"))[:64],
                 ),
@@ -480,10 +480,12 @@ def capture(provider, body, *, request_parameters=None):
             "context_request",
             snapshot_id=ident,
             role=role,
+            purpose=row["purpose"],
             model=row["model"],
             requestVersion=row["requestVersion"],
         )
         return dict(snapshot_id=ident, runId=run, role=role, purpose=row['purpose'],
+                    modelName=row["model"]["name"],
                     requestVersion=row['requestVersion'],
                     requestEventSeq=event.get('seq') if isinstance(event,dict) else None)
 

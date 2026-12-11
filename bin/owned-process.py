@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from loop.process_family import Family
 from loop import runtime as RT
-from loop import core_runtime
+from loop import core_runtime, win_efficiency
 from loop.filelock import atomic_json
 
 
@@ -185,6 +185,9 @@ def controller(config, server=False):
         process.stdin.write(b"G")
         process.stdin.flush()
         process.stdin.close()
+        if server:
+            # 守护控制器本身只阻塞等待退出/管道指令，放行后端后切入 Win11 效率模式省电且不影响后端性能。
+            win_efficiency.set_process_eco(True)
         while process.poll() is None:
             if stopped.wait(0.05):
                 break

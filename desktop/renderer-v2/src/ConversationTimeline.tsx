@@ -25,6 +25,7 @@ import {MessageAttachments} from "./ComposerInputs";
 import {QueuedFollowups} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
+import {AgentWaitingPresence, deriveWaitingState} from "./AgentWaitingPresence";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
 function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
@@ -281,6 +282,25 @@ function processDuration(start: EventRow | undefined, end: EventRow | undefined,
   return [hours && t("{n} 小时",{n:hours}), minutes && t("{n} 分",{n:minutes}), t("{n} 秒",{n:seconds%60})].filter(Boolean).join(" ");
 }
 
+const SEND_MOTION_MS = 280;
+const SEND_MOTION_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+
+/** 让刚发出的用户气泡从输入区顺滑浮入正文流；若在途中从暂态切到正式事件，按已过时间无缝接续不卡顿。 */
+function animateUserBubbleLiftoff(node: HTMLElement | null, submittedAt: number | undefined, reducedMotion: boolean) {
+  if (reducedMotion || !node || typeof submittedAt !== "number") return;
+  const elapsed = Math.max(0, Date.now() - submittedAt);
+  if (elapsed >= SEND_MOTION_MS) return;
+  const animation = node.animate(
+    [
+      { transform: "translate3d(0, 18px, 0) scale(0.975)", opacity: 0 },
+      { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
+    ],
+    { duration: SEND_MOTION_MS, easing: SEND_MOTION_EASE },
+  );
+  animation.currentTime = elapsed;
+  return () => animation.cancel();
+}
+
 export type PendingUserMessage = {
   id: string;
   text: string;
@@ -293,16 +313,10 @@ export function PendingMessageBubble({message,conversationId}: {message:PendingU
   const {t} = useUiLanguage();
   const {reducedMotion} = useApplicationSettings();
   const body = useRef<HTMLDivElement>(null);
-  useLayoutEffect(()=>{
-    const elapsed = Math.max(0,Date.now()-message.submittedAt);
-    if (reducedMotion || !body.current || elapsed>=220) return;
-    const animation = body.current.animate([
-      {transform:"translateY(10px)",opacity:0.65},
-      {transform:"translateY(0)",opacity:1},
-    ],{duration:220,easing:"cubic-bezier(.2,.75,.32,1)"});
-    animation.currentTime = elapsed;
-    return ()=>animation.cancel();
-  },[message.id,message.submittedAt,reducedMotion]);
+  useLayoutEffect(
+    () => animateUserBubbleLiftoff(body.current, message.submittedAt, reducedMotion),
+    [message.id, message.submittedAt, reducedMotion],
+  );
   return <article className="conversation-item message" data-role="user" data-pending-message>
     <div className="msg user">
       <span className="sr-only">{t("正在发送消息")}</span>
@@ -315,7 +329,36 @@ export function PendingMessageBubble({message,conversationId}: {message:PendingU
   </article>;
 }
 
-export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onForkAt, forkBusy, active,runId,runStatus,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
+/** 正式落盘的用户消息体：若承接自刚发出的暂态气泡且动效仍在途中，按剩余时间无缝续播，避免中途硬切。 */
+function UserMessageBody({
+  text,
+  conversationId,
+  attachments,
+  handoffSubmittedAt,
+  reducedMotion,
+}: {
+  text: string;
+  conversationId?: string;
+  attachments?: readonly MessageAttachment[];
+  handoffSubmittedAt?: number;
+  reducedMotion: boolean;
+}) {
+  const body = useRef<HTMLDivElement>(null);
+  useLayoutEffect(
+    () => animateUserBubbleLiftoff(body.current, handoffSubmittedAt, reducedMotion),
+    [handoffSubmittedAt, reducedMotion],
+  );
+  return (
+    <div className="body md" ref={body}>
+      {conversationId && !!attachments?.length && (
+        <MessageAttachments conversationId={conversationId} items={attachments} />
+      )}
+      <Message text={text} />
+    </div>
+  );
+}
+
+export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
   events: EventRow[];
   nativeRuns: ReadonlySet<string>;
   importRecovery?: {runId: string; actionId: string; panel: ReactNode};
@@ -326,6 +369,9 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   active?: boolean;
   runId?: string;
   runStatus?: string;
+  awaitingApproval?: boolean;
+  awaitingQuestion?: boolean;
+  submitting?: boolean;
   conversationId?:string;
   onReview?:(location:ReviewLocation)=>void;
   onSummary?:(role:string|undefined,runId?:string)=>void;
@@ -424,6 +470,30 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   const visible = items.filter((item, index) => bodyLimits.get(item.id) !== 0 &&
     (barrier < 0 || item.event.act === "video_generation_result" || isNative(item) || index <= visibleThrough));
   const lastActiveRun=useRef<string>(undefined);
+  // 记住最近一次刚提交的暂态消息，用于：①正式气泡接续未播完的入场动效；②等待计时器在切到 runId 时不归零。
+  const recentSubmission = useRef<{ id: string; text: string; runId?: string; submittedAt: number } | null>(null);
+  const runWaitAnchors = useRef(new Map<string, number>());
+  if (pendingMessage) {
+    recentSubmission.current = {
+      id: pendingMessage.id,
+      text: pendingMessage.text,
+      runId: pendingMessage.runId,
+      submittedAt: pendingMessage.submittedAt,
+    };
+    if (pendingMessage.runId && !runWaitAnchors.current.has(pendingMessage.runId)) {
+      runWaitAnchors.current.set(pendingMessage.runId, pendingMessage.submittedAt);
+    }
+  }
+  if (runId && recentSubmission.current) {
+    if (
+      recentSubmission.current.runId === runId ||
+      (!recentSubmission.current.runId && Date.now() - recentSubmission.current.submittedAt < 10_000)
+    ) {
+      if (!runWaitAnchors.current.has(runId)) {
+        runWaitAnchors.current.set(runId, recentSubmission.current.submittedAt);
+      }
+    }
+  }
   useLayoutEffect(()=>{
     if(active&&runId)lastActiveRun.current=runId;
   },[active,runId]);
@@ -563,10 +633,24 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
         </>}
       </CallDetails> : <>
         {item.role==='user'?<div className="msg user">
-          <span className="sr-only">{label}</span><div className="body md">
-            {conversationId&&!!e.attachments?.length&&<MessageAttachments conversationId={conversationId} items={e.attachments}/>}
-            <Message text={item.text}/>
-            </div>
+          <span className="sr-only">{label}</span>
+          <UserMessageBody
+            text={item.text}
+            conversationId={conversationId}
+            attachments={e.attachments}
+            reducedMotion={reducedMotion}
+            handoffSubmittedAt={
+              recentSubmission.current &&
+              parentEvent(e) &&
+              (recentSubmission.current.runId
+                ? e.run_id === recentSubmission.current.runId
+                : item.text === recentSubmission.current.text &&
+                  typeof e.at === "number" &&
+                  e.at * 1000 >= recentSubmission.current.submittedAt - 5000)
+                ? recentSubmission.current.submittedAt
+                : undefined
+            }
+          />
         </div>:
           <div className="turn" data-role={item.role}><div className="msg agent">
             {item.role==='executor' ? <span className="sr-only">Agent</span> :
@@ -776,11 +860,29 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
     </div>;
   }
+  const recentPendingRun =
+    !!submitting &&
+    !!recentSubmission.current?.runId &&
+    !outcomes.has(recentSubmission.current.runId);
+  const waitingState = deriveWaitingState({
+    events,
+    items: visible,
+    active,
+    runId,
+    runStatus,
+    hasOutcome: !!runId && outcomes.has(runId),
+    awaitingApproval,
+    awaitingQuestion,
+    pendingSubmittedAt: pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
+    pendingActive: (!!pendingMessage && !settled) || recentPendingRun,
+    anchorStartedAt: (runId ? runWaitAnchors.current.get(runId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
+  });
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
     <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline">
     {segments.map(renderSegment)}
     {showFollowups && conversationId && <QueuedFollowups key={conversationId} owner={conversationId} items={visible}/>}
     {pendingMessage && !published && !settled &&
       <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId}/>}
+    {waitingState && <AgentWaitingPresence {...waitingState}/>}
   </div></MessageArtifacts></AnswerCitations>;
 }

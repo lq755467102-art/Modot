@@ -547,11 +547,11 @@
   background: var(--bg-sidebar);
 }
 
-/* ── Toast ────────────────────────────────────────────────────────────────── */
+/* ── Toast（改放顶栏下方右上角，永不遮挡底部输入栏和发送按钮） ───────────── */
 .ui-toast-stack {
   position: fixed;
+  top: calc(max(34px, env(titlebar-area-height, 34px)) + 52px);
   right: var(--space-4);
-  bottom: var(--space-4);
   z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
@@ -577,7 +577,7 @@
 @keyframes ui-toast-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.97);
+    transform: translateY(-8px) scale(0.97);
   }
   to {
     opacity: 1;

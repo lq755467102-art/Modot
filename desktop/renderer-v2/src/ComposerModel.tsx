@@ -66,30 +66,31 @@ export function modelInputCeiling(capabilities?: ModelCapabilities): number | un
 
 export function useComposerModel() {
   const { t } = useUiLanguage();
-  const { toast } = useToast();
   const models = useQuery({ queryKey: ["models"], queryFn: () => api<ModelConfiguration>("/api/models") });
   const [pending, setPending] = useState<ModelAction>();
   const [error, setError] = useState<{ action: ModelAction; message: string }>();
+  const [probeNotice, setProbeNotice] = useState<{ profileId: string; message: string }>();
   const inFlight = useRef(false);
   const data = models.data;
   const canSelect = !!data?.revision && !models.error && !data.error &&
     !models.isFetching && !pending && error?.action !== "select";
 
-  async function update(
+  async function update<T = Record<string, unknown>>(
     action: { act: ModelAction; id: string; role?: "main"; reasoningEffort?: string },
     failure: string,
-  ) {
-    if (!canSelect || !data || inFlight.current) return false;
+  ): Promise<{ ok: true; body: T } | { ok: false }> {
+    if (!canSelect || !data || inFlight.current) return { ok: false };
     inFlight.current = true;
     setError(undefined);
+    if (action.act === "select" || action.act === "capabilities") setProbeNotice(undefined);
     setPending(action.act);
     try {
-      await api("/api/models", { ...action, expectedRevision: data.revision });
+      const body = await api<T>("/api/models", { ...action, expectedRevision: data.revision });
       await models.refetch({ throwOnError: true });
-      return true;
+      return { ok: true, body };
     } catch (cause) {
       setError({ action: action.act, message: cause instanceof Error ? cause.message : failure });
-      return false;
+      return { ok: false };
     } finally {
       inFlight.current = false;
       setPending(undefined);
@@ -97,23 +98,35 @@ export function useComposerModel() {
   }
 
   async function choose(id: string) {
-    const picked = data?.profiles?.find(profile => profile.id === id);
-    const label = id
-      ? (picked?.name?.trim() || shortModelLabel(picked?.model) || id)
-      : t("环境配置");
-    const ok = await update({ act: "select", role: "main", id }, t("默认模型未保存，请重新读取当前配置。"));
-    if (ok) {
-      toast({ id: "model-switched", title: t("已切换默认模型"), description: label, tone: "success", durationMs: 2600 });
+    // 工具栏按钮会立即显示切换后的模型图标与名称，不再额外弹底部提示条遮挡输入区。
+    const result = await update({ act: "select", role: "main", id }, t("默认模型未保存，请重新读取当前配置。"));
+    return result.ok;
+  }
+
+  async function chooseReasoning(id: string, reasoningEffort: string) {
+    const result = await update({ act: "reasoning", id, reasoningEffort }, t("思考档未保存。"));
+    return result.ok;
+  }
+
+  async function discover(id: string) {
+    const result = await update<{ capabilities?: ModelCapabilities; capabilitiesEmpty?: boolean }>(
+      { act: "capabilities", id },
+      t("未能探测当前连接的模型能力。"),
+    );
+    if (result.ok) {
+      const caps = result.body?.capabilities;
+      const hasCaps = !!(
+        caps &&
+        (caps.totalContextTokens || caps.maxInputTokens || caps.maxOutputTokens || caps.reasoningEfforts?.length)
+      );
+      setProbeNotice({
+        profileId: id,
+        message: hasCaps
+          ? t("已更新当前模型的窗口与思考档能力。")
+          : t("端点已找到此模型，但未公开窗口上限或思考档信息。"),
+      });
     }
-    return ok;
-  }
-
-  function chooseReasoning(id: string, reasoningEffort: string) {
-    return update({ act: "reasoning", id, reasoningEffort }, t("思考档未保存。"));
-  }
-
-  function discover(id: string) {
-    return update({ act: "capabilities", id }, t("未能探测当前连接的模型能力。"));
+    return result.ok;
   }
 
   async function refresh() {
@@ -121,7 +134,7 @@ export function useComposerModel() {
     if (!result.error && !result.data?.error) setError(undefined);
   }
   const pendingMessage = pending ? t(modelPendingMessages[pending]) : "";
-  return { models, canSelect, pending, pendingMessage, error: error?.message, choose, chooseReasoning, discover, refresh };
+  return { models, canSelect, pending, pendingMessage, probeNotice, error: error?.message, choose, chooseReasoning, discover, refresh };
 }
 
 export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetSessionBudget, onSettings, onRequestDetails }: {
@@ -134,7 +147,7 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
 }) {
   const { t, locale } = useUiLanguage();
   const { toast } = useToast();
-  const { models, canSelect, pending, pendingMessage, error, choose, chooseReasoning, discover, refresh } = control;
+  const { models, canSelect, pending, pendingMessage, probeNotice, error, choose, chooseReasoning, discover, refresh } = control;
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [resettingBudget, setResettingBudget] = useState(false);
@@ -379,6 +392,9 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
                 {environmentEffort && <small>{t("思考档由环境配置覆盖。")}</small>}
                 {effective?.capabilityDiscovery && !efforts.length && (
                   <small>{capabilities ? t("端点未列出可选思考档。") : t("尚未探测模型能力。")}</small>
+                )}
+                {probeNotice && probeNotice.profileId === profileId && (
+                  <small role="status">{probeNotice.message}</small>
                 )}
               </section>
               {(effective?.capabilityDiscovery || onRequestDetails) && (
