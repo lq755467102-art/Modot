@@ -1,6 +1,6 @@
 {
   "name": "modot-public-preview",
-  "version": "0.2.0-preview.37",
+  "version": "0.2.0-preview.38",
   "private": true,
   "description": "A customizable desktop AI agent with project workrooms, replaceable memory, and specialist task cores.",
   "main": "main.js",

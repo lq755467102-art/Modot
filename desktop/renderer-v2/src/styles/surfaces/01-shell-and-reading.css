@@ -39,9 +39,10 @@
 .legacy-conversation .conversation-message-meta-row {
   display:flex;
   align-items:center;
-  justify-content:space-between;
+  justify-content:flex-start;
+  flex-wrap:wrap;
   gap:var(--space-2);
-  min-height:30px;
+  min-height:28px;
   margin-top:var(--space-1);
 }
 .legacy-conversation .conversation-message-footer {
@@ -51,35 +52,37 @@
   color:var(--fg-subtle);
   font-size:var(--text-2xs);
 }
+.legacy-conversation .conversation-message-footer .ts {
+  margin-top:0;
+  line-height:1;
+}
 .legacy-conversation .conversation-message-side {
   display:inline-flex;
   align-items:center;
   gap:2px;
-  padding:2px;
-  border:1px solid var(--border-hairline);
+  padding:0;
+  border:0;
   border-radius:var(--radius-md);
-  background:var(--bg-surface-raised);
-  box-shadow:var(--shadow-sm);
-  opacity:0;
-  pointer-events:none;
-  transform:translateY(2px);
-}
-.legacy-conversation .conversation-item:is(:hover,:focus-within) .conversation-message-side {
-  opacity:1;
+  background:transparent;
+  box-shadow:none;
+  opacity:.76;
   pointer-events:auto;
-  transform:translateY(0);
+}
+.legacy-conversation .conversation-item:is(:hover,:focus-within) .conversation-message-side,
+.legacy-conversation .conversation-message-side:is(:hover,:focus-within) {
+  opacity:1;
 }
 .legacy-conversation .conversation-message-side button {
   display:grid;
   place-items:center;
-  inline-size:26px;
-  block-size:26px;
+  inline-size:24px;
+  block-size:24px;
   margin:0;
   padding:0;
   border:0;
   border-radius:var(--radius-sm);
   background:transparent;
-  color:var(--fg-muted);
+  color:var(--fg-subtle);
   cursor:pointer;
   transition:
     background-color var(--dur-fast) var(--ease-standard),
@@ -106,7 +109,7 @@
   outline-offset:-2px;
 }
 .legacy-conversation .conversation-message-side svg { width:14px; height:14px; }
-@media(hover:none) { .legacy-conversation .conversation-message-side { opacity:1; pointer-events:auto; transform:none; } }
+@media(hover:none) { .legacy-conversation .conversation-message-side { opacity:1; } }
 .fork-origin {
   margin:var(--space-2) 0 var(--space-3);
   border:1px solid var(--border-hairline);

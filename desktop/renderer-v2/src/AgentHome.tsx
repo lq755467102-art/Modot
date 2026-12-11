@@ -354,6 +354,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (remaining.length) next[owner] = remaining;
     else delete next[owner];
     updateNewChatFiles(next);
+    dismiss("md-paste-" + id);
     return true;
   }
 
@@ -385,14 +386,14 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     return uploadedIds;
   }
 
-  function tryConvertMarkdownPaste(raw: string, range: { start: number; end: number }, targetSelected: string, originalDraft: string) {
+  function tryConvertMarkdownPaste(raw: string, range: { start: number; end: number }, targetSelected: string, originalDraft: string, html?: string) {
     const existingNames = targetSelected
       ? [
           ...(attachments.data?.attachments.map(a => a.name) ?? []),
           ...pendingUploads.map(p => p.name),
         ]
       : (newChatFiles[inputOwner] ?? []).map(entry => entry.file.name);
-    const detected = detectMarkdownPaste(raw, existingNames);
+    const detected = detectMarkdownPaste(raw, existingNames, html);
     if (!detected) return false;
     const ownerKey = targetSelected || inputOwner;
     const restore = (owner: string) => setDrafts(old => ({
@@ -1070,7 +1071,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       items={selectedAttachmentIds.flatMap(id=>attachments.data?.attachments.find(a=>a.id===id&&
         (a.permission==="read" || attachmentNeedsReselection(a)))??[])}
       pending={pendingUploads} localPreviews={localPreviews}
-      busy={busy||scopeBusy} onRemove={id=>void removeComposerAttachment(id)}
+      busy={busy||scopeBusy} onRemove={id=>{dismiss("md-paste-"+id);void removeComposerAttachment(id);}}
       onCancelPending={cancelPendingUpload}/>}
     {selected && <LocalFileChips files={newChatFiles[selected] ?? []} busy={busy}
       onRemove={id => removeNewChatFile(id, selected)}/>}
@@ -1090,8 +1091,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           }
           if(Date.now()>plainPasteUntil.current){
             const pasted=e.clipboardData.getData("text/plain");
+            const pastedHtml=e.clipboardData.getData("text/html");
             const target=e.currentTarget;
-            if(pasted&&tryConvertMarkdownPaste(pasted,{start:target.selectionStart??draft.length,end:target.selectionEnd??draft.length},selected,target.value)){
+            if(pasted&&tryConvertMarkdownPaste(pasted,{start:target.selectionStart??draft.length,end:target.selectionEnd??draft.length},selected,target.value,pastedHtml)){
               e.preventDefault();
             }
           }
@@ -1185,7 +1187,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
             attachments={<LocalFileChips files={newChatFiles[inputOwner] ?? []} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
             onFiles={files => addNewChatFiles(files)}
-            onPasteText={(pasted, range) => tryConvertMarkdownPaste(pasted, range, "", draft)}
+            onPasteText={(pasted, range, html) => tryConvertMarkdownPaste(pasted, range, "", draft, html)}
             addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={accept => {
               const input = newChatFilePick.current;
               if (!input) return;

@@ -9,7 +9,7 @@ import './image-viewer.css';
 type ZoomAnchor = { imgX: number; imgY: number; viewX: number; viewY: number };
 
 /** Reading controls consume an already-authorized image; they never fetch it. */
-export function ImageViewport({src,name,allowPopout=true}:{src:string;name:string;allowPopout?:boolean}){
+export function ImageViewport({src,name,allowPopout=true,onError}:{src:string;name:string;allowPopout?:boolean;onError?:()=>void}){
   const {t}=useUiLanguage();
   const viewport=useRef<HTMLDivElement>(null);
   const lightboxDialog=useRef<HTMLDialogElement>(null);
@@ -25,6 +25,11 @@ export function ImageViewport({src,name,allowPopout=true}:{src:string;name:strin
     // Integer client sizes can round up at browser zoom and create scrollbar loops.
     const observer=new ResizeObserver(([entry])=>measure(entry.contentRect.width,entry.contentRect.height));observer.observe(el);return()=>observer.disconnect();
   },[]);
+  useEffect(()=>{
+    setFailed(false);
+    setNatural({width:0,height:0});
+    setMode('fit');
+  },[src]);
   const ready=natural.width>0&&natural.height>0&&box.width>0&&box.height>0;
   const fit=ready?Math.min(1,box.width/natural.width,box.height/natural.height):1;
   const minimum=Math.min(.1,fit),scale=mode==='fit'?fit:Math.max(minimum,Math.min(8,manual));
@@ -117,7 +122,7 @@ export function ImageViewport({src,name,allowPopout=true}:{src:string;name:strin
       onPointerUp={event=>{endDrag();if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId);}}
       onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
       <div className="image-viewport-stage" style={{width:mode==='fit'?'100%':Math.max(box.width,width),height:mode==='fit'?'100%':Math.max(box.height,height)}}>
-        <img src={src} alt={name} draggable={false} style={ready?{width,height}:undefined} onLoad={event=>setNatural({width:event.currentTarget.naturalWidth,height:event.currentTarget.naturalHeight})} onError={()=>setFailed(true)}/>
+        <img src={src} alt={name} draggable={false} style={ready?{width,height}:undefined} onLoad={event=>{setFailed(false);setNatural({width:event.currentTarget.naturalWidth,height:event.currentTarget.naturalHeight});}} onError={()=>{setFailed(true);onError?.();}}/>
       </div>
     </div>
     {ready&&<small className="image-reader-hint">

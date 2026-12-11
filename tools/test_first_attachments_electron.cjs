@@ -59,7 +59,8 @@ async function run() {
     HARNESS_PYTHON: process.env.HARNESS_PYTHON,
     HARNESS_GIT: process.env.HARNESS_GIT,
     HARNESS_SANDBOX_PYTHON_ROOT: process.env.HARNESS_SANDBOX_PYTHON_ROOT,
-    HARNESS_ATTACHMENT_COUNT: "4",
+    HARNESS_ATTACHMENT_COUNT: "5",
+    HARNESS_ATTACHMENT_TOTAL_BYTES: "8192",
     PYTHONDONTWRITEBYTECODE: "1",
   }});
   const firstQuestion = "FIRST_ATTACHMENT_FIXTURE Compare the three selected files.";
@@ -130,6 +131,140 @@ async function run() {
     console.log("PASS first attachment failure preserves draft; retry sends all three and reuses the accepted ID");
 
     await wait(() => js("document.body.innerText.includes('Attachment fixture finished.')"));
+
+    // 1. 验证助手消息底部操作栏默认常驻显示，且紧跟在时间戳后面而非飘到最右侧。
+    const metaLayout = await wait(() => js(`(() => {
+      const row = document.querySelector(".conversation-message-meta-row");
+      const ts = row?.querySelector(".conversation-message-footer .ts");
+      const side = row?.querySelector(".conversation-message-side");
+      if (!row || !ts || !side) return null;
+      const style = getComputedStyle(side);
+      const rowRect = row.getBoundingClientRect();
+      const tsRect = ts.getBoundingClientRect();
+      const sideRect = side.getBoundingClientRect();
+      if (!tsRect.width || !sideRect.width) return null;
+      return {
+        opacity: parseFloat(style.opacity),
+        pointerEvents: style.pointerEvents,
+        gapFromTs: sideRect.left - tsRect.right,
+        rightSlack: rowRect.right - sideRect.right,
+      };
+    })()`), 10000);
+    assert.ok(metaLayout.opacity >= 0.6, "message action bar must stay visible without hover: " + JSON.stringify(metaLayout));
+    assert.equal(metaLayout.pointerEvents, "auto");
+    assert.ok(metaLayout.gapFromTs >= -2 && metaLayout.gapFromTs <= 40, "action bar must sit right after timestamp: " + JSON.stringify(metaLayout));
+    console.log("PASS message action bar stays visible right after timestamp", JSON.stringify(metaLayout));
+
+    // 2. 验证粘贴 PNG 图片在 CSP 下可正常显示胶囊缩略图，点开大图弹窗无裂图报错。
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGP8lKbJgA0wYRUdtBIAMaYBkYAubuEAAAAASUVORK5CYII=";
+    const pastedPng = await js(`(() => {
+      const composer = document.querySelector("#agent-composer");
+      const bytes = Uint8Array.from(atob(${JSON.stringify(pngBase64)}), c => c.charCodeAt(0));
+      const file = new File([bytes], "pasted-shot.png", {type: "image/png"});
+      const data = new DataTransfer();
+      data.items.add(file);
+      return !composer.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: data}));
+    })()`);
+    assert.equal(pastedPng, true);
+    const thumbLoaded = await wait(() => js(`(() => {
+      const img = document.querySelector('.legacy-composer .message-attachment[data-kind="image"]:not([data-pending="true"]) button.attachment-thumbnail img');
+      return img && img.complete && img.naturalWidth === 8 && img.naturalHeight === 8 ? img.src : null;
+    })()`), 10000);
+    assert.ok(thumbLoaded, "pasted PNG thumbnail must load without CSP block");
+    await js("document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"]:not([data-pending=\"true\"]) button.attachment-thumbnail').click()");
+    const fullLoaded = await wait(() => js(`(() => {
+      const dialog = document.querySelector('dialog.legacy-tool-dialog[open]');
+      const img = dialog?.querySelector('.image-viewport img');
+      const alert = dialog?.querySelector('[role="alert"]');
+      if (alert) return {error: alert.textContent};
+      return img && img.complete && img.naturalWidth === 8 ? {ok: true, src: img.src} : null;
+    })()`), 10000);
+    assert.equal(fullLoaded.ok, true, "pasted PNG full preview must load cleanly: " + JSON.stringify(fullLoaded));
+    await js("document.querySelector('dialog.legacy-tool-dialog[open] .tool-title-close').click()");
+    await wait(() => js("!document.querySelector('dialog.legacy-tool-dialog[open]')"));
+    await js("document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"] .attachment-remove').click()");
+    await wait(() => js("!document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"]')"));
+    console.log("PASS pasted PNG thumbnail and full preview render cleanly under CSP");
+
+    // 3. 验证复制渲染态 HTML（含标题、表格、代码块和语言标签/复制按钮）粘贴后自动还原为 GFM Markdown 并正确排版预览。
+    const copiedSource = 'message = """first  \n\n\nlast"""';
+    const richHtml = [
+      "<h1>附件与会话资料改造</h1>",
+      "<h2>1. 分支与合并方式</h2>",
+      "<table><thead><tr><th>项</th><th>值</th></tr></thead><tbody>",
+      "<tr><td>分支</td><td>gemini/preview-and-message-actions</td></tr>",
+      "<tr><td>状态</td><td>已验证</td></tr>",
+      "</tbody></table>",
+      "<div><div>powershell</div><button>复制</button><pre><code class=\"language-powershell\"># 方式一：两个分支一起合（推荐）\ngit checkout master\ngit merge --ff-only feature\n</code></pre></div>",
+      "<h2>Example</h2><pre><code class=\"language-python\">" + copiedSource + "\n</code></pre>",
+      "<ul>" + Array.from({length: 14}, (_, i) => `<li>变更说明条目 ${i + 1}</li>`).join("") + "</ul>",
+    ].join("");
+    const flattenedPlain = [
+      "附件与会话资料改造",
+      "1. 分支与合并方式 项 值 分支 gemini/preview-and-message-actions 状态 已验证",
+      "powershell",
+      "# 方式一：两个分支一起合（推荐）",
+      "git checkout master",
+      "git merge --ff-only feature",
+      "Example",
+      copiedSource,
+      ...Array.from({length: 14}, (_, i) => `变更说明条目 ${i + 1}`),
+    ].join("\n");
+    const pastedRich = await js(`(() => {
+      const composer = document.querySelector("#agent-composer");
+      const data = new DataTransfer();
+      data.setData("text/plain", ${JSON.stringify(flattenedPlain)});
+      data.setData("text/html", ${JSON.stringify(richHtml)});
+      return !composer.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: data}));
+    })()`);
+    assert.equal(pastedRich, true);
+    await wait(() => js(`Array.from(document.querySelectorAll('.legacy-composer .message-attachment:not([data-pending="true"]) .attachment-name')).some(el => el.textContent === '附件与会话资料改造.md')`), 10000);
+    await js(`Array.from(document.querySelectorAll('.legacy-composer .message-attachment:not([data-pending="true"])')).find(el => el.querySelector('.attachment-name')?.textContent === '附件与会话资料改造.md').querySelector('.attachment-meta').click()`);
+    const mdPreview = await wait(() => js(`(() => {
+      const box = document.querySelector('dialog.legacy-tool-dialog[open] .attachment-text-preview.md');
+      if (!box) return null;
+      return {
+        hasH1: !!box.querySelector('h1'),
+        tableCells: box.querySelectorAll('table th, table td').length,
+        hasCode: !!box.querySelector('pre code'),
+        leakedCopyBtn: box.textContent.includes('复制\\n'),
+      };
+    })()`), 10000);
+    assert.equal(mdPreview.hasH1, true);
+    assert.equal(mdPreview.tableCells, 6, "GFM table must render all 6 cells: " + JSON.stringify(mdPreview));
+    assert.equal(mdPreview.hasCode, true);
+    assert.equal(mdPreview.leakedCopyBtn, false);
+    await js("Array.from(document.querySelectorAll('dialog.legacy-tool-dialog[open] button')).find(button => button.textContent.trim() === '查看原文').click()");
+    const rawMarkdown = await wait(() => js("document.querySelector('dialog.legacy-tool-dialog[open] .attachment-raw-preview')?.textContent"));
+    assert.ok(!rawMarkdown.includes("\npowershell\n"), "A copied language badge belongs on the code fence");
+    assert.ok(rawMarkdown.includes("## Example\n\n```python\n" + copiedSource + "\n```"),
+      "Headings and whitespace inside copied code must survive the HTML conversion");
+    await js("document.querySelector('dialog.legacy-tool-dialog[open] .tool-title-close').click()");
+    await wait(() => js("!document.querySelector('dialog.legacy-tool-dialog[open]')"));
+    await js(`Array.from(document.querySelectorAll('.legacy-composer .message-attachment')).find(el => el.querySelector('.attachment-name')?.textContent === '附件与会话资料改造.md').querySelector('.attachment-remove').click()`);
+    await wait(() => js(`!Array.from(document.querySelectorAll('.legacy-composer .attachment-name')).some(el => el.textContent === '附件与会话资料改造.md')`));
+    console.log("PASS rich HTML clipboard converts to GFM Markdown with real table/code rendering", JSON.stringify(mdPreview));
+
+    const clipboardNames = ["Small Clipboard Direct.md", "Small Clipboard Stream.md"];
+    const clipboardDocuments = clipboardNames.map(name =>
+      "# " + name.slice(0, -3) + "\n\n" + "Markdown fixture. ".repeat(320).trimEnd());
+    for (const document of clipboardDocuments) assert.equal(await pasteText(document, 0, 0), true);
+    const clipboardItems = await wait(async () => {
+      const items = (await attachments()).filter(item => clipboardNames.includes(item.name));
+      return items.length === 2 ? items : null;
+    });
+    assert.deepEqual(clipboardItems.map(item => item.name), clipboardNames);
+    const registry = JSON.parse(fs.readFileSync(path.join(out, "data", "runs", "workbench", "registry.json"), "utf8"));
+    const stored = registry.threads[created.id].attachments;
+    assert.notEqual(stored[clipboardItems[0].id].storage, "streamed_copy", "Ordinary small paste keeps the fast path");
+    assert.equal(stored[clipboardItems[1].id].storage, "streamed_copy", "Paste over the direct byte quota uses streaming");
+    for (const [index, item] of clipboardItems.entries()) {
+      assert.equal(fs.readFileSync(path.join(stored[item.id].path, item.name), "utf8"), clipboardDocuments[index]);
+      await js("document.querySelector('.legacy-composer [data-attachment-id=\"" + item.id + "\"] .attachment-remove').click()");
+    }
+    await wait(async () => (await attachments()).length === names.length);
+    console.log("PASS a second small paste streams when the direct quota is exhausted, with both originals intact");
+
     const before = "请看旧内容结束";
     const edited = "请看后来修改的内容结束";
     const markdown = "# Restore Clipboard\n\n" + "Markdown fixture. ".repeat(300);
@@ -144,12 +279,15 @@ async function run() {
 
     const filler = await driver.request(attachmentRoute, { name: "fixture-capacity.txt", data: "VEVTVA==" });
     assert.equal(filler.status, 200);
+    const secondFiller = await driver.request(attachmentRoute, { name: "fixture-capacity-2.txt", data: "VEVTVA==" });
+    assert.equal(secondFiller.status, 200);
     const rejectedMarkdown = "# Rejected Clipboard\n\n" + "Markdown fixture. ".repeat(300);
     await driver.type(before);
     assert.equal(await pasteText(rejectedMarkdown, 2, 5), true);
     await wait(() => js(`document.querySelector("#agent-composer").value === ${JSON.stringify(before.slice(0, 2) + rejectedMarkdown + before.slice(5))}`));
     assert.ok(await js("Array.from(document.querySelectorAll('.ui-toast[data-tone=danger]')).some(toast => toast.textContent.includes('Rejected Clipboard.md'))"));
-    assert.deepEqual((await attachments()).map(item => item.name), [...names, "fixture-capacity.txt"]);
+    assert.deepEqual((await attachments()).map(item => item.name),
+      [...names, "fixture-capacity.txt", "fixture-capacity-2.txt"]);
     assert.equal(requests.length, 1);
     console.log("PASS Markdown upload failure restores the clipboard text and reports the failed filename");
   } finally {

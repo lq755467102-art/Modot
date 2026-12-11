@@ -87,7 +87,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   addMenu?: ReactNode;
   attachments?: ReactNode;
   onFiles?: (files: File[]) => void;
-  onPasteText?: (text: string, range: { start: number; end: number }) => boolean;
+  onPasteText?: (text: string, range: { start: number; end: number }, html?: string) => boolean;
   permissions: ReactNode;
   model: ReactNode;
   children?: ReactNode;
@@ -190,8 +190,9 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
               }
               if (onPasteText && Date.now() > plainPasteUntil.current) {
                 const pasted = event.clipboardData.getData("text/plain");
+                const pastedHtml = event.clipboardData.getData("text/html");
                 const target = event.currentTarget;
-                if (pasted && onPasteText(pasted, { start: target.selectionStart ?? text.length, end: target.selectionEnd ?? text.length })) {
+                if (pasted && onPasteText(pasted, { start: target.selectionStart ?? text.length, end: target.selectionEnd ?? text.length }, pastedHtml)) {
                   event.preventDefault();
                 }
               }

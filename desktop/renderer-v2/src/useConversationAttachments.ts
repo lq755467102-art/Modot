@@ -7,6 +7,7 @@ import type { Attachment } from "./generated";
 
 const selectionKey = "composer-attachments-v1";
 const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
+const DIRECT_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 export interface PendingUpload {
   id: string;
@@ -97,12 +98,24 @@ export async function uploadAttachmentFile(
   };
 
   // 只有 Electron 能判断 File 是否有磁盘来源。选取的本机文件总是保持引用，
-  // 只有明确没有本机路径的附件才落进会话副本。
+  // 只有明确没有本机路径的附件（如剪贴板截图、粘贴转出的 .md）才落进会话副本：
+  // ≤ 2 MiB 优先直传。直传额度不足时沿用分块导入的额度和校验。
   try {
     await api<Attachment>(url, { importId, staged: true, name: file.name }, false, undefined, undefined, file);
   } catch (error) {
     if (!(error instanceof APIError) || error.code !== "attachment_pathless") throw error;
     if (isCancelled()) return null;
+    if (file.size > 0 && file.size <= DIRECT_UPLOAD_BYTES) {
+      const data = await encodeBlob(file, bindReader);
+      if (isCancelled()) return null;
+      try {
+        return await api<Attachment>(url, { importId, name: file.name, data });
+      } catch (directError) {
+        if (!(directError instanceof APIError) || directError.status !== 413
+            || directError.code !== "attachment_limit") throw directError;
+        if (isCancelled()) return null;
+      }
+    }
     return await streamAndActivate();
   }
   if (isCancelled()) return null;

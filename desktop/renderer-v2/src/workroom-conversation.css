@@ -104,8 +104,8 @@
 }
 .workroom-conversation-feed .conversation-message-side {
   position:static;
-  display:flex;
-  justify-content:flex-end;
+  display:inline-flex;
+  justify-content:flex-start;
   padding:0;
 }
 .workroom-chat-hint {margin:10px 2px}
