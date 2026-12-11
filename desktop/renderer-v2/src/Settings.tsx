@@ -52,8 +52,8 @@ type ConfirmDialogState = {
 
 const groups = [
   ["应用", [["general", "常规", "settings"], ["appearance", "外观", "palette"], ["shortcuts", "快捷键", "terminal"]]],
-  ["Agent", [["conversation", "对话与执行", "compose"], ["resources", "会话资料与任务", "sources"], ["models", "模型", "model"], ["permissions", "权限", "shield"]]],
-  ["管理", [["storage", "存储与归档", "memory"], ["extensions", "扩展与连接", "extensions"], ["worktrees", "本地环境与工作树", "branch"]]],
+  ["Agent", [["conversation", "对话与执行", "compose"], ["models", "模型", "model"], ["permissions", "权限", "shield"]]],
+  ["管理", [["storage", "存储与归档", "memory"], ["extensions", "扩展与连接", "extensions"], ["worktrees", "本地环境与工作树", "branch"], ["resources", "高级 · 会话诊断", "sources"]]],
 ] as const;
 const pages = groups.flatMap(([, items]) => [...items]);
 const themeSwatches: readonly { value: Preferences["theme"]; label: UiMessage; icon: UiIconName }[] = [
@@ -80,7 +80,7 @@ const options = [
   ["appearance", "code", "代码字号", "终端 差异 字体 font"],
   ["shortcuts", "shortcuts", "键盘快捷键", "按键 Ctrl Enter Ctrl P Ctrl S"],
   ["conversation", "execution", "对话与执行", "工具 动作 输出 角色 上下文"],
-  ["resources", "project-scope", "项目与资料范围", "授权 成果 任务与验收 运行记录 scope sources"],
+  ["resources", "session-diagnostics", "高级 · 会话诊断", "运行记录 产物 任务与验收 恢复历史 diagnostics scope"],
   ["models", "key", "供应商与 API Key", "模型 密钥 凭据 连接 DeepSeek"],
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
@@ -669,12 +669,13 @@ export function Settings({
         </section>
 
         <section id="settings-resources" role="tabpanel" aria-labelledby="tab-resources" hidden={tab !== "resources"}>
+          <p className="settings-intro">{t("查看当前会话的运行记录、交付验收与底层状态（日常使用无需手动配置）。")}</p>
           {tab === "resources" &&
             (conversationId ? (
-              <div ref={mountWorkflow} />
+              <div ref={mountWorkflow} data-setting-item="session-diagnostics" data-highlight={highlight("session-diagnostics")} />
             ) : (
               <div className="settings-card">
-                <p className="settings-intro">{t("打开一条会话后可管理它的资料与任务。")}</p>
+                <p className="settings-intro">{t("打开一条会话后可查看它的运行诊断与任务记录。")}</p>
               </div>
             ))}
         </section>

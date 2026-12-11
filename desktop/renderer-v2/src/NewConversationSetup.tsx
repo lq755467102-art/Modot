@@ -1,5 +1,3 @@
-// 准备新会话的项目、检出目录、权限和模型选择。
-// 主要引用方包括 `AgentHome.tsx` 和 `ScheduledTasks.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import type { PermissionMode } from "./ComposerPermissions";
 import { useRef, type ReactNode, type RefObject } from "react";
@@ -71,7 +69,7 @@ const STARTER_CARDS: ReadonlyArray<{
   },
 ];
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, permissions, model, children }: {
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, onFiles, onPasteText, permissions, model, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -87,12 +85,16 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   onReturn?: () => void;
   onNewProject: () => void;
   addMenu?: ReactNode;
+  attachments?: ReactNode;
+  onFiles?: (files: File[]) => void;
+  onPasteText?: (text: string, range: { start: number; end: number }) => boolean;
   permissions: ReactNode;
   model: ReactNode;
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
   const composing = useRef(false);
+  const plainPasteUntil = useRef(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const settings = draft.attempt?.body ?? draft;
   const project = projects.find(item => item.id === settings.projectId);
@@ -168,10 +170,37 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
             </select>
           </label> : <span className="new-conversation-destination-item new-conversation-destination-hint"><UiIcon name="folder-open" size="sm"/>{t("独立会话目录")}</span>}
         </fieldset>
-        <div className="new-conversation-composer">
+        <div className="new-conversation-composer"
+          onDragOver={event => { if (onFiles && event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+          onDrop={event => {
+            if (onFiles && event.dataTransfer.files.length) {
+              event.preventDefault();
+              onFiles(Array.from(event.dataTransfer.files));
+            }
+          }}>
+          {attachments}
           <label className="sr-only" htmlFor="agent-composer">{t("首条消息")}</label>
           <textarea ref={inputRef} id="agent-composer" value={text} placeholder={t("输入第一条消息…")} onChange={event => onText(event.target.value)}
+            onPaste={event => {
+              const files = Array.from(event.clipboardData.files);
+              if (files.length && onFiles) {
+                event.preventDefault();
+                onFiles(files);
+                return;
+              }
+              if (onPasteText && Date.now() > plainPasteUntil.current) {
+                const pasted = event.clipboardData.getData("text/plain");
+                const target = event.currentTarget;
+                if (pasted && onPasteText(pasted, { start: target.selectionStart ?? text.length, end: target.selectionEnd ?? text.length })) {
+                  event.preventDefault();
+                }
+              }
+            }}
             onKeyDown={event => {
+              if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
+                plainPasteUntil.current = Date.now() + 400;
+                return;
+              }
               if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return;
               event.preventDefault();
               if (!sendDisabled) onConfirm(true);

@@ -1,5 +1,6 @@
 """Atlas graph and shared publication for the current conversation checkout."""
 
+# 工作间图谱从当前授权的检出取源码，和所选基线组成一份可分页的视图。共享目录只发布工作区图谱。
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -28,6 +29,8 @@ class _InMemoryEngine(AtlasEngine):
         pass
 
 
+# kind 指定源码重新读取的位置；reference 对应 Git 对象、改动记录项或封存内容摘要。
+# digest 是当时原始文件字节的摘要，供跳源码或打开差异时复核。
 @dataclass(frozen=True)
 class _SourceVersion:
     digest: str
@@ -58,6 +61,7 @@ class _View:
     working_changed_count: int | None
 
 
+# snapshot 保存提取结果，sources 是这次进入提取器的原始字节，键为检出目录内的相对路径。
 @dataclass(frozen=True)
 class _Projection:
     snapshot: Snapshot
@@ -161,6 +165,7 @@ def _master_revision(root):
     )
 
 
+# scope 来自界面选项：working 用当前 HEAD 对照磁盘，master 则用当前检出可读的本地 master 对照磁盘。
 def _workspace(auth, scope):
     native_atlas._recheck(auth)
     root = Path(auth["path"])
@@ -261,6 +266,7 @@ def _ledger_projection(auth, ledger, files, revision):
     return _Projection(snapshot, sources, "ledger", files)
 
 
+# 历史范围按工作间改动记录或当前会话的图谱台账回读当时版本。baseline/unrecorded 用封存版本对照活体工作区。
 def _scope_workspace(auth, scope, ledger):
     if scope in {"working", "master"}:
         return _workspace(auth, scope)
@@ -337,6 +343,7 @@ def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger)
     return timeline
 
 
+# revision 是这次生成的视图标识，区别于源码快照摘要和 scopeRevision。共享缓存只接收核对过授权的工作区视图。
 def _make_view(auth, scope="working"):
     from .atlas_annotations import turn_ledger
 
@@ -557,6 +564,8 @@ def _page_arguments(query, required):
     return args, _page_offset(args)
 
 
+# content 是已序列化的 JSON。offset 与 page_chars 都按 Python 字符切片，
+# pageRevision 绑定视图、区段及文件/符号，供客户端在续页时核对没有串读。
 def _page(content, revision, section, args, offset, page_chars):
     target = args.get("path") or args.get("symbolId")
     key = f"{revision}:{section}" + (f":{target}" if target else "")
@@ -626,6 +635,7 @@ def _publish_pending(path):
             _LOG.warning("Shared Atlas graph refresh failed", exc_info=True)
 
 
+# 每个实际检出路径最多一个发布线程；运行期间的新请求会替换该路径下一次要发布的授权绑定。
 def _queue_publication(auth):
     path = auth["path"]
     with _PUBLICATION_LOCK:
@@ -645,6 +655,8 @@ def refresh_if_shared(auth):
     return True
 
 
+# action 来自工作间路由。手动编辑白话时，body.revision 指界面打开的图谱，
+# body.path 指工作区图谱中的相对文件路径；保存还会复核该文件当前指纹。
 def update(conversation_id, action, body):
     auth = native_atlas.authority(conversation_id, body.get("resourceId"), body.get("scopeRevision"))
     root = Path(auth["path"])
@@ -675,6 +687,7 @@ def update(conversation_id, action, body):
     return {"saved": saved}
 
 
+# 首次总览构建并缓存视图；续页、源码、符号和检查回执沿用此前的视图绑定，逐次核对会话资料范围。
 def get(conversation_id, query, *, page_chars):
     args, offset = _arguments(query)
     section = args["section"]

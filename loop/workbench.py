@@ -5,6 +5,8 @@ Command/terminal/DAP input represents explicit user actions, not agent approvals
 """
 
 # 主要引用方包括 `tools.py` 和 `projects.py`。
+# 工作区登记、文件/Git 操作和进程回执在这里汇合。Agent 复用底层服务时，
+# 由 code_service.py 先核对该动作关联的会话、资源和权限。
 
 from __future__ import annotations
 import codecs
@@ -1203,7 +1205,10 @@ def require_host_transport(kind, mode):
         raise Problem("sandbox_transport", reason, 503)
 
 
-# 在已登记的检出目录启动进程并关联源动作。需要核对项目版本的检查同时记录该版本。
+# w 是已登记的检出目录，argv 是调用方提交的参数数组，working_directory 是目录内的相对路径。
+# source 绑定会话、运行和动作，operation_id 关联代码操作回执。本函数另分配进程记录 ID。
+# expected_revision 是调用方看到的版本，pinned_revision 由准备候选的调用方提供。
+# project_view 承载本任务的暂存文件。check 是待执行前的宿主复查回调。
 def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
            source=None, operation_id=None, check=None, start_deadline=None, force_isolated=False,
            expected_revision=None, pinned_revision=None, stage_material=None, retain_output=None,
@@ -1856,6 +1861,9 @@ def writer_lock_path(path, canonical=False):
     return home() / ("writer-" + digest(os.path.normcase(str(root)).encode()) + ".lock")
 
 
+# path 由文件编辑、会话启动或后台命令入口提供；默认归一为实际检出目录。
+# target_root 可由已持有目录身份的调用方指定。exclude_thread / exclude_job
+# 用于放过当前续跑或落盘的写者；其他后台进程仍要独立核对退出状态。
 def guard_workspace_writer(
     path, sv, exclude_thread=None, exclude_job=None, target_root=None
 ):
@@ -2037,6 +2045,8 @@ def guard_continuation(directory, policy, sv):
     return policy
 
 
+# bin/server.H 先完成请求鉴权和操作认领，再把 HTTP 方法、路径、已解析参数与服务模块 sv 传入；
+# sv 提供会话目录及启动/续跑入口。这里再把 POST 交给人工动作层留痕。
 def handle(method, path, query, body, sv):
     """Return (HTTP status, JSON). Called after existing auth/body/receipt middleware."""
     try:
@@ -2127,6 +2137,12 @@ def _dispatch_route(method, path, query, body, sv):
         if receipt_read_error is not None:
             reply.update(checkReceiptReadError=receipt_read_error, notice='无法核对全部后台检查回执')
         return 200, reply
+    if method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/attachments", path):
+        from . import attachments
+
+        # The attachment route rechecks access or publication after slow I/O.
+        if attachments.unlocked_post_action(body):
+            return route(method, path, query, body, sv)
     # Network Git/PR operations use their workspace Git lock. PTY/DAP input
     # and reads must remain responsive while a repository action is slow.
     if (
@@ -2139,12 +2155,6 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/applications/code-workroom/languages/(?:cpp|rust|typescript|python)", path))
         or path.endswith(("/git", "/pull-request"))
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/delete", path))
-        # Saving a local attachment copies bytes outside the lock, then rechecks the source on publication.
-        or (
-            method == "POST"
-            and "saveCopy" in body
-            and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/attachments", path)
-        )
         or (
             method == "POST"
             and re.fullmatch(
@@ -3159,7 +3169,9 @@ def _workspace_thread_control_route(w, thread, d, action, b, sv):
     return None
 
 
-# 发送到已有会话，按运行状态即时续跑或持久保存追问。
+# w、thread 和 d 分别是已解析的工作区记录、目标会话记录及该会话的数据目录。
+# b 包含用户输入、执行配置及传输层传入的 _request_id。已有运行时返回的 queued
+# 表示输入已持久接收，后续由运行收尾或恢复入口接手启动。
 def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversation, scheduled_start):
     from .private_keys import text as protect_text
     text = protect_text(str(b.get("text", ""))).strip()
@@ -3507,7 +3519,8 @@ def _workspace_review_route(w, method, b):
     return 200, review
 
 
-# 工作间入口按动作分派工作区、文件、Git、进程与证据请求，资源 ID 必须指向实际登记。
+# q 是 HTTP 查询参数，b 是 JSON 请求体。路径首段选择工作间、会话、权限等领域入口；
+# 工作区路由解析 workspaceId，项目工作间通过 resourceId 指向该会话看到的检出目录。
 def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False):
     parts = path.removeprefix("/api/v2/").split("/")
     action = parts[0]

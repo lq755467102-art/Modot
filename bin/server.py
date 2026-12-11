@@ -39,6 +39,8 @@
     python bin/server.py --port 8788
 """
 # 主要引用或加载入口包括 `owned-process.py` 和 `harness_core.py`。
+# 当前桌面请求从 bridge-v2.cjs 到本服务。这里负责 HTTP 鉴权、旧请求重放和响应落账，
+# 工作间与现行会话的业务分派由 loop/workbench.py 负责。
 
 from __future__ import annotations
 
@@ -1393,7 +1395,8 @@ class H(BaseHTTPRequestHandler):
                      "然后带 header `X-Harness-Token`。",
             "auth": True}, 401)
 
-    # 返回 HTTP 响应前先更新已登记的人工动作和操作回执。
+    # 先落账，再往 HTTP 连接写字节。连接中断时，客户端仍可用原请求编号查结果。
+    # humanActionId 关联服务登记的人工动作，request_id 沿用调用方的 X-Request-ID。
     def _record_response_receipts(self, obj, code):
         human_id = getattr(self,"_human_action_id",None)
         if human_id:
@@ -1989,6 +1992,8 @@ class H(BaseHTTPRequestHandler):
         return self._json({"operation": operation}, 200 if operation else 404)
 
     def _post_operation_reconciliation(self, body):
+        # ids 来自桌面端挂起的请求回执。sealMissing 还允许给查无记录的请求
+        # 登记 not_dispatched，使随后到达的同编号请求无法开始执行。
         ids = body.get("ids")
         seal_missing = body.get("sealMissing", False)
         if (not isinstance(ids, list) or not 1 <= len(ids) <= 256
@@ -1997,6 +2002,8 @@ class H(BaseHTTPRequestHandler):
             return self._json({"error": "Invalid operation reconciliation request"}, 400)
         return self._json({"states": OPS.reconcile(ROOT, ids, seal_missing)})
 
+    # path 是归一化后的 HTTP 路径，body 是当前请求的参数，request_id 来自请求头。
+    # 首次认领后把编号放入内部参数，工作间可以把排队结果关联回这一笔 HTTP 操作。
     def _claim_request_operation(self, path, body, request_id):
         """Claim a new operation or return the receipt already sent."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):

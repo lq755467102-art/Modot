@@ -1051,26 +1051,6 @@ h4 {
   }
 }
 
-.project-scope,
-.attachment-pane {
-  max-height: 28vh;
-  overflow: auto;
-  flex-shrink: 0;
-  border: 1px solid var(--border-control);
-  border-radius:var(--radius-md);
-  padding: 12px;
-  margin: 6px 0;
-}
-.project-scope small {
-  display: block;
-  overflow-wrap: anywhere;
-}
-.attachment-pane pre {
-  white-space: pre-wrap;
-  max-height: 120px;
-  overflow: auto;
-}
-
 .artifact-pane {
   max-height: 36vh;
   overflow: auto;

@@ -80,7 +80,7 @@ def _metadata(root):
 
 def _layout(root):
     metadata = _metadata(root)
-    if metadata is None:
+    if metadata is None or metadata.get("cancelled"):
         raise _conflict("附件暂存不存在或已经取消，请重新选择文件。")
     partial = root / _PARTIAL
     target = root / metadata["name"]
@@ -95,7 +95,8 @@ def _layout(root):
 
 
 def is_pending(root):
-    return _metadata(_root(root)) is not None
+    metadata = _metadata(_root(root))
+    return metadata is not None and not metadata.get("cancelled")
 
 
 def begin(root, name, size):
@@ -214,6 +215,10 @@ def cancel(root):
     partial = root / _PARTIAL
     target = root / metadata["name"]
     try:
+        # A Windows reader can hold a file open during upload finalization.
+        # Record the cancellation before unlink so that reader cannot publish it.
+        if not metadata.get("cancelled"):
+            atomic_json(root / _MANIFEST, dict(metadata, cancelled=True))
         # Keep the manifest until both payload paths are cleared so a
         # recovered cancellation can retry after any partial failure.
         for path in (partial, target, root / _MANIFEST):

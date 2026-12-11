@@ -264,6 +264,8 @@ def _recover_context(provider,body,error,attempt,should_stop):
     return revised
 
 
+# 当前 `content` 接受文本或多模态内容块。`context_parts` 记录宿主材料的来源，`image_action` 回指图片证据。
+# `dump()` 保留续跑字段，`to_dict()` 写模型协议字段。两处对模型思考文本分别使用 `reasoning` 和 `reasoning_content`。
 class Msg:
     """一条消息。够用就好，不做多模态。"""
     def __init__(self, role: str, content: str = "", tool_calls=None,
@@ -809,6 +811,8 @@ class OpenAICompatProvider(Provider):
 
     # 同上：停止回调走 chat() 的参数，不做实例属性。
 
+    # `messages` 是上游为本次调用准备的消息，`tools` 是当前可见工具的协议定义。`max_tokens` 用于覆写本次输出预算，单位为 token。
+    # `RequestBody` 同时保留由宿主读取的分段来源，交给预算与回执逻辑。只有字典字段会序列化上网。
     def _body(self, messages: list[Msg], tools: list[dict], stream: bool = False,
               max_tokens=None) -> dict:
         """请求体。**流式和非流式共用一处** —— 各写一套的话，以后加字段会漏一边，
@@ -921,6 +925,8 @@ class OpenAICompatProvider(Provider):
             message["content"] = parts or "（视频附件可通过资料读取工具按时间定位。）"
         return frames
 
+    # `body` 是通过上下文核对的实际请求，`source` 保留压缩前的抽帧来源。只有仍在 `body` 中的帧才记为送达。
+    # 交给调用方的是网络请求、附件送达记录及原生视频标志。临时的原生视频引用在本上下文退出时释放。
     @contextmanager
     def _dispatch(self, body, source, should_stop):
         from . import gemini_video, video_inputs

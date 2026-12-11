@@ -9,7 +9,8 @@ const zoomPercentages = [80, 90, 100, 110, 120, 130, 140, 150];
 const defaultZoom = 100;
 const ICON =
   "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAANklEQVR4nGMwTZ71Hxv+8O0/HONSQ4w6hlELRi0YtYA4C4jFoxbQzoKhn4pGLRi1YNQCyiwAAHsjEt+XuQlzAAAAAElFTkSuQmCC";
-// 由 `main.js` 持有整个 Electron 生命周期，窗口关闭行为按本用户数据目录持久化。
+// main.js 提供当前窗口和退出状态。这里只管偏好、窗口显隐、托盘和关闭请求，
+// 后端任务由 main.js 的 before-quit 收尾。
 module.exports = function lifecycle({
   getWindow,
   isQuitting,
@@ -105,6 +106,7 @@ module.exports = function lifecycle({
     const png = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.png"));
     return png.isEmpty() ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64")) : png.resize({ width: 24 });
   }
+  // 菜单由当前语言和窗口是否在后台决定。新建托盘或即将隐藏时可用 force 立即刷新。
   function syncTray({ locale = currentLocale(), force = false } = {}) {
     if (!tray || tray.isDestroyed()) return;
     const stateKey = `${locale}:${inBackground ? "background" : "foreground"}`;
@@ -140,6 +142,7 @@ module.exports = function lifecycle({
     if (sync) syncTray();
     return tray;
   }
+  // 无头验收和冒烟启动沿用原生窗口测试入口，但不在系统通知区注册图标。
   function shouldCreateStartupTray(win) {
     if (process.env.HARNESS_TEST_ROOT) return false;
     if (process.env.MODOT_PREVIEW_SMOKE === "1") return false;
@@ -172,7 +175,7 @@ module.exports = function lifecycle({
     show,
     background,
     hasTray: () => !!(tray && !tray.isDestroyed()),
-    // 应用启动即挂载常驻托盘（隔离测试与离屏检查除外），拦截关闭按偏好驻留或退出。
+    // 接管 BrowserWindow 的关闭事件；显式退出已经启动清理流程，允许关闭继续。
     attach(win) {
       win.on("show", () => {
         inBackground = false;

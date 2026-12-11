@@ -1,10 +1,6 @@
-// Electron 主进程：启动/核对服务、受约束 IPC、窗口与后台运行生命周期。
-//
-// 为什么界面不直接调 Python 函数：那样界面和内核焊死，换前端要重写。
-// 现在的边界是 HTTP（bin/server.py），所以这个文件的全部职责就是"当个启动器"。
-// 界面崩了、重开、换一版，都不影响正在跑的任务。
-
-// 主要引用或加载入口包括 `preview-app.cjs` 和 `package.json`。
+// Electron 桌面入口。负责接入本地 Python 服务、创建 React 窗口和退出时收尾。
+// 页面通过 preload-v2.cjs 发 IPC；bridge-v2.cjs 在主进程内代理到 bin/server.py，
+// lifecycle-v2.cjs 管理窗口和托盘。隐藏或重载窗口会继续使用同一个后端。
 
 require('./stdio-guard.cjs')()
 const { app, BrowserWindow, shell, Menu } = require('electron')
@@ -78,13 +74,8 @@ const PORT = Number(process.env.HARNESS_PORT || 18791)
 const compiledCore = !app.isPackaged && process.env.HARNESS_COMPILED_CORE
   ? path.resolve(process.env.HARNESS_COMPILED_CORE) : null
 
-// ── 接口的钥匙（2026-10-26）──────────────────────────────────────────────
-// ★ 钥匙由 Python 服务自己生成并写进数据目录（`loop/paths.py` 的 `token_file()`）；
-//   外壳只**读**，不生成、不保管第二份 —— 两份就是两个真源。
-// ★ 怎么给页面：走 `loadFile(..., {query:{token}})`。页面里 `api()` 读出来带上。
-//   为什么不用 executeJavaScript 注入：那要等页面脚本跑完，而页面一加载就开始拉数据，
-//   中间那段会全是 401（现象是"开起来一片红，过几秒自己好了"）。
-// 服务令牌在数据目录中按实际运行配置定位。
+// Python 服务在当前数据根生成 api-token（loop/paths.py）。服务探测和主进程 HTTP
+// 桥都从这里读令牌，窗口 URL 只带端口和启动错误。
 function tokenFile() {
   return path.join(app.isPackaged ? dataDir() : (process.env.HARNESS_DATA || ROOT), 'api-token')
 }
@@ -101,12 +92,14 @@ function readToken() {
 }
 const { findPython } = require(path.join(__dirname, 'find-python.cjs'))
 
-let pyProc = null
-let pyExit = null        // 服务进程的退出码（null = 还活着 / 还没退）
+let pyProc = null        // 仅记录本窗口所在应用启动的进程控制器；复用外部服务时仍为空。
+let pyExit = null        // 控制器的退出码或信号；有控制器时，null 表示尚未收到退出事件。
 let win = null
 let quitting = false
 let pyInfo = null
 let bootError = ''      // 空 = 正常；否则是**给用户看的一句话**（会显示在页面上）
+// pid 由 native-language-client.cjs 启动工作间语言服务后传入。控制器通过 stdin 收到登记
+// 请求，核对进程的父级并纳入退出时回收的进程树。true 表示请求已写入控制管道。
 function attachOwnedChild(pid) {
   if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return false
   if (!pyProc || pyExit !== null || !pyProc.stdin || pyProc.stdin.destroyed || !pyProc.stdin.writable) return false
@@ -185,7 +178,7 @@ function reconnectBackend() {
   }).finally(() => { reconnecting = null })
   return reconnecting
 }
-// 在有限轮询时间内核对后端健康；窗口启动或重连使用同一条件。
+// 窗口启动和重连共用同一个探测。tries 是首次检查后还可重试的次数，每次间隔 250 ms。
 function waitReady(done, tries = 80) {
   probeExisting(ok => {
     if (ok) return done(true)
@@ -194,7 +187,8 @@ function waitReady(done, tries = 80) {
   })
 }
 
-// 检查既有端口上的服务是否与当前 Modot 数据根和客户端身份匹配。
+// 先用真实数据根的令牌探测端口。HTTP 200 之外还要求 API 协议、客户端契约和数据根相符；
+// 使用编译后端时再核对程序根。done 只回报一次，便于启动与重连共用。
 function probeExisting(done) {
   let settled = false
   const finish = value => { if (!settled) { settled = true; done(value) } }
@@ -374,6 +368,7 @@ app.on('before-quit', event => {
   if (cleanupDone) return
   event.preventDefault()
   if (quitting) return
+  // 第一次 quit 先结算语言服务和自有后端的回执。复用的外部服务由原启动入口管理。
   quitting = true
   Promise.allSettled([
     bridge.closeLanguages(),
@@ -395,6 +390,7 @@ app.on('before-quit', event => {
     .finally(async () => {
       if (pyProc && pyExit === null) {
         const owned = pyProc
+        // 生命周期接口处理任务收尾，控制管道里的 stop 才通知控制器退出。
         try { owned.stdin.end('stop\n') } catch {}
         await new Promise(resolve => {
           if (owned.exitCode !== null) return resolve()
@@ -404,6 +400,7 @@ app.on('before-quit', event => {
       }
       lifecycle?.dispose()
       cleanupDone = true
+      // 第二次 quit 放行 Electron 的原始退出流程。
       app.quit()
     })
 })

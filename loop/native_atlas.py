@@ -1,5 +1,6 @@
 """Read the Atlas for an explicitly selected Modot conversation checkout."""
 
+# Modot 宿主负责从当前会话确认检出目录、读取源码并核对版本。图谱分层和绘制由预览核心与画布负责。
 from contextlib import contextmanager
 from hashlib import sha1, sha256
 from io import BytesIO
@@ -53,6 +54,8 @@ class _NativeEngine(AtlasEngine):
         pass
 
 
+# conversation_id 来自工作间路由，resource_id 指向该会话已选的代码资料。
+# scope_revision 取自工作间 context，用于确认权限和检出目录仍对应用户选择的范围。
 def authority(conversation_id, resource_id, scope_revision):
     if not all(isinstance(value, str) and value for value in (conversation_id, resource_id, scope_revision)):
         raise W.Problem("atlas_scope", "请在当前会话选择代码目录后打开图谱", 400)
@@ -75,6 +78,7 @@ def authority(conversation_id, resource_id, scope_revision):
                 path=str(path), projectId=(selected["project"] or {}).get("id"))
 
 
+# auth 是 authority 返回的绑定；跨扫描、模型请求或落盘之前要重新核对整个绑定。
 def _recheck(auth):
     current = authority(auth["conversationId"], auth["resourceId"], auth["scopeRevision"])
     if current != auth:
@@ -114,6 +118,8 @@ def _read_source(root, name, *, checked=None):
     return raw
 
 
+# 前次扫描的源码字节 previous 与文件状态 stamps 按相对路径对应。pending 是明确要求重读的路径，
+# protected 来自项目基线的保护规则。返回本次源码、观测到的文件状态和是否因单文件容量跳过。
 def _live_sources(root, previous, stamps, pending, protected):
     sources, observed, skipped = {}, {}, False
     size = 0
@@ -326,6 +332,7 @@ def _git_contents(root, objects, current, *, local_only=False):
     return sources
 
 
+# directory 是本次运行的记录目录。用 run_id 核对暂存写回回执，只将已确认写回的路径交给图谱副核心。
 def sidecar_after_writeback(directory, run_id):
     """Use the finished run's published writeback receipt in the host process."""
     from . import atlas_sidecar, native_atlas_preview, projects

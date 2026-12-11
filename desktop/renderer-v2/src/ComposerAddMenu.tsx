@@ -1,5 +1,3 @@
-// 把图片、已有附件、Skill 或 MCP 来源加入当前会话草稿。
-// 主要引用方包括 `AgentHome.tsx`。
 import {useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {useQueryClient} from "@tanstack/react-query";
 import {
@@ -20,6 +18,9 @@ type Props = {
   attachmentsBusy: boolean;
   scopeRevision?: string;
   existingAttachments: readonly Pick<Attachment, "id" | "name" | "mime">[];
+  referenceFolders?: readonly { id: string; name: string; path: string }[];
+  onAttachReferenceFolder?: () => void | Promise<void>;
+  onRemoveReferenceFolder?: (id: string) => void | Promise<void>;
   onPickFiles: (accept: string) => void;
   onAttach: (id: string) => void;
   onAppend: WriteActiveDraft;
@@ -42,7 +43,8 @@ function attachmentIcon(mime: string): {icon: UiIconName; tone: "info" | "accent
 
 export function ComposerAddMenu({
   owner, active, disabled, allowFiles = true, attachmentsBusy, scopeRevision,
-  existingAttachments, onPickFiles, onAttach, onAppend,
+  existingAttachments, referenceFolders, onAttachReferenceFolder, onRemoveReferenceFolder,
+  onPickFiles, onAttach, onAppend,
 }: Props) {
   const {t}=useUiLanguage();
   const client=useQueryClient();
@@ -81,6 +83,11 @@ export function ComposerAddMenu({
   const filteredAttachments = useMemo(() => !query ? existingAttachments : existingAttachments.filter(item =>
     item.name.toLocaleLowerCase().includes(query)
   ), [existingAttachments, query]);
+  const showAttachFolder = !!onAttachReferenceFolder && (!query ||
+    `${t("附加参考文件夹")} ${t("让当前会话持久可读另一个本机目录")} folder reference`.toLocaleLowerCase().includes(query));
+  const filteredFolders = useMemo(() => !query ? (referenceFolders ?? []) : (referenceFolders ?? []).filter(item =>
+    `${item.name} ${item.path}`.toLocaleLowerCase().includes(query)
+  ), [referenceFolders, query]);
 
   const fileActions = allowFiles ? [
     {id: "image", accept: ".png,.jpg,.jpeg", icon: "image" as const, tone: "info" as const, label: t("添加图片"), sub: "PNG · JPEG", keywords: "image photo picture 图片 照片"},
@@ -150,7 +157,7 @@ export function ComposerAddMenu({
   }
 
   const addFiles=(accept:string)=>{close(true);onPickFiles(accept);};
-  const emptyFiltered = !!query && !filteredFiles.length && !filteredSkills.length && !filteredServices.length && !filteredAttachments.length;
+  const emptyFiltered = !!query && !filteredFiles.length && !showAttachFolder && !filteredFolders.length && !filteredSkills.length && !filteredServices.length && !filteredAttachments.length;
 
   return <div className="composer-add" ref={container}
     onBlur={event=>{
@@ -195,6 +202,31 @@ export function ComposerAddMenu({
             <AddBadge icon={item.icon} tone={item.tone} />
             <span><strong>{item.label}</strong><small>{item.sub}</small></span>
           </button>
+        ))}
+        {showAttachFolder && (
+          <button key="reference-folder" type="button" disabled={attachmentsBusy || pending} onClick={() => { close(true); void onAttachReferenceFolder?.(); }}>
+            <AddBadge icon="folder" tone="neutral" />
+            <span><strong>{t("附加参考文件夹")}</strong><small>{t("让当前会话持久可读另一个本机目录")}</small></span>
+          </button>
+        )}
+      </section>}
+      {!!filteredFolders.length && <section aria-label={t("参考文件夹")}>
+        <h3>{t("参考文件夹")}</h3>
+        {filteredFolders.map(folder => (
+          <div key={folder.id} className="composer-add-folder-row" title={folder.path}>
+            <AddBadge icon="folder-open" tone="neutral" />
+            <span className="composer-add-folder-copy">
+              <strong>{folder.name}</strong>
+              <small>{folder.path}</small>
+            </span>
+            {onRemoveReferenceFolder && (
+              <button type="button" className="composer-add-folder-remove" disabled={attachmentsBusy || pending}
+                aria-label={t("移除参考文件夹 {name}", { name: folder.name })}
+                onClick={() => void onRemoveReferenceFolder(folder.id)}>
+                <UiIcon name="close" size="sm" />
+              </button>
+            )}
+          </div>
         ))}
       </section>}
       {(!query || filteredSkills.length > 0) && <section aria-label={t("技能")}>

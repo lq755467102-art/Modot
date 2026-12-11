@@ -37,7 +37,8 @@ import { useConversationSideTabs } from "./useConversationSideTabs";
 import { useConversationReview } from "./useConversationReview";
 import { useWorkroomFileRequests } from "./useWorkroomFileRequests";
 import { useComposerDrafts } from "./useComposerDrafts";
-import { useConversationAttachments } from "./useConversationAttachments";
+import { uploadAttachmentFile, useConversationAttachments } from "./useConversationAttachments";
+import { detectMarkdownPaste, insertRestoredPaste } from "./markdownPaste";
 import { useComposerRequests, type RunningSendMode } from "./useComposerRequests";
 import { conversationsKey, useNewConversationCreation, useNewConversationSetup } from "./useNewConversationCreation";
 import { useConversationProjects } from "./useConversationProjects";
@@ -68,8 +69,7 @@ import { WorkroomChangeLinks, type WorkroomFileTarget } from "./WorkroomChangeLi
 import {ResourceLinkOwner, type ResourceSidePage} from "./ResourceLinks";
 import { ProjectActivity } from "./ProjectActivity";
 import { ProjectWork } from "./ProjectWork";
-import { AttachmentPane } from "./AttachmentPane";
-import { attachmentNeedsReselection, MessageAttachments } from "./ComposerInputs";
+import { attachmentNeedsReselection, LocalFileChips, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
 import ImageArtifactTab from "./ImageArtifactTab";
 import { StageProgress } from "./StageProgress";
@@ -100,7 +100,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   onAtlasActivity?: (activity: AtlasActivity) => void;
 }) {
   const { t, locale } = useUiLanguage();
-  const { toast } = useToast();
+  const { toast, dismiss } = useToast();
   const [forkingMessage, setForkingMessage] = useState(false);
   const forkingMessageRef = useRef(false);
   const [dockedProjectPanel, setDockedProjectPanel] = useState<"" | "activity" | "work">("");
@@ -148,7 +148,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const [seen, setSeen] = useState<Record<string, number>>(() =>
     loadJSON("conversation-seen-seq", {}),
   );
-  const [workflowPane, setWorkflowPane] = useState<ConversationWorkflowPane>("materials");
+  const [workflowPane, setWorkflowPane] = useState<ConversationWorkflowPane>("records");
   const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
   const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
@@ -207,7 +207,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     evidence, inspectEvidence, inspectReviewEvidence, selectEvidence, closeEvidence, reviewFromEvidence,
   } = useConversationReview(selected, revealConversation, openSideTab, closeSideTab);
   const {
-    projects, destinationError: setupDestinationError, projectBusy, setProjectBusy, folderOpening,
+    projects, destinationError: setupDestinationError, projectBusy, folderOpening,
     projectCreation, openProjectCreation, closeProjectCreation, newFolderProject, adoptFolderProject,
     projectRemoval, setProjectRemoval, removingProject, projectRemovalError,
     openProjectRemoval, confirmProjectRemoval, changeProjectVisibility,
@@ -315,10 +315,128 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     refetchIntervalInBackground: !!selected,
   });
   const {
-    attachments, attachmentsOpen, setAttachmentsOpen, scopeBusy, selectedAttachmentIds, pendingCancellation,
-    setAttachmentBusy, incomingFiles, consumeIncomingFiles, importFiles, addAttachmentSelection,
-    discardAttachmentSelection, attachmentRemoved, removeComposerAttachment,
-  } = useConversationAttachments(selected, busy, projectBusy || executionBusy, isSubmitting, currentScope.refetch, fail);
+    attachments, attachmentBusy, scopeBusy, selectedAttachmentIds,
+    pendingUploads, localPreviews, importFiles, cancelPendingUpload,
+    addAttachmentSelection, discardAttachmentSelection, upsertAttachmentCache, removeComposerAttachment,
+  } = useConversationAttachments(selected, projectBusy || executionBusy, isSubmitting, fail, {
+    onClearError: owner => setError("", owner),
+    onUploadError: (err, fileName) => toast({
+      tone: "danger",
+      title: t("附件导入失败"),
+      description: `${fileName}：${err instanceof Error ? err.message : String(err)}`,
+    }),
+  });
+  // 会话建档前按入口草稿键暂存，建档后按会话 ID 保存尚未导入的文件。
+  const [newChatFiles, setNewChatFiles] = useState<Record<string, { id: string; file: File }[]>>({});
+  const newChatFilesRef = useRef(newChatFiles);
+  const newChatFilePick = useRef<HTMLInputElement>(null);
+  const plainPasteUntil = useRef(0);
+
+  function updateNewChatFiles(next: typeof newChatFiles) {
+    newChatFilesRef.current = next;
+    setNewChatFiles(next);
+  }
+
+  function addNewChatFiles(files: File[], owner = inputOwner) {
+    if (!files.length || isSubmitting(owner)) return [];
+    const created = files.map(file => ({ id: crypto.randomUUID(), file }));
+    const old = newChatFilesRef.current;
+    updateNewChatFiles({ ...old, [owner]: [...(old[owner] ?? []), ...created] });
+    return created;
+  }
+
+  function removeNewChatFile(id: string, owner = inputOwner) {
+    const old = newChatFilesRef.current;
+    const files = old[owner];
+    if (!files?.some(entry => entry.id === id)) return false;
+    const remaining = files.filter(entry => entry.id !== id);
+    const next = { ...old };
+    if (remaining.length) next[owner] = remaining;
+    else delete next[owner];
+    updateNewChatFiles(next);
+    return true;
+  }
+
+  async function uploadNewChatFiles(owner: string, conversationId: string): Promise<string[]> {
+    const old = newChatFilesRef.current;
+    if (owner !== conversationId && old[owner]?.length) {
+      const next = { ...old, [conversationId]: [...(old[conversationId] ?? []), ...old[owner]] };
+      delete next[owner];
+      updateNewChatFiles(next);
+    }
+    const uploadedIds: string[] = [];
+    try {
+      for (const entry of newChatFilesRef.current[conversationId] ?? []) {
+        try {
+          const item = await uploadAttachmentFile(conversationId, entry.file, { importId: entry.id });
+          if (!item) throw Error(t("附件导入失败"));
+          uploadedIds.push(item.id);
+          upsertAttachmentCache(conversationId, item);
+          addAttachmentSelection(conversationId, item.id, true);
+          removeNewChatFile(entry.id, conversationId);
+          dismiss("md-paste-" + entry.id);
+        } catch (error) {
+          throw Error(entry.file.name + "：" + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+    } finally {
+      if (uploadedIds.length) void queryClient.invalidateQueries({ queryKey: ["scope", conversationId] });
+    }
+    return uploadedIds;
+  }
+
+  function tryConvertMarkdownPaste(raw: string, range: { start: number; end: number }, targetSelected: string, originalDraft: string) {
+    const existingNames = targetSelected
+      ? [
+          ...(attachments.data?.attachments.map(a => a.name) ?? []),
+          ...pendingUploads.map(p => p.name),
+        ]
+      : (newChatFiles[inputOwner] ?? []).map(entry => entry.file.name);
+    const detected = detectMarkdownPaste(raw, existingNames);
+    if (!detected) return false;
+    const ownerKey = targetSelected || inputOwner;
+    const restore = (owner: string) => setDrafts(old => ({
+      ...old,
+      [owner]: insertRestoredPaste(old[owner] ?? "", detected.rawText, range, originalDraft),
+    }));
+    if (targetSelected) {
+      const [queued] = importFiles([detected.file], {
+        owner: targetSelected,
+        onUploaded: item => toast({
+          id: "md-paste-" + item.id,
+          tone: "info",
+          durationMs: 6500,
+          title: t("已将粘贴内容保存为 {name}", { name: detected.fileName }),
+          action: {
+            label: t("改为直接粘贴正文"),
+            onClick: async () => {
+              if (await removeComposerAttachment(item.id, targetSelected)) restore(ownerKey);
+            },
+          },
+        }),
+        onFailed: () => restore(ownerKey),
+      });
+      if (!queued) return false;
+    } else {
+      const [added] = addNewChatFiles([detected.file], ownerKey);
+      if (!added) return false;
+      toast({
+        id: "md-paste-" + added.id,
+        tone: "info",
+        durationMs: 6500,
+        title: detected.fileName,
+        action: {
+          label: t("改为直接粘贴正文"),
+          onClick: () => {
+            const owner = Object.keys(newChatFilesRef.current).find(key =>
+              newChatFilesRef.current[key].some(entry => entry.id === added.id));
+            if (owner !== undefined && !isSubmitting(owner) && removeNewChatFile(added.id, owner)) restore(owner);
+          },
+        },
+      });
+    }
+    return true;
+  }
   const messageElement = useRef<HTMLElement>(null);
   const watchingAtlas = !settingsVisible && !!selected && atlasWatchOwner === selected;
   const historyState = useThreadReader(base, selected, !!thread?.runtime?.active, messageElement, conversationVisible || watchingAtlas);
@@ -426,7 +544,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       selected, selectionRef, currentScope, destination, composer: composerDrafts, defaultExecution: newExecution, sendComposerMessage,
       getBlockedReason: getNewChatBlockedReason, destinationError: setupDestinationError, firstSendBlocked,
       setError, fail, refreshConversations: conversations.refetch, showConversation,
-      focusNewConversation: focusReader,
+      focusNewConversation: focusReader, uploadNewChatFiles, discardAttachmentSelection,
     });
   // 统一核对会话是否可发送、运行收尾和资料范围。
   function sendReason(text:string){
@@ -434,10 +552,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(thread?.subtaskOf)return t('请返回主会话继续输入。');
     if(busy||isSubmitting(inputOwner))return t('正在提交，草稿仍可继续编辑。');
     if(nativeEnd&&thread?.runtime?.active)return t('正在同步本轮结束状态…');
-    if(scopeBusy)return t('正在导入资料或保存设置，请稍候。');
-    if(pendingCancellation)return t('附件取消结果待核对，请打开资料处理。');
+    if(attachmentBusy)return t('正在上传附件，请稍候。');
+    if(scopeBusy)return t('正在保存设置，请稍候。');
     if(modelUnavailable)return modelUnavailable;
-    if(selected&&(!currentScope.data||currentScope.error))return currentScope.error?t('资料范围读取失败，请打开资料核对。'):t('正在核对资料范围…');
+    if(selected&&(!currentScope.data||currentScope.error))return currentScope.error?t('会话状态读取失败，请稍后重试。'):t('正在同步会话状态…');
     if(worktreePending)return t("所选工作树待确认，首条消息保存在草稿。");
     if(selected&&(!execution.data||execution.error))return execution.error?t('运行设置读取失败，请打开高级运行设置核对。'):t('正在核对运行设置…');
     if(awaitingQuestion&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
@@ -448,15 +566,24 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(!selected||sendReason(replyText))return;
     const id = selected, text = replyText;
     const githubPage = conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
-    const attachmentsForSend = selectedAttachmentIds;
-    const outgoing = presentMessage(id,text,attachmentsForSend.flatMap(attachmentId =>
-      attachments.data?.attachments.find(item=>item.id===attachmentId && item.permission==="read")??[]));
-    historyNavigation.toLatest();
+    let outgoing: ReturnType<typeof presentMessage> | undefined;
     setBusy(true,id);
     setError('',id);
     try {
+      let scopeRevision = currentScope.data?.revision;
+      let attachmentsForSend = selectedAttachmentIds;
+      if (newChatFilesRef.current[id]?.length) {
+        // 重试新会话留下的附件。任一项仍失败时，本次问题留在原草稿。
+        const uploaded = await uploadNewChatFiles(id, id);
+        scopeRevision = (await api<ConversationScope>(`${base}/threads/${encodeURIComponent(id)}/scope`)).revision;
+        attachmentsForSend = [...new Set([...attachmentsForSend, ...uploaded])];
+      }
+      const attachmentList = queryClient.getQueryData<typeof attachments.data>(["attachments", id]);
+      outgoing = presentMessage(id, text, attachmentsForSend.flatMap(attachmentId =>
+        attachmentList?.attachments.find(item => item.id === attachmentId && item.permission === "read") ?? []));
+      historyNavigation.toLatest();
       const runId = await sendExistingReply({
-        owner: id, text, operationId: outgoing.id, scopeRevision: currentScope.data?.revision,
+        owner: id, text, operationId: outgoing.id, scopeRevision,
         attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
         sendMode: runningSendMode, execution: execution.data, fallback: newExecution,
       });
@@ -469,7 +596,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       await conversations.refetch();
       await history.refetch();
     } catch (e) {
-      settleMessage(id,outgoing.id);
+      if (outgoing) settleMessage(id,outgoing.id);
       fail(e,id);await conversations.refetch();
     } finally {
       setBusy(false,id);
@@ -478,9 +605,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   function openScope(attachments = false) {
     if (!selected || busy || scopeBusy || isSubmitting(inputOwner)) return;
     if (attachments) {
-      setAttachmentsOpen(true);
+      pickComposerFiles(".txt,.md,.png,.jpg,.jpeg,.pdf,.docx,.csv,.tsv,.xlsx,.mp4,.webm");
     } else {
-      setWorkflowPane("materials");
+      setWorkflowPane("records");
       openSettingsAt("resources");
     }
     return selected;
@@ -490,7 +617,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (creatingChat.current) return t("正在创建会话，请稍候。");
     if (folderOpening.current) return t("正在准备项目，请稍候。");
     if (isSubmitting(inputOwner)) return t("正在提交，请稍候。");
-    if (scopeBusy) return t("正在处理资料或设置，请稍候。");
+    if (scopeBusy) return t("正在保存设置，请稍候。");
     return "";
   }
   const newChatBlockedReason = getNewChatBlockedReason();
@@ -584,7 +711,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const permissionMode = (!selected && setup.permissionMode) || savedPermission?.mode;
   const readOnlyPermission = !!savedPermission && (selected || !setup.permissionMode) && savedPermission.sandboxMode === "read-only";
   const chosen=execution.data?.next||newExecution;
-  useEffect(()=>{setContextOpen(false);setWorkflowPane("materials");},[selected]);
+  useEffect(()=>{setContextOpen(false);setWorkflowPane("records");},[selected]);
   // 新对话只更新默认偏好；已有会话携带配置 revision 保存下一轮偏好，以识别并发修改。
   async function saveContextLimit(contextLimit:number){
     const owner=selected;setExecutionBusy(true,owner);
@@ -690,6 +817,93 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </details>;
     })}</nav></>;
   const availableScope = currentScope.error ? undefined : currentScope.data;
+  const activeProject = projects.data?.projects.find(item => item.id === (availableScope?.projectId ?? thread?.projectId));
+  const primaryProjectFolderId = activeProject?.folderResourceId;
+  // 当前项目会话已额外附加的持久参考文件夹（排除项目主目录及普通附件），仅在 `+` 菜单按需展示与移除。
+  const referenceFolders = useMemo(() => {
+    if (!activeProject || !availableScope) return [];
+    return availableScope.resources
+      .filter(resource => resource.kind !== "attachment" && (resource.worktreeOf || resource.id) !== primaryProjectFolderId)
+      .map(resource => ({ id: resource.worktreeOf || resource.id, name: resource.name, path: resource.path }));
+  }, [activeProject, availableScope, primaryProjectFolderId]);
+  // 每条会话顺序应用目录改动。前一次失败也不会拦住该会话的下一次操作。
+  const referenceFolderOperations = useRef(new Map<string, Promise<void>>());
+  async function queueReferenceFolderOperation(owner: string, operation: () => Promise<void>) {
+    const previous = referenceFolderOperations.current.get(owner) ?? Promise.resolve();
+    const pending = previous.then(operation, operation);
+    referenceFolderOperations.current.set(owner, pending);
+    try {
+      await pending;
+    } finally {
+      if (referenceFolderOperations.current.get(owner) === pending) referenceFolderOperations.current.delete(owner);
+    }
+  }
+
+  async function updateReferenceFolderScope(owner: string, projectId: string, modify: (ids: string[]) => string[]) {
+    const scopeRoute = `${base}/threads/${encodeURIComponent(owner)}/scope`;
+    // 接口保存的是整份范围。从服务端取最新值，保留排在本次操作之前的改动。
+    const scope = await api<ConversationScope>(scopeRoute);
+    if (scope.projectId !== projectId) return false;
+    const ids = scope.resources.filter(item => item.kind !== "attachment").map(item => item.worktreeOf || item.id);
+    await api(scopeRoute, { projectId, resourceIds: modify(ids) });
+    await queryClient.invalidateQueries({ queryKey: ["scope", owner], exact: true });
+    return true;
+  }
+
+  async function attachReferenceFolder() {
+    const owner = selected;
+    const project = activeProject;
+    if (!owner || !project || !availableScope) return;
+    try {
+      await queueReferenceFolderOperation(owner, async () => {
+        const chosenPath = await window.workbench.chooseProject();
+        if (!chosenPath) return;
+        const projectRoute = `/api/v2/projects/${encodeURIComponent(project.id)}`;
+        const currentProject = await api<typeof project>(projectRoute);
+        const existing = Object.values(currentProject.resources).find(
+          resource => resource.path.toLocaleLowerCase() === chosenPath.toLocaleLowerCase(),
+        );
+        const resource = existing ?? await api<{ id: string; name: string; path: string; permission?: string }>(
+          projectRoute + "/resources", { path: chosenPath, kind: "documents" },
+        );
+        if (resource.permission !== "read") {
+          await api(`${projectRoute}/resources/${encodeURIComponent(resource.id)}/permission`, {
+            permission: "read", confirm: true,
+          });
+        }
+        if (await updateReferenceFolderScope(owner, project.id, ids => Array.from(new Set([...ids, resource.id])))) {
+          await projects.refetch();
+          toast({ tone: "success", title: t("已附加参考文件夹：{name}", { name: resource.name }) });
+        }
+      });
+    } catch (err) {
+      toast({
+        tone: "danger",
+        title: t("附加参考文件夹"),
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function removeReferenceFolder(resourceId: string) {
+    const owner = selected;
+    const project = activeProject;
+    if (!owner || !project || !availableScope) return;
+    const targetName = referenceFolders.find(folder => folder.id === resourceId)?.name ?? "";
+    try {
+      await queueReferenceFolderOperation(owner, async () => {
+        if (await updateReferenceFolderScope(owner, project.id, ids => ids.filter(id => id !== resourceId)) && targetName) {
+          toast({ tone: "info", title: t("已移除参考文件夹：{name}", { name: targetName }) });
+        }
+      });
+    } catch (err) {
+      toast({
+        tone: "danger",
+        title: t("参考文件夹"),
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
   const resources = availableScope?.resources.filter(resource => resource.permission === "read") ?? [];
   const searchSources = useQuery({queryKey: ["search-sources", selected],
     queryFn: () => api<{items: SearchSource[]}>(`/api/v2/conversations/threads/${encodeURIComponent(selected)}/search-sources`),
@@ -855,15 +1069,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     {selected&&<MessageAttachments key={selected} conversationId={selected}
       items={selectedAttachmentIds.flatMap(id=>attachments.data?.attachments.find(a=>a.id===id&&
         (a.permission==="read" || attachmentNeedsReselection(a)))??[])}
-      busy={busy||scopeBusy} onRemove={id=>void removeComposerAttachment(id)}/>}
-    {selected&&<div id="composer-attachment-manager" className="composer-attachment-manager" hidden={!attachmentsOpen}>
-      <header><strong>{t("管理附件")}</strong><button type="button" onClick={()=>setAttachmentsOpen(false)}>{t("关闭")}</button></header>
-      <AttachmentPane key={"attachments:"+selected} conversationId={selected} onBusyChange={setAttachmentBusy} onError={fail}
-        onChange={()=>currentScope.refetch()} incoming={incomingFiles?.owner===selected?incomingFiles:undefined}
-        onIncomingAccepted={consumeIncomingFiles}
-        draftIds={selectedAttachmentIds} onAttach={(id,imported)=>addAttachmentSelection(selected,id,imported)}
-        onRemoved={id=>attachmentRemoved(selected,id)}/>
-    </div>}
+      pending={pendingUploads} localPreviews={localPreviews}
+      busy={busy||scopeBusy} onRemove={id=>void removeComposerAttachment(id)}
+      onCancelPending={cancelPendingUpload}/>}
+    {selected && <LocalFileChips files={newChatFiles[selected] ?? []} busy={busy}
+      onRemove={id => removeNewChatFile(id, selected)}/>}
     <form className="cmain" onSubmit={e=>{e.preventDefault();if(!composing.current)send();}} onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer.files.length){e.preventDefault();void importFiles(Array.from(e.dataTransfer.files));}}}>
 
       <input ref={filePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void importFiles(files);}}/>
@@ -871,22 +1081,37 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <textarea ref={composerInput} id="agent-composer" rows={1} aria-describedby="composer-feedback" disabled={!!thread?.subtaskOf||!!thread?.archived} value={draft}
         placeholder={t("告诉 Agent 你想做什么…")}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
-        onPaste={e=>{const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();void importFiles(files);}}}
-        onKeyDown={e=>{if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}}}
-        onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));}}/>
+        onPaste={e=>{
+          const files=Array.from(e.clipboardData.files);
+          if(files.length){
+            e.preventDefault();
+            if (!importFiles(files).length) setError(t("正在提交，草稿仍可继续编辑。"), selected);
+            return;
+          }
+          if(Date.now()>plainPasteUntil.current){
+            const pasted=e.clipboardData.getData("text/plain");
+            const target=e.currentTarget;
+            if(pasted&&tryConvertMarkdownPaste(pasted,{start:target.selectionStart??draft.length,end:target.selectionEnd??draft.length},selected,target.value)){
+              e.preventDefault();
+            }
+          }
+        }}
+        onKeyDown={e=>{
+          if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='v'){plainPasteUntil.current=Date.now()+400;return;}
+          if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;
+          if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
+        }}
+        onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);}}/>
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
           disabled={!draftOwner || busy || currentScope.isPending} attachmentsBusy={scopeBusy} scopeRevision={availableScope?.revision}
           existingAttachments={attachments.error ? [] : (attachments.data?.attachments ?? []).filter(item=>
             item.permission==="read" && item.status==="ready" && !attachmentNeedsReselection(item) &&
             !selectedAttachmentIds.includes(item.id))}
+          referenceFolders={referenceFolders}
+          onAttachReferenceFolder={activeProject ? attachReferenceFolder : undefined}
+          onRemoveReferenceFolder={activeProject ? removeReferenceFolder : undefined}
           onPickFiles={pickComposerFiles} onAttach={id=>addAttachmentSelection(selected,id,false)} onAppend={appendComposerDraft}/>
-        {draftOwner && (attachmentsOpen || !!attachments.data?.attachments.length) &&
-          <button type="button" className="composer-attach-trigger" aria-label={t("管理附件")} title={t("管理附件")} aria-expanded={attachmentsOpen}
-            aria-controls="composer-attachment-manager" onClick={()=>setAttachmentsOpen(value=>!value)}>
-            <UiIcon name="paperclip" size="md"/>
-            {selectedAttachmentIds.length > 0 && <span className="composer-attach-count">{selectedAttachmentIds.length}</span>}
-          </button>}
         {permissionControl}
         <span className="cspacer"/>
         <ComposerModel key={"composer-model:" + selected} control={modelControl} onSettings={openSettings}
@@ -919,6 +1144,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         runtimeReadFailed={!!conversations.error} awaitingApproval={!!pendingApproval}
         sendFeedback={sendFeedback} idleHint={sendFeedback === emptyDraftFeedback}
         error={error || history.error?.message}
+        onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
         notice={history.data?.historyNotice || (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)}
         onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? scroll.toLatest : undefined}>
         {selected && thread && !thread.projectId && !thread.subtaskOf && !thread.readonlyEvidence && !thread.archived &&
@@ -954,17 +1180,25 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         {progress(close)}
       </>} onJump={round => historyNavigation.jumpToRound(selected, round.id, round)} onLatest={() => historyNavigation.toLatest(true)}/>}
     slots={{bar:selected ? bar : null,sidebar,caption,composer:selected ? composer : null,
-    feed:!selected ? <NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
+    feed:!selected ? <><input ref={newChatFilePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';addNewChatFiles(files);}}/><NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
             blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
             onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
-            addMenu={<ComposerAddMenu owner="" allowFiles={false} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={() => {}} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
+            attachments={<LocalFileChips files={newChatFiles[inputOwner] ?? []} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
+            onFiles={files => addNewChatFiles(files)}
+            onPasteText={(pasted, range) => tryConvertMarkdownPaste(pasted, range, "", draft)}
+            addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={accept => {
+              const input = newChatFilePick.current;
+              if (!input) return;
+              input.accept = accept;
+              input.click();
+            }} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
             permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
             onChange={destination.update}
             onText={text=>setDrafts(old=>({...old,[inputOwner]:text}))} onConfirm={sendFirst=>void confirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
               showConversation(setupRoute.returnTo);
               focusReader(setupRoute.returnTo);
-            } : undefined}>{recoverDrafts}</NewConversationHome> : <div className={`conversation-reading think-${look.think} output-${look.output}`}>
+            } : undefined}>{recoverDrafts}</NewConversationHome></> : <div className={`conversation-reading think-${look.think} output-${look.output}`}>
             {thread?.forkOf && <ForkOrigin key={"origin:"+selected} chat={thread} onOpen={showConversation}/>}
             <HistoryControls state={historyState}/>
             <ConversationTimeline key={selected} events={visibleHistory?.events || []} nativeRuns={historyBefore ? pastNativeRuns : currentNativeRuns}
@@ -1082,8 +1316,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       modelsUnavailable={!models.isPending && (!models.data?.effective?.main?.model || !!models.error)}
       executionError={execution.error}
       onPane={setWorkflowPane}
-      onScopeChanged={() => conversations.refetch()}
-      onScopeBusy={setProjectBusy}
       onError={fail}
       onAppendDraft={text => setDrafts(old => ({...old, [selected]: (old[selected] || "") + "\n" + text}))}
       onSelectConversation={showConversation}

@@ -907,7 +907,7 @@ def _prepare_source(root, target, lease, *, source_revision, readonly_source, tr
     return direct
 
 
-def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False, readonly_input=None):
+def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False, readonly_input=None, extra_pythonpath=()):
     """Start an actual Windows AppContainer or fail before any user code runs."""
     if os.name != "nt":
         raise W.Problem("sandbox_unavailable", "此平台尚无已验证隔离执行器，未降级执行", 503)
@@ -1075,7 +1075,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             safe['PYTHONDONTWRITEBYTECODE'] = '1'
         # A script starts with its own directory on sys.path. Add the project
         # roots from the copy so it can import sibling modules without host paths.
-        safe["PYTHONPATH"] = os.pathsep.join((str(target), str(target/"src")))
+        # Fixed parser workers may also import read-only shared dependencies.
+        safe["PYTHONPATH"] = os.pathsep.join((str(target), str(target/"src"), *(str(p) for p in extra_pythonpath)))
         safe.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary), USERPROFILE=str(target), HOME=str(target),
                     LOCALAPPDATA=str(scratch), APPDATA=str(target),
                     PATH=os.pathsep.join(map(str, [*runtime_paths, Path(os.environ.get("SystemRoot","C:/Windows"))/"System32"])))
@@ -1100,7 +1101,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             if dsh_probe=='no-cache':safe['NARB_DISABLE_NATIVE_CACHE']='1'
         with W.git_observation.phase('before_spawn'):
             validate()
-        lifecycle.link_runtime(base, runtime_paths)
+        lifecycle.link_runtime(base, [*runtime_paths, *extra_pythonpath])
         spawned = True  # No retry once process creation has been attempted.
         try:
             input_options = {"readonly_input": readonly_input} if readonly_input is not None else {}
@@ -1190,7 +1191,7 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
                     workspace_scope=workspace_scope, source_guard=source_guard, readonly_source=readonly_source,
                     source_revision=source_revision, python_utf8=python_utf8, record_view=record_view,
                     include_record=include_record, working_directory=working_directory, project_view=project_view,
-                    stage_git=stage_git, readonly_input=readonly_input)
+                    stage_git=stage_git, readonly_input=readonly_input, extra_pythonpath=extra_pythonpath)
                 result.startup_timings["reuseFallback"] = getattr(error, "code", "reset_failed")
                 return result
             raise
