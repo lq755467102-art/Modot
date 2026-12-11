@@ -22,7 +22,7 @@
                            --trace runs/self-portrait/trace.jsonl \
                            --max-turns 24
 """
-# 主要引用或加载入口包括 `harness_core.py`。
+# 桌面后端在 bin/server.py 启动同一入口。这里恢复会话、准备本轮输入，随后交给 L0 执行。
 
 from __future__ import annotations
 
@@ -345,6 +345,8 @@ def _prepare_execution_config(a, work_root, resume_p, session_p, readonly_questi
     """Resolve registered configuration and apply its runner settings."""
     from loop import execution_policy
 
+    # work_root 来自解析后的运行目录。桌面传入的 execution_config 绑定该目录已登记的会话。
+    # resume_p 和 session_p 来自启动参数，分别指向续跑目录或显式指定的会话目录。
     config = None
     bound_thread = execution_policy.binding(work_root)
     if bound_thread:
@@ -387,6 +389,7 @@ def _prepare_run_context(a, provider):
     from loop import execution_policy
     from loop.context_manager import discover_model_window, provider_capability_limit
 
+    # a.ctx 是本轮手动选定的 token 窗口，0 表示探测；provider 提供实际端点的窗口与输入上限。
     config = CH.load_config()
     api_window = discover_model_window(provider) or 0
     if int(getattr(a, "ctx", 0) or 0) <= 0:
@@ -712,6 +715,7 @@ def _persist_cli_task_input(
     """Store the effective requirements and the resumable input boundary together."""
     from loop import task_input
 
+    # _st 是会话重开时读到的检查点，incoming 是这次新增输入。保存时一并记下需求版本和可续跑消息。
     _input_kind = _task_input["kind"]
     _sess.task_input = _task_input
     _effective = task_input.effective(_st.get("effectiveRequirements") or {}, _task_input,

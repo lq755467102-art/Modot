@@ -16,6 +16,7 @@ _READS = {"inspect_code", "search_project_code", "read_project_resource"}
 _IDENTITY = re.compile("[0-9a-f]{32}")
 
 
+# 以一条模型消息中的完整 `tool_calls` 列表识别工具批次，消息投影后下标变化不影响这个键。
 def group_key(calls):
     return fingerprint(calls)
 
@@ -122,6 +123,8 @@ def _read_completed(messages, session, by_id, current, requirements, previous):
     return True
 
 
+# `context_manager.prepare` 在常规整理无收益时进入这里。`body` 是现在的请求视图，`original` 用于保存检查点原文。
+# 按调用顺序检查最老的完整只读批次及其历史和当前权限。可移出的调用和回执一起拿出请求，原文仍按检查点回读。
 def retire(provider, session, role, body, original, policy, capacity, checkpoint_id, should_stop, exhausted):
     """Select the oldest safe batches, pricing the authorized request after each removal."""
     from .context_view import _projection_state, prefix_version, project, prune_long_results

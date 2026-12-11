@@ -89,6 +89,8 @@ def fits_after_compaction(body, tokens, policy, capacity):
     return limit is not None and tokens < limit and only_submission_remains(body)
 
 
+# `capacity` 是宿主为当前模型算出的输入上限，`window` 是端点的总窗口，`output` 是这次请求预留的输出量，均以 token 计。
+# 只从总窗口扣输出预留。两类上限同时有值时取较小值。
 def input_limit(capacity, window, output):
     limits = [capacity] if capacity else []
     if window:
@@ -222,6 +224,8 @@ def catalogue_excerpt(body, kind):
                  and fragment in msg.get("content", "")), None)
 
 
+# `body` 来自 `context_manager.prepare`，带系统材料和当前发送的宿主标记。`policy` 来自当前端点的历史整理策略。
+# 最小请求已碰到整理线时才延后目录及辅助工具。基础工具、已选的工具组和本轮用过的工具仍保留。
 def plan_optional(session, provider, body, capacity, policy):
     core = getattr(session, "executor_core", None)
     if not getattr(core, "budget_groups", None) or not policy["threshold"]:
@@ -334,6 +338,8 @@ def block(session, role, budget, reason, limit_evidence=None, measurement=None):
     raise ContextBlocked(note)
 
 
+# `budget` 是同一请求的分项报告。`limit_evidence` 只有收到上游上下文拒绝后才由重试链路补入。
+# 依次核对输出是否挤满窗口、最小请求是否能放下、单算固定材料是否已经超限，错误据此指到具体分项。
 def check_required(session, provider, role, body, budget, limit_evidence=None):
     """Keep pressure on the existing history path unless the required rows already exhaust input."""
     limit = budget["inputLimit"]

@@ -4,6 +4,8 @@ Resolution is metadata-only. Opening registers the same directory; it does not
 copy source, initialize Git, grant Agent capabilities or choose an executor.
 """
 # 主要引用方包括 `workbench.py`。
+# 本模块把会话或项目中的可读代码资源解析成工作间入口，
+# 并为代码链接和桌面打开操作核对同一份检出目录。
 import json
 import mimetypes
 import os
@@ -17,7 +19,8 @@ from .filelock import FileLock
 from . import projects, workbench as W
 
 
-# 从会话进入时复用该会话的资源与范围版本。明确选择项目时，从项目登记中取得可读的代码根。
+# 路由按用户入口传入一个 ID。会话入口使用当前选中的资料范围；项目入口列出项目资源。
+# roots 的 resourceId 指向实际选择项，originResourceId 保留它在项目登记中的来源。
 def context(conversation_id=None, project_id=None):
     if any(value is not None and (not isinstance(value, str) or not value) for value in (conversation_id, project_id)):
         raise W.Problem('workroom_scope', '项目和会话身份须为非空字符串')
@@ -65,6 +68,8 @@ def context(conversation_id=None, project_id=None):
                 '此范围没有可读的代码目录。' if not roots else '')
 
 
+# body 来自工作间的目录选择请求。resourceId 和 scopeRevision 由上一次 context 返回；
+# 用它们核对选择，再登记实际路径，返回供文件及 Git 接口使用的 workspaceId。
 def open_root(body):
     if set(body) - {'conversationId', 'projectId', 'resourceId', 'scopeRevision', '_request_id'}:
         raise W.Problem('workroom_arguments', '工作间选择包含未知字段')
@@ -127,7 +132,6 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None):
     return view['scopeRevision'], *matches[0]
 
 
-# 打开或交接文件前再核对会话范围和原路径，以免检出切换后读到另一份同名文件。
 def _check_link_scope(conversation_id, scope_revision, base, relative, file):
     if (context(conversation_id)['scopeRevision'] != scope_revision
             or W.file_path_from_root(Path(base), relative) != file):
@@ -169,6 +173,8 @@ def linked_file(conversation_id, path, resource_id=None, scope_revision=None):
                 absolutePath=str(file), defaultOpen=file.suffix.lower().lstrip('.') in _DEFAULT_OPEN)
 
 
+# 参数沿用 linked_file 返回的绑定。absolute_path 是页面持有的上次解析结果，
+# 读取前重新按会话范围定位文件，并核对两次定位是否指向同一位置。
 def linked_file_content(conversation_id, path, resource_id, scope_revision, absolute_path):
     scope_revision, root, relative, file = _linked_path(conversation_id, path, resource_id, scope_revision)
     if Path(absolute_path) != file:

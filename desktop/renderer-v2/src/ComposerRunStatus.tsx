@@ -1,5 +1,3 @@
-// 根据发送、运行和提供方状态生成输入区反馈。
-// 主要引用方包括 `AgentHome.tsx`。
 import type { UiMessage } from "./uiMessages";
 import { useUiLanguage } from "./UiLanguage";
 import { useMemo, type ReactNode } from "react";
@@ -93,10 +91,11 @@ function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApp
   return providerStatus(events, runId) ?? waitingForBackground(events, runId) ?? { kind: "running", label: "运行中" };
 }
 
-export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, notice, onLatest, children }: RunFacts & {
+export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, onDismissError, notice, onLatest, children }: RunFacts & {
   sendFeedback: string;
   idleHint: boolean;
   error?: string;
+  onDismissError?: () => void;
   notice?: string;
   onLatest?: () => void;
   children?: ReactNode;
@@ -118,6 +117,11 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
       </span>
       <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}
         data-notice={!!message||undefined} title={message}>{message || (status && idleHint ? "" : sendFeedback)}</span>
+      {error && onDismissError && (
+        <button type="button" className="composer-error-dismiss" aria-label={t("关闭提示")} title={t("关闭提示")} onClick={onDismissError}>
+          <UiIcon name="close" size="sm" />
+        </button>
+      )}
       {children}
     </div>
     {onLatest

@@ -459,16 +459,180 @@ def _download_chunk(ident, rid, raw_offset):
         }
 
 
+# streamFinish 使用 streamBegin 分配的导入 ID；ready=True 时登记副本的同时选入会话。
+def _finish_stream(ident, body):
+    from . import attachment_stream, image_evidence
+
+    rid = body["streamFinish"]
+    ready = body.get("ready") is True
+    directory = import_directory(ident, rid)
+    with W._lock:
+        thread = projects.conversation(ident)
+        attachments = thread.get("attachments", {})
+        current = attachments.get(rid)
+        if current:
+            if (attachment_references.is_streamed_copy(current)
+                    and current["status"] in {"staged", "ready"}):
+                verify_reference(current)
+                if ready and current["status"] != "ready":
+                    def activate_existing(data):
+                        th = data["threads"][ident]
+                        entry = th["attachments"][rid]
+                        entry.update(status="ready", permission="read")
+                        th["resourceIds"] = list(dict.fromkeys(th.get("resourceIds", []) + [rid]))
+                        return entry
+                    entry = W.change_registry(activate_existing)
+                    if entry["mime"] in documents.FORMAT_BY_MIME:
+                        entry["document"] = documents.start(ident, rid)
+                    return attachment_references.public(entry)
+                return attachment_references.public(current) if ready else {"ok": True}
+            raise W.Problem("import_conflict", "此导入标识已对应会话中的附件。", 409)
+        if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+            raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+
+    completed = attachment_stream.finish(directory)
+    path = completed["path"]
+    ext, file_format = _file_format(path.name)
+    mime = (documents.FORMATS.get(file_format) or video_frames.FORMATS.get(file_format)
+            or {".txt": "text/plain", ".md": "text/markdown", ".png": "image/png"}.get(ext)
+            or "image/jpeg")
+    item = dict(id=rid, name=path.name, file=path.name, path=str(directory), kind="attachment",
+                storage=attachment_references.STREAMED_COPY, mime=mime, bytes=completed["bytes"],
+                hash=completed["hash"], fileIdentity=attachment_references.file_identity(completed["stat"]),
+                status="ready" if ready else "staged", permission="read" if ready else "none")
+    if mime.startswith("image/"):
+        item.update(image_evidence.streamed_image_metadata(item))
+    else:
+        with path.open("rb") as stream:
+            verify_reference(item, opened=stream)
+            header = stream.read(1024)
+        if file_format in video_frames.FORMATS and not video_frames.valid_signature(file_format, header):
+            raise W.Problem("invalid_video", "视频容器与文件扩展名不符")
+        if ((ext == ".pdf" and b"%PDF-" not in header)
+                or (ext in {".docx", ".xlsx"} and not header.startswith(b"PK"))):
+            raise W.Problem("invalid_document", "文件签名与文档扩展名不符")
+    verify_reference(item)
+
+    def add(registry):
+        th = registry["threads"].get(ident)
+        if not th or th.get("deletionPending"):
+            raise W.Problem("not_found", "对话不存在或正在删除", 404)
+        existing = th.get("attachments", {}).get(rid)
+        if existing:
+            if (attachment_references.is_streamed_copy(existing)
+                    and existing["status"] in {"staged", "ready"}):
+                verify_reference(existing)
+                activated = ready and existing["status"] != "ready"
+                if activated:
+                    existing.update(status="ready", permission="read")
+                    th["resourceIds"] = list(dict.fromkeys(th.get("resourceIds", []) + [rid]))
+                return existing, activated
+            raise W.Problem("import_conflict", "此导入标识已对应会话中的附件。", 409)
+        if len(th.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+            raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+        if not attachment_stream.is_pending(directory):
+            raise W.Problem("import_unavailable", "导入已取消，请重新选择文件", 409)
+        verify_reference(item)
+        th.setdefault("attachments", {})[rid] = item
+        if ready:
+            th["resourceIds"] = list(dict.fromkeys(th.get("resourceIds", []) + [rid]))
+        return item, ready
+
+    with W._lock:
+        entry, activated = W.change_registry(add)
+        if activated and entry["mime"] in documents.FORMAT_BY_MIME:
+            entry["document"] = documents.start(ident, rid)
+        return attachment_references.public(entry) if ready else {"ok": True}
+
+
+# preview 是会话附件 ID，thumbnail 仅决定返回缩略图还是预览图。
+def _preview_attachment(ident, body):
+    rid = body["preview"]
+    with W._lock:
+        item = _download_item(projects.conversation(ident), rid)
+    payload = _read_preview(ident, item, body)
+    with W._lock:
+        current = _download_item(projects.conversation(ident), rid)
+        if (any(item.get(key) != current.get(key) for key in ("path", "file", "hash", "fileIdentity"))
+                or item.get("document", {}).get("attempt") != current.get("document", {}).get("attempt")):
+            raise W.Problem("resource_changed", "资料在读取期间已变化，请重新打开预览", 409)
+    return payload
+
+
+def _read_preview(ident, item, body):
+    if item["mime"] in documents.FORMAT_BY_MIME:
+        return documents.read(ident, item, body.get("locator"), body.get("offset", 0))
+    if item["mime"] in video_frames.FORMAT_BY_MIME:
+        raise W.Problem("video_range_required", "请在会话中指定时间点或时间段读取视频画面")
+    if attachment_references.is_reference(item) or attachment_references.is_streamed_copy(item):
+        from . import image_evidence
+
+        if item["mime"] in image_evidence.SUPPORTED_MIMES:
+            image = image_evidence.read_streamed(item, thumbnail=body.get("thumbnail") is True)
+            return {"dataUrl": image["data_url"]}
+        page = attachment_references.read(item, body.get("offset", 0))
+        return {"text": page.get("text", ""), "nextOffset": page["nextOffset"]}
+    if item["mime"].startswith("image/"):
+        from . import image_evidence
+
+        candidate = W.file_path({"path": item["path"]}, item["file"])
+        with candidate.open("rb") as source:
+            data = source.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024 or W.digest(data) != item["hash"]:
+            raise W.Problem("resource_changed", "资料已变化，请重新导入", 409)
+        mime = item["mime"]
+        if body.get("thumbnail") is True:
+            fmt = "PNG" if mime == "image/png" else "JPEG"
+            try:
+                data = image_evidence.cached_thumbnail(item["hash"], data, fmt)
+            except (OSError, ValueError) as error:
+                raise W.Problem("invalid_attachment", "图片预览不可用", 415) from error
+            mime = "image/png"
+        return {"dataUrl": image_evidence.data_url(data, mime)}
+    if not item["mime"].startswith("text/"):
+        return {"text": item.get("preview", ""), "nextOffset": None}
+    offset = body.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise W.Problem("invalid_offset", "请提供有效的文件读取位置。")
+    with W.text_file_snapshot({"path": item["path"]}, item["file"]) as (stream, _, size):
+        if size > W.LIMIT or W.digest(stream.read(W.LIMIT + 1)) != item["hash"]:
+            raise W.Problem("resource_changed", "资料已变化，请重新导入", 409)
+        if offset > size:
+            raise W.Problem("invalid_offset", "读取位置超过文件末尾。")
+        page = W._page_contents(stream, offset, size, "page")
+    return {"text": page["text"], "nextOffset": page["nextOffset"] if page["hasMore"] else None}
+
+
+# The outer dispatch and this route share the same classification so mixed
+# requests cannot enter a mutating handler without its normal lock.
+def unlocked_post_action(body):
+    if "saveCopy" in body:
+        return "saveCopy"
+    if "streamFinish" in body and not (set(body) & {"streamBegin", "streamChunk"}):
+        return "streamFinish"
+    if body.get("preview") and not (set(body) & {
+        "streamBegin", "streamChunk", "streamFinish", "parse", "cancelParse",
+        "activate", "remove", "referencePath", "data",
+    }):
+        return "preview"
+    return None
+
+
 # 列表读取和资料变更各有入口；发布、启用和删除共用会话锁。
 def route(ident, method, body, *, query=None):
     if method == "GET":
         if query and query.get("download"):
             return _download_chunk(ident, query["download"][0], (query.get("offset") or [""])[0])
         return _route(ident, method, body)
+    action = unlocked_post_action(body) if method == "POST" else None
     if "saveCopy" in body:
         if method != "POST" or set(body) - {"saveCopy", "_request_id"}:
             raise W.Problem("invalid_import", "保存副本只能指定一个原件引用。")
         return 200, _save_copy(ident, body["saveCopy"])
+    if action == "streamFinish":
+        return 200, _finish_stream(ident, body)
+    if action == "preview":
+        return 200, _preview_attachment(ident, body)
     # Publish, activate and remove against the same serialized registry view,
     # including callers that bypass the HTTP dispatch lock.
     with W._lock:
@@ -530,38 +694,7 @@ def _route(ident, method, body):
             entry["document"] = documents.start(ident, rid)
         return 200, attachment_references.public(entry)
     if body.get("preview"):
-        item = t.get("attachments", {}).get(body["preview"])
-        if not item or item["permission"] != "read":
-            raise W.Problem("not_found", "资料不存在或已移除", 404)
-        if item["mime"] in documents.FORMAT_BY_MIME:
-            return 200, documents.read(ident, item, body.get("locator"), body.get("offset", 0))
-        if item["mime"] in video_frames.FORMAT_BY_MIME:
-            raise W.Problem("video_range_required", "请在会话中指定时间点或时间段读取视频画面")
-        if attachment_references.is_reference(item) or attachment_references.is_streamed_copy(item):
-            from . import image_evidence
-
-            if item["mime"] in image_evidence.SUPPORTED_MIMES:
-                image = image_evidence.read_streamed(item, thumbnail=body.get("thumbnail") is True)
-                return 200, {"dataUrl": image["data_url"]}
-            return 200, {"text": attachment_references.read(item, 0).get("text", "")}
-        if item["mime"].startswith("image/"):
-            from . import image_evidence
-
-            candidate = W.file_path({"path": item["path"]}, item["file"])
-            with candidate.open("rb") as source:
-                data = source.read(2 * 1024 * 1024 + 1)
-            if len(data) > 2 * 1024 * 1024 or W.digest(data) != item["hash"]:
-                raise W.Problem("resource_changed", "资料已变化，请重新导入", 409)
-            mime = item["mime"]
-            if body.get("thumbnail") is True:
-                fmt = "PNG" if mime == "image/png" else "JPEG"
-                try:
-                    data = image_evidence.decode(data, fmt, thumbnail=True)
-                except (OSError, ValueError) as error:
-                    raise W.Problem("invalid_attachment", "图片预览不可用", 415) from error
-                mime = "image/png"
-            return 200, {"dataUrl": image_evidence.data_url(data, mime)}
-        return 200, {"text": item.get("preview", "")}
+        return 200, _preview_attachment(ident, body)
     if body.get("download"):
         item = _download_item(t, body["download"])
         if attachment_references.is_reference(item):

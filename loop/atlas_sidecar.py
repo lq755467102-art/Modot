@@ -18,6 +18,7 @@ from .provider import Interrupted, Msg, OpenAICompatProvider, ProviderError, ass
 from .tools import Registry, Tool
 
 _DEBOUNCE = 1.2
+# 每档分别给出模型轮数和运行秒数。副核心在后台独立处理白话，不参加主会话的工具循环。
 _BUDGET = {"cold": (10, 120), "incremental": (4, 60), "targeted": (10, 120)}
 _ROUTE_FIELDS = ("base_url", "api_key", "model")
 _SAVE = "save_atlas_annotations"
@@ -92,6 +93,7 @@ def status(auth):
         return slot.snapshot()
 
 
+# 左侧 Atlas 图标只需要全局活动摘要：优先取最近更新的运行中任务，没有运行中任务时才取排队项。
 def active_summary():
     """Summarize whether any Atlas sidecar worker is queued or actively running."""
     with _CONDITION:
@@ -156,6 +158,8 @@ def _target_scope(target):
     raise ValueError("请选择图谱标注层级或节点")
 
 
+# auth 来自 native_atlas.authority。写回通知传已落盘的相对路径 changed_files；
+# 界面点击补全时传 target（层级或节点）并以 force 立即排队。snapshots 可复用调用方手上的已扫描快照。
 def maybe_schedule(auth, *, mode="cold", changed_files=(), force=False, snapshots=None, target=None):
     """Queue authenticated work without inspecting the checkout or connecting to a model."""
     if mode not in _BUDGET:
@@ -218,6 +222,7 @@ def _provider_error_message(failure):
     return _MESSAGES["error"]
 
 
+# slot 隔离一个会话所选检出的任务。新请求可取代旧任务，只有当前仍有效的任务才能更新终态。
 def _work(slot):
     while True:
         with _CONDITION:
@@ -640,6 +645,8 @@ def _incremental_schemas(schemas, reader, annotations):
 
 
 
+# 从 _work 接手已排队的任务，用它绑定的范围、模式和目标确定本次可读源码及待补白话。
+# guard 把取消、运行时限和资料范围复核串在一起，读取源码和写入注释时共用。
 def _generate(job):
     auth = job.auth
     mode = job.mode

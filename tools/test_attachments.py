@@ -291,6 +291,211 @@ class AttachmentTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(error.exception.kind, "image_input")
         self.assertFalse(error.exception.can_fallback)
 
+    def test_stream_finish_ready_activates_in_single_step(self):
+        from loop import projects, workbench as W
+
+        _, thread = self.call("POST")
+        ident = thread["id"]
+        url = f"/{ident}/attachments"
+        rid = uuid4().hex
+        raw = b"# Design Note\n\nSingle-step streamFinish activation.\n"
+
+        status, begun = self.call("POST", url, {
+            "streamBegin": rid,
+            "name": "design.md",
+            "bytes": len(raw),
+        })
+        self.assertEqual(status, 200, begun)
+        status, chunked = self.call("POST", url, {
+            "streamChunk": rid,
+            "offset": 0,
+            "data": base64.b64encode(raw).decode("ascii"),
+        })
+        self.assertEqual(status, 200, chunked)
+        status, finished = self.call("POST", url, {
+            "streamFinish": rid,
+            "ready": True,
+        })
+        self.assertEqual(status, 200, finished)
+        self.assertEqual(finished["id"], rid)
+        self.assertEqual(finished["status"], "ready")
+        self.assertEqual(finished["permission"], "read")
+        self.assertIn(rid, W.registry()["threads"][ident]["resourceIds"])
+        self.assertEqual(
+            projects.read_resource(ident, rid, "design.md")["text"],
+            raw.decode("utf-8"),
+        )
+
+    def test_preview_thumbnail_uses_lru_cache_and_honors_removal(self):
+        from PIL import Image
+        from loop import image_evidence
+
+        _, thread = self.call("POST")
+        ident = thread["id"]
+        url = f"/{ident}/attachments"
+        stream = BytesIO()
+        Image.new("RGB", (64, 48), "orange").save(stream, format="PNG")
+        encoded = base64.b64encode(stream.getvalue()).decode("ascii")
+        status, item = self.call("POST", url, {"name": "preview-cache.png", "data": encoded})
+        self.assertEqual(status, 200, item)
+
+        with image_evidence._preview_cache_lock:
+            image_evidence._preview_cache.clear()
+
+        status1, preview1 = self.call("POST", url, {"preview": item["id"], "thumbnail": True})
+        self.assertEqual(status1, 200, preview1)
+        self.assertTrue(preview1["dataUrl"].startswith("data:image/png;base64,"))
+        with image_evidence._preview_cache_lock:
+            self.assertEqual(len(image_evidence._preview_cache), 1)
+
+        status2, preview2 = self.call("POST", url, {"preview": item["id"], "thumbnail": True})
+        self.assertEqual(status2, 200, preview2)
+        self.assertEqual(preview2["dataUrl"], preview1["dataUrl"])
+
+        self.assertEqual(self.call("POST", url, {"remove": item["id"]})[0], 200)
+        status3, _ = self.call("POST", url, {"preview": item["id"], "thumbnail": True})
+        self.assertEqual(status3, 404)
+
+    def test_shared_dependencies_reuses_same_pool_directory(self):
+        from loop import parser_process
+
+        first = parser_process._shared_dependencies(("pypdf",))
+        second = parser_process._shared_dependencies(("pypdf",))
+        self.assertIsNotNone(first)
+        self.assertEqual(first, second)
+        self.assertTrue(first.is_dir())
+
+    def test_public_preview_allows_other_requests_and_rechecks_removed_attachment(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+        from PIL import Image
+        from loop import image_evidence
+
+        _, thread = self.call("POST")
+        url = f"/{thread['id']}/attachments"
+        image = BytesIO()
+        Image.new("RGB", (8, 6), "orange").save(image, format="PNG")
+        status, attachment = self.call("POST", url, {
+            "name": "in-flight-preview.png", "data": base64.b64encode(image.getvalue()).decode(),
+        })
+        self.assertEqual(status, 200, attachment)
+        entered, release = Event(), Event()
+        cached_thumbnail = image_evidence.cached_thumbnail
+
+        def paused_thumbnail(*args):
+            entered.set()
+            if not release.wait(8):
+                raise AssertionError("Preview fixture was not released")
+            return cached_thumbnail(*args)
+
+        with patch.object(image_evidence, "cached_thumbnail", side_effect=paused_thumbnail), ThreadPoolExecutor(2) as pool:
+            preview = pool.submit(self.call, "POST", url, {"preview": attachment["id"], "thumbnail": True})
+            try:
+                self.assertTrue(entered.wait(5))
+                status, _ = pool.submit(self.call, "POST").result(timeout=5)
+                self.assertEqual(status, 200)
+                status, _ = pool.submit(self.call, "POST", url, {"remove": attachment["id"]}).result(timeout=5)
+                self.assertEqual(status, 200)
+            finally:
+                release.set()
+            status, result = preview.result(timeout=5)
+        self.assertEqual((status, result.get("code")), (404, "not_found"))
+
+    def test_public_stream_finish_allows_other_requests_and_respects_cancel_on_busy_file(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from threading import Event
+        from unittest.mock import patch
+        from loop import attachment_stream, attachments, workbench as W
+
+        _, thread = self.call("POST")
+        ident, rid = thread["id"], uuid4().hex
+        url = f"/{ident}/attachments"
+        raw = b"upload awaiting SHA256"
+        self.assertEqual(self.call("POST", url, {"streamBegin": rid, "name": "pending.md", "bytes": len(raw)})[0], 200)
+        self.assertEqual(self.call("POST", url, {
+            "streamChunk": rid, "offset": 0, "data": base64.b64encode(raw).decode(),
+        })[0], 200)
+        directory = attachments.import_directory(ident, rid)
+        partial = directory / ".clipboard-upload.part"
+        entered, release = Event(), Event()
+        file_digest, unlink = attachment_stream.hashlib.file_digest, Path.unlink
+
+        def paused_digest(stream, algorithm):
+            entered.set()
+            if not release.wait(8):
+                raise AssertionError("Upload fixture was not released")
+            return file_digest(stream, algorithm)
+
+        def busy_partial(path, *args, **kwargs):
+            if path == partial:
+                raise PermissionError("fixture: upload hash has the file open")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(attachment_stream.hashlib, "file_digest", side_effect=paused_digest),
+            patch.object(Path, "unlink", busy_partial),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            finish = pool.submit(self.call, "POST", url, {"streamFinish": rid, "ready": True})
+            try:
+                self.assertTrue(entered.wait(5))
+                status, _ = pool.submit(self.call, "POST").result(timeout=5)
+                self.assertEqual(status, 200)
+                status, result = pool.submit(self.call, "POST", url, {"remove": rid}).result(timeout=5)
+                self.assertEqual((status, result.get("code")), (409, "attachment_cleanup_pending"))
+            finally:
+                release.set()
+            status, result = finish.result(timeout=5)
+        self.assertEqual((status, result.get("code")), (409, "import_unavailable"))
+        self.assertNotIn(rid, W.registry()["threads"][ident]["resourceIds"])
+        self.assertEqual(self.call("POST", url, {"preview": rid})[0], 404)
+        self.assertEqual(self.call("POST", url, {"remove": rid})[0], 200)
+        self.assertFalse((directory / "pending.md").exists())
+
+    def test_text_preview_pages_the_complete_attachment_for_each_storage_kind(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        _, thread = self.call("POST")
+        url = f"/{thread['id']}/attachments"
+        text = "a" * 16383 + "字🙂\r\n" + "续页🙂\n" * 12000 + "FILE_END\n"
+        raw = text.encode("utf8")
+        encoded = base64.b64encode(raw).decode()
+        originals = TemporaryDirectory(prefix="modot-preview-original-")
+        self.addCleanup(originals.cleanup)
+        local = Path(originals.name) / "reference.md"
+        local.write_bytes(raw)
+        status, direct = self.call("POST", url, {"name": "direct.md", "data": encoded})
+        self.assertEqual(status, 200, direct)
+        reference_id = uuid4().hex
+        status, reference = self.call("POST", url, {
+            "referencePath": str(local), "staged": True, "importId": reference_id,
+        })
+        self.assertEqual(status, 200, reference)
+        status, reference = self.call("POST", url, {"activate": reference_id})
+        self.assertEqual(status, 200, reference)
+        rid = uuid4().hex
+        self.assertEqual(self.call("POST", url, {"streamBegin": rid, "name": "streamed.md", "bytes": len(raw)})[0], 200)
+        self.assertEqual(self.call("POST", url, {"streamChunk": rid, "offset": 0, "data": encoded})[0], 200)
+        status, streamed = self.call("POST", url, {"streamFinish": rid, "ready": True})
+        self.assertEqual(status, 200, streamed)
+
+        for item in (direct, reference, streamed):
+            with self.subTest(attachment=item["name"]):
+                offset, pages = 0, []
+                while offset is not None:
+                    status, page = self.call("POST", url, {"preview": item["id"], "offset": offset})
+                    self.assertEqual(status, 200, page)
+                    pages.append(page["text"])
+                    next_offset = page["nextOffset"]
+                    if next_offset is not None:
+                        self.assertGreater(next_offset, offset)
+                    offset = next_offset
+                self.assertGreater(len(pages), 1)
+                self.assertEqual("".join(pages), text)
+
 
 if __name__ == "__main__":
     import unittest

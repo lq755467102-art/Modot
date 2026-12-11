@@ -41,6 +41,8 @@ def state_snapshot_content(name, values, *, notice=STATE_NOTICE):
     return f'[context-update:{name}:{fingerprint(value)}]\n{notice}\n{value}'
 
 
+# `values` 是调用方给的当前完整状态，`name` 区分来源。已有状态从带 `runtimeUpdate` 标记的历史消息恢复。
+# 新逻辑任务发完整快照，同一任务只追加变化和移除的键。
 def append_state_update(messages, name, values, *, notice=STATE_NOTICE, role='user'):
     """Append only changed state; do not rewrite a previously sent wire prefix."""
     prior = fold_state_updates(m.content for m in messages
@@ -216,6 +218,8 @@ def _refresh_project_notice(messages, value):
         messages.extend(current)
 
 
+# 主循环和 Provider 都从这里同步检查、项目动态和工作笔记。工作笔记必须匹配 `session.task_input` 的任务身份和当前资料范围。
+# `contractBasis.demandRevision` 记的是观察发生时的需求版本，和当前需求比对后才给笔记标明时效。
 def append_updates(session, role, messages):
     from .project_activity import model_check_log, model_notice
     # Native L0 already presents these checks in executor-work. Keep the full

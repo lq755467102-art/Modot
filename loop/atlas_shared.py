@@ -14,6 +14,8 @@ _pages = OrderedDict()
 _pages_lock = Lock()
 
 
+# project 是共享缓存里的条目，path 对应原检出。由用户确认打开时才进入 Modot 项目注册和会话资料绑定。
+# sv 由工作间路由传入，复用现行会话创建和范围设置。
 def _open(project, sv):
     if not project["available"]:
         raise W.Problem("resource_moved", "原检出目录已移动，当前只能预览保存的图谱。", 409)
@@ -49,6 +51,7 @@ def _open(project, sv):
             "scopeRevision": context["scopeRevision"], "path": match["path"]}
 
 
+# 列表只读共享元数据。这里按 project.revision 取出已保存的完整图谱，再为总览和符号分别生成分页内容。
 def _preview(store, project, section):
     key = (store.cache_root, project["id"], project["revision"])
     with _pages_lock:

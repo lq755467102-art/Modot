@@ -82,12 +82,14 @@ type CreationOptions = {
   refreshConversations: () => Promise<unknown>;
   showConversation: (id: string) => void;
   focusNewConversation: (id: string) => void;
+  uploadNewChatFiles: (owner: string, conversationId: string) => Promise<string[]>;
+  discardAttachmentSelection: (owner: string, ids: readonly string[]) => void;
 };
 
 export function useNewConversationCreation({
   selected, selectionRef, destination, composer, currentScope, defaultExecution, sendComposerMessage,
   getBlockedReason, destinationError, firstSendBlocked, setError, fail, refreshConversations,
-  showConversation, focusNewConversation,
+  showConversation, focusNewConversation, uploadNewChatFiles, discardAttachmentSelection,
 }: CreationOptions) {
   const { t } = useUiLanguage();
   const queryClient = useQueryClient();
@@ -182,14 +184,27 @@ export function useNewConversationCreation({
         setRevealedChat(record);
         focusNewConversation(record.id);
       }
-      if (next && attempt.firstMessage && outgoing && (!choice || scope)) {
+      let uploadedAttachmentIds: string[] = [];
+      let attachmentsReady = false;
+      try {
+        uploadedAttachmentIds = await uploadNewChatFiles(owner, record.id);
+        attachmentsReady = true;
+      } catch (failure) {
+        fail(failure, record.id);
+      }
+      // 建档和导入可以部分完成；首条消息等附件和工作范围都确认再发送。
+      if (attachmentsReady && next && attempt.firstMessage && outgoing && (!choice || scope)) {
         try {
-          scope ??= await api<ConversationScope>(threadRoute + "/scope");
+          scope = await api<ConversationScope>(threadRoute + "/scope");
           if (scope.projectId !== record.projectId ||
               attempt.body.workFolder && !scope.resources.some(resource => resource.kind === "code" && resource.permission === "read" && resource.write))
             throw Error("会话工作目录待核对，消息已保存在草稿。");
-          const result = await sendComposerMessage(record.id, attempt.firstMessage, next, scope.revision, attempt.id + "-first-message");
+          const result = await sendComposerMessage(
+            record.id, attempt.firstMessage, next, scope.revision, attempt.id + "-first-message",
+            uploadedAttachmentIds.length ? uploadedAttachmentIds : undefined,
+          );
           settleMessage(record.id, outgoing.id, result.runId);
+          discardAttachmentSelection(record.id, uploadedAttachmentIds);
           setDrafts(old => old[record.id] === attempt.firstMessage ? { ...old, [record.id]: "" } : old);
           persistDrafts();
         } catch (failure) {

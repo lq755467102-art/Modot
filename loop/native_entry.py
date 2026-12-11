@@ -31,6 +31,8 @@ def report_review_skipped(session):
     print("测试者：本轮档位未启用")
 
 
+# `bin/run-task.py` 用 `work_root` 传入本次运行目录，并标明会话执行、委派、约定起草或独立 CLI 的场景。
+# 这里衔接默认 L0 主循环。会话运行按场景装配执行核心或起草说明，独立 CLI 沿用启动方配置。
 class NativeEntry:
     interrupt_errors = (Interrupted,)
 
@@ -41,6 +43,8 @@ class NativeEntry:
         self.standalone = standalone
         self.core = None
 
+    # `system` 来自 CLI 启动流程已拼好的指令，`base_system` 是单独保留的基础指令，便于把记忆、技能和插件按来源计量。
+    # `messages` 来自会话续跑，`task_agent` 和 `task_parts` 为准备中的任务文本及来源。约定材料根据是否续跑加到对应位置。
     def prepare(self, registry, system, base_system, task_input, messages,
                 task_agent, task_parts, contract_dir, *, provider=None):
         brief = (agreement_context(str(contract_dir), planner_notes=self.standalone)

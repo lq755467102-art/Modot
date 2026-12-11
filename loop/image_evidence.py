@@ -3,6 +3,7 @@
 # 主要引用方包括 `projects.py` 和 `evidence.py`。
 
 import base64
+from collections import OrderedDict
 from contextlib import nullcontext
 from io import BytesIO
 import json
@@ -25,6 +26,11 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 TOOLS = {"read_project_resource", "inspect_code", "read_image", "read_artifact"}
 _streamed_slots = threading.BoundedSemaphore(2)
+# 预览与缩略图进程内有界 LRU 缓存（最多 64 项、仅缓存 <= 2 MiB 结果），避免反复拉起解码/沙箱进程
+_preview_cache_lock = threading.Lock()
+_preview_cache = OrderedDict()
+_PREVIEW_CACHE_MAX = 64
+_PREVIEW_CACHE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def decode(data, expected, *, thumbnail=False):
@@ -115,13 +121,72 @@ def streamed_image_metadata(item):
     return {key: result[key] for key in ("width", "height", "mime")}
 
 
+def _preview_cache_key(item, thumbnail):
+    """构造图片预览 LRU 缓存键，同时绑定内容哈希、文件身份指纹与是否缩略图标记。
+
+    参数:
+        item: 附件条目字典（含 `hash` 和可选 `fileIdentity`）。
+        thumbnail: 是否为缩略图请求（`bool`）。
+    返回:
+        可哈希的缓存键元组。
+    """
+    identity = item.get("fileIdentity")
+    identity_tuple = tuple(sorted(identity.items())) if isinstance(identity, dict) else None
+    return (item.get("hash"), identity_tuple, bool(thumbnail))
+
+
+def cached_thumbnail(digest, data, fmt):
+    """按内容哈希优先命中进程内缩略图 LRU 缓存；未命中时调用 `decode(..., thumbnail=True)` 生成并缓存。
+
+    参数:
+        digest: 图片内容 SHA-256 哈希字符串。
+        data: 已核对过完整性的图片原始二进制字节。
+        fmt: 期望 Pillow 格式名（`"PNG"` 或 `"JPEG"`）。
+    返回:
+        PNG 缩略图二进制字节串。
+    """
+    key = ("direct-thumb", digest, fmt)
+    with _preview_cache_lock:
+        hit = _preview_cache.get(key)
+        if hit is not None:
+            _preview_cache.move_to_end(key)
+            return hit
+    thumb = decode(data, fmt, thumbnail=True)
+    if len(thumb) <= _PREVIEW_CACHE_MAX_BYTES:
+        with _preview_cache_lock:
+            _preview_cache[key] = thumb
+            _preview_cache.move_to_end(key)
+            while len(_preview_cache) > _PREVIEW_CACHE_MAX:
+                _preview_cache.popitem(last=False)
+    return thumb
+
+
 def read_streamed(item, *, thumbnail=False):
+    from . import attachment_references
+
+    key = _preview_cache_key(item, thumbnail)
+    with _preview_cache_lock:
+        cached = _preview_cache.get(key)
+        if cached is not None:
+            _preview_cache.move_to_end(key)
+    if cached is not None:
+        attachment_references.verify(item)
+        return dict(cached, name=item["name"],
+                    source=dict(resourceId=item["id"], root=item["path"], originalHash=item["hash"]))
+
     result = _streamed_image(item, thumbnail=thumbnail)
     data = base64.b64decode(result["data"], validate=True)
-    return dict(name=item["name"], bytes=len(data), mime=result["mime"], format=result["format"],
-                width=result["width"], height=result["height"], hash=W.digest(data),
-                data_url=data_url(data, result["mime"]),
-                source=dict(resourceId=item["id"], root=item["path"], originalHash=item["hash"]))
+    payload = dict(name=item["name"], bytes=len(data), mime=result["mime"], format=result["format"],
+                   width=result["width"], height=result["height"], hash=W.digest(data),
+                   data_url=data_url(data, result["mime"]),
+                   source=dict(resourceId=item["id"], root=item["path"], originalHash=item["hash"]))
+    if len(data) <= _PREVIEW_CACHE_MAX_BYTES:
+        with _preview_cache_lock:
+            _preview_cache[key] = dict(payload)
+            _preview_cache.move_to_end(key)
+            while len(_preview_cache) > _PREVIEW_CACHE_MAX:
+                _preview_cache.popitem(last=False)
+    return payload
 
 
 def data_url(data, mime):

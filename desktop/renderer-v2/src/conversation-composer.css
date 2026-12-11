@@ -3,6 +3,12 @@
 .restored-legacy .composer-send-feedback{overflow-wrap:anywhere;min-width:0}
 .restored-legacy .composer-send-feedback[data-notice]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .restored-legacy .composer-send-feedback[role=alert]{color:var(--conversation-failed)}
+.restored-legacy .composer-error-dismiss{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  width:18px;height:18px;margin-inline-start:4px;padding:0;border:0;border-radius:var(--radius-full);
+  background:transparent;color:var(--conversation-failed);opacity:.75;cursor:pointer;
+}
+.restored-legacy .composer-error-dismiss:hover{opacity:1;background:var(--danger-subtle)}
 .restored-legacy .composer-key-hint{display:none;white-space:nowrap;font:inherit}
 .restored-legacy .cmain:focus-within .composer-key-hint{display:inline}
 .restored-legacy .composer-feedback .composer-latest{
@@ -86,6 +92,19 @@
 .composer-toolbar .composer-add-actions section > button:hover:not(:disabled) {background:var(--bg-hover)}
 .composer-add-actions button strong {display:block;font-weight:500;color:var(--fg-default)}
 .composer-add-actions button small {display:block;margin-block-start:2px;color:var(--fg-subtle);font-size:var(--text-2xs)}
+.composer-add-folder-row {
+  display:grid;grid-template-columns:28px minmax(0,1fr) 24px;align-items:center;gap:10px;
+  min-height:40px;padding:6px 8px;border-radius:var(--radius-md);
+}
+.composer-add-folder-row:hover {background:var(--bg-hover)}
+.composer-add-folder-copy {min-width:0}
+.composer-add-folder-copy strong {display:block;font-weight:500;font-size:var(--text-xs);color:var(--fg-default);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.composer-add-folder-copy small {display:block;margin-block-start:2px;font-size:var(--text-2xs);color:var(--fg-subtle);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.composer-add-folder-remove {
+  display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;
+  border:0;border-radius:var(--radius-full);background:transparent;color:var(--fg-subtle);cursor:pointer;
+}
+.composer-add-folder-remove:hover:not(:disabled) {background:var(--danger-subtle);color:var(--danger-text)}
 .composer-add-badge {
   display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;flex:none;
   border-radius:var(--radius-md);border:1px solid var(--border-hairline);background:var(--bg-hover);color:var(--fg-muted);
@@ -102,7 +121,6 @@
 .composer-add-actions svg {flex:none}
 .workroom-input-host .composer-add-actions {width:min(240px,60vw)}
 
-.composer-toolbar .composer-attach-trigger {position:relative;gap:4px;padding-inline:7px}
 .composer-attach-count {
   display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;
   border-radius:var(--radius-full);background:var(--accent-subtle);border:1px solid var(--accent-border);
@@ -120,6 +138,29 @@
   font-size:var(--text-xs);
 }
 .message-attachment:not(:has(.attachment-remove)) {padding-inline-end:10px}
+.message-attachment[data-clickable="true"] .attachment-meta {cursor:pointer}
+.message-attachment[data-clickable="true"]:hover {border-color:var(--border-control);background:var(--bg-surface-raised)}
+.message-attachment button.attachment-type-badge {padding:0;cursor:pointer}
+.message-attachment button.attachment-type-badge:disabled {cursor:default}
+.new-conversation-composer > .message-attachments {padding:10px 14px 2px;max-height:24vh;overflow:auto}
+.attachment-preview-bar {
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding-block-end:10px;margin-block-end:12px;border-block-end:1px solid var(--border-hairline);
+}
+.attachment-preview-meta {font-size:var(--text-xs);color:var(--fg-subtle);font-variant-numeric:tabular-nums}
+.attachment-preview-actions {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.attachment-preview-actions button {
+  height:var(--control-h-sm);padding:0 10px;border:1px solid var(--border-control);border-radius:var(--radius-md);
+  background:var(--bg-surface);color:var(--fg-default);font-size:var(--text-xs);cursor:pointer;
+}
+.attachment-preview-actions button:hover {background:var(--bg-hover)}
+.attachment-preview-note {margin:0 0 8px;font-size:var(--text-xs);color:var(--fg-muted)}
+.attachment-text-preview {max-height:66vh;overflow:auto;padding-inline-end:4px}
+.attachment-raw-preview {
+  margin:0;padding:12px;border-radius:var(--radius-md);border:1px solid var(--border-hairline);
+  background:var(--bg-canvas);color:var(--fg-default);font-family:var(--font-mono);
+  font-size:var(--text-xs);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;
+}
 .message-attachment .attachment-meta {display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .message-attachment .attachment-name {display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--fg-default)}
 .message-attachment .attachment-tags {display:flex;align-items:center;gap:4px;flex-wrap:wrap}
@@ -127,6 +168,9 @@
   display:inline-block;padding:0 5px;border-radius:var(--radius-sm);
   background:var(--bg-hover);color:var(--fg-muted);font-family:var(--font-mono);font-size:var(--text-2xs);font-weight:600;line-height:1.5;
 }
+.message-attachment .attachment-size {font-size:var(--text-2xs);color:var(--fg-subtle);font-variant-numeric:tabular-nums}
+.message-attachment .attachment-pending-label {font-size:var(--text-2xs);color:var(--accent-text);font-weight:500}
+.message-attachment[data-pending="true"] {border-color:var(--accent-border);background:var(--bg-surface-raised)}
 .message-attachment .attachment-reference-state {font-size:var(--text-2xs);color:var(--fg-subtle);overflow-wrap:anywhere}
 .message-attachment .attachment-reference-state[data-warn="true"] {color:var(--warning-text);font-weight:500}
 .message-attachment .attachment-type-badge {
@@ -138,20 +182,24 @@
 .message-attachment .attachment-type-badge[data-tone="success"] {background:var(--success-subtle);border-color:var(--success-border);color:var(--success-text)}
 .message-attachment .attachment-type-badge[data-tone="warning"] {background:var(--warning-subtle);border-color:var(--warning-border);color:var(--warning-text)}
 .message-attachment .attachment-thumbnail {
-  display:grid;place-items:center;width:36px;height:36px;flex:none;padding:0;overflow:hidden;
+  position:relative;display:grid;place-items:center;width:36px;height:36px;flex:none;padding:0;overflow:hidden;
   border:1px solid var(--border-hairline);border-radius:var(--radius-sm);color:var(--fg-muted);background:var(--bg-sidebar);cursor:pointer;
 }
+.message-attachment .attachment-pending-veil {
+  position:absolute;inset:0;background:color-mix(in srgb, var(--bg-canvas) 45%, transparent);
+}
+.message-attachment .attachment-pending-veil::after {
+  content:"";position:absolute;inset:10px;border-radius:var(--radius-full);
+  border:2px solid var(--accent);border-top-color:transparent;
+  animation:attachment-spin 0.8s linear infinite;
+}
+@keyframes attachment-spin {to {transform:rotate(1turn)}}
 .message-attachment .attachment-thumbnail img {display:block;width:100%;height:100%;object-fit:cover}
 .message-attachment .attachment-remove {
   position:absolute;inset:4px 4px auto auto;display:grid;place-items:center;width:20px;height:20px;padding:0;
   border:1px solid var(--border-hairline);border-radius:var(--radius-full);background:var(--bg-surface-raised);color:var(--fg-muted);cursor:pointer;
 }
 .message-attachment .attachment-remove:hover {background:var(--danger-subtle);border-color:var(--danger-border);color:var(--danger-text)}
-.composer-attachment-manager {position:absolute;inset:auto 0 calc(100% + 8px);z-index:var(--z-dropdown);max-height:min(350px,49vh);overflow:auto;padding:12px;border:1px solid var(--border-control);border-radius:var(--radius-lg);background:var(--bg-surface-raised);color:var(--fg-default);box-shadow:var(--shadow-lg)}
-.composer-attachment-manager > header {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-block-end:8px}
-.composer-attachment-manager .attachment-pane,.settings-page .project-scope {max-height:none;overflow:visible;border:0;margin:0;padding:0}
-.composer-attachment-manager .attachment-pane article {margin-block:6px}
-.composer-attachment-manager [role=status]:empty {display:none}
 .settings-page .workflow-nav {display:flex;flex-wrap:wrap;gap:6px;margin-block:8px 12px}
 .settings-page .workflow-nav [aria-pressed=true] {background:var(--app-selected)}
 .settings-page .workflow-options > :not([hidden]) + :not([hidden]) {margin-block-start:12px}
@@ -178,8 +226,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .composer-add-actions,
-  .composer-attachment-manager {
+  .composer-add-actions {
     animation: composer-pop-in var(--dur-fast) var(--ease-enter);
     transform-origin: bottom left;
   }

@@ -211,6 +211,8 @@ def _take_notices(session, limit: int = 4) -> list[str]:
     return out
 
 
+# `messages` 是要留给会话续跑的消息。工作状态先追加到这份列表，再为本次请求组装子任务回执和附件。
+# `submission_message` 指向本次发送的用户消息，`submission_attachments` 来自这条发送记录。`origins` 把替换后的请求消息连回原对象。
 def _prepare_model_messages(session, messages, *,
                             attachment_send, submission_message, attached_images, submission_attachments,
                             origins):
@@ -249,6 +251,8 @@ def _prepare_model_messages(session, messages, *,
     return submission
 
 
+# `_jobs` 来自同一条模型回复。`job['i']` 是调用在回复里的位置，`_exec` 返回 `(回执, 耗时毫秒)`。
+# 回退快照另按调用位置登记。后续仍按模型提交顺序记回执，即使只读工具先执行或提前完成。
 def _dispatch_tool_batch(_jobs, _exec, *, parallel_tools, tool_timeout,
                          _stop_step, review, _tool_cancel, _batch_wait, rec, turn):
     """先调度只读工具，再逐个执行其余工具，等待已启动的任务真实结束。"""
@@ -476,6 +480,8 @@ def _tool_result_message(job, result, *, session, turn, run_id, native, registry
     return Msg("tool", content, tool_call_id=job["cid"]), image
 
 
+# `outcome` 是本次运行已结算的结果，`messages` 是供下次续跑的消息对象。先落盘，再发结束事件。
+# 由外层负责交付时，本函数只登记执行者结束，整个会话仍可处于运行状态。
 def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
                      role_coordinator, execution_core, defer_outcome, record):
     """Persist the run checkpoint before announcing the end or invoking Stop."""
@@ -546,6 +552,8 @@ def _record_run_failure(error, *, review, runtime_completion, record):
     return "error", False
 
 
+# `task` 是启动方传入的任务目标，`task_message` 可携带本次用户消息及其来源。`resume_msgs` 来自上次落盘的会话检查点。
+# `turn` 是主循环的执行步编号。一步内可有 Provider 重试，一次运行可以包含多步及工具往返。
 def run(task: str, provider, registry, verify, *,
         system: str = "", max_turns: int = 0, max_same: int = 2,
         allow_danger: bool = False, trace_path: Path | None = None,

@@ -8,6 +8,8 @@ const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
 
+// route 来自渲染器的 API 调用或本模块的原生功能，可能含查询串。返回只用于分类的路径，
+// 真正转发时继续用原 route，保留查询参数以及名称里的编码。
 function apiPathname(route, method) {
   if (typeof route !== "string" || /[#\x00-\x20\x7f]/.test(route))
     throw Error("API route not exposed");
@@ -144,7 +146,10 @@ module.exports = function install({
     if (!['undo','redo','cut','copy','paste','selectAll'].includes(command)) throw Error('Invalid edit command');
     event.sender[command]();
   });
-  // 代理限定在本地 API 白名单及 GET/POST，渲染页不能据此发起任意地址的 HTTP 请求。
+  // 渲染器的 client.ts 提供 path、method 和 JSON body。path 在这里解构为 route。
+  // 发起方的 requestId 通过 X-Request-ID 送到后端，重试可以核对同一次操作。
+  // 返回 {status, body} 给调用方判读。
+  // 主进程自身也调用这个函数来完成保存文件、预览和退出等原生动作。
   async function request({ path: route, method = "GET", body, requestId }) {
     const pathname = apiPathname(route, method);
     if (!["GET", "POST"].includes(method)) throw Error("Invalid method");

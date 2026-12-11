@@ -1,6 +1,8 @@
 """Project membership and explicit read scopes, shared by user API and model tools."""
 
 # 主要引用方包括 `workbench.py` 和 `tools.py`。
+# 项目登记提供资料来源；会话选择决定当前范围；运行快照记录本轮开始时见到的授权。
+# 工作间展示当前范围，Agent 读写还会与运行快照交叉核对。
 
 from pathlib import Path
 from .windows_paths import io_path, resolve_path
@@ -57,6 +59,8 @@ def conversation(ident):
     return with_resource_snapshot(value)
 
 
+# resource 是会话工作树绑定的 ID，origin 是它在项目中替代的资料 ID。
+# 当前范围只解析 active 绑定，证据回读可解析 used 记录。
 def code_checkout(thread, resource, *, historical=False):
     for origin, binding in thread.get("codeWorktrees", {}).items():
         if binding["id"] != resource or binding["projectId"] != thread.get("projectId"):
@@ -129,6 +133,8 @@ def _preset_resources(thread, owner, available):
     return result
 
 
+# t 是已加载资料快照的会话记录。resourceIds 仍按项目原资料 ID 选择；
+# 对已绑定工作树的项，实际返回的资源 ID 和路径来自该检出目录。
 def _scope(t):
     p = project(t["projectId"]) if t.get("projectId") else None
     selected = t.get("resourceIds", [])
@@ -248,8 +254,6 @@ def run_code_permissions(scope, resource, captured, *, inherit_checkout=False):
     }
 
 
-# 会话路由提交候选项目和资源清单。
-# `subtasks.py` 与 `delegations.py` 核对会话能否接受调整，活动运行结束后才允许更新范围。
 def history_read_resources(ident):
     """Intersect the selected live grants with the grants frozen for this run."""
     selected = scope(ident)
@@ -285,6 +289,8 @@ def covers_reads(current, previous):
                for rid, binding in previous.items())
 
 
+# 会话路由在 body 提交候选项目和资源清单。先确认会话允许调整且当前轮已结束，
+# 再把前端传回的工作树 ID 归一到项目原资料 ID，保持 resourceIds 的持久化口径。
 def set_scope(ident, body, sv):
     t = conversation(ident)
     if t.get("scheduledPlanId"):

@@ -291,9 +291,9 @@ export function SourcesPane({ resources, web, search, currentRun, focusedRun, on
   const viewedRun = range && range !== "all" && range !== "current" ? range : currentRun;
   const runs = [...new Set(search.map(source => source.runId))];
   return <section className="side-content" aria-label="来源汇总">
-    <header><h2>来源</h2><button onClick={onAdd}>添加资料</button></header>
-    {!resources.length && !web.length && !search.length && <p>当前对话暂无可核对来源。</p>}
-    {!!resources.length && <section><h3>已选资料</h3><ul>{resources.map(resource => <li key={resource.id}>{resource.name}</li>)}</ul></section>}
+    <header><h2>来源</h2><button onClick={onAdd}>添加附件</button></header>
+    {!resources.length && !web.length && !search.length && <p>当前对话暂无来源记录。</p>}
+    {!!resources.length && <section><h3>当前参考与附件</h3><ul>{resources.map(resource => <li key={resource.id}>{resource.name}</li>)}</ul></section>}
     {!!web.length && <section><h3>网页引用</h3><ul>{web.map(item => <li key={item.url}>
       <strong>{item.title || "网页"}</strong> <small>{item.sent ? "已随消息发送" : "已加入草稿"}</small>
       <div className="side-source-url">{item.url}</div>

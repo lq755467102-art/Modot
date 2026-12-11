@@ -45,6 +45,8 @@ def _current(auth):
         return native_atlas_preview.workspace_snapshots(auth)
 
 
+# snapshot 是调用方读过的检出快照，annotations 是待应用的标注列表。
+# AnnotationStore 写入前会调用 before_replace，再核对源码版本与权限；guard 供后台任务检查取消和期限。
 def _write(auth, snapshot, annotations, *, clear=False, guard=None):
     if redact(annotations) != annotations:
         raise W.Problem("atlas_arguments", "白话标注包含敏感凭据，无法保存")
@@ -76,6 +78,8 @@ def _write(auth, snapshot, annotations, *, clear=False, guard=None):
             raise W.Problem("atlas_arguments", str(error)) from error
 
 
+# expected_revision 由副核心扫描时取得，read_fingerprints 记录这次模型实际读取过的相对文件及其指纹。
+# 文件和符号型标注都必须能回到这些已读文件，才能交给共享白话存储。
 def apply_sidecar_annotations(auth, expected_revision, annotations, *, read_fingerprints, guard=None):
     if guard is not None:
         guard()

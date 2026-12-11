@@ -1,5 +1,5 @@
 // 把原生文件夹选择交给项目入口，并将选中的目录绑定为项目资源。
-// 主要引用方包括 `AgentHome.tsx` 和 `ProjectScope.tsx`。
+// 由聊天页发起项目选择，文件夹路径来自桌面原生选择器。
 import {api} from './client';
 import type {Project} from './generated';
 

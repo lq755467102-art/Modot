@@ -1,5 +1,5 @@
 // 展示导入文档的解析状态、目录和可分页的文本摘录。
-// 主要引用方包括 `AttachmentPane.tsx`。
+// 由聊天附件预览打开，文档 ID 来自当前会话附件记录。
 import { useEffect, useRef, useState } from "react";
 import { api } from "./client";
 import type { Attachment, DocumentPreview } from "./generated";

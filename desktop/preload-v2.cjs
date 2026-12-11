@@ -3,6 +3,8 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+// client.ts 把页面的 API 请求包装为 data。聊天附件导入通过 uploadAttachmentFile
+// 登记本机引用时，额外传入一个 DOM File，也可能是由粘贴的 Markdown 生成的 File。
 function request(data, attachmentFile) {
   const body = data?.body;
   const invalidSelection = () => Promise.resolve({
@@ -19,7 +21,8 @@ function request(data, attachmentFile) {
     body?.staged !== true ||
     typeof body.importId !== "string"
   ) return invalidSelection();
-  // Only Electron's DOM File backing can introduce a local path into this request.
+  // 路径由 Electron 从 File 的磁盘来源取得。合成的 File 没有本机路径，
+  // 遇到 attachment_pathless，uploadAttachmentFile 会改为分块保存会话副本。
   let referencePath;
   try {
     referencePath = webUtils.getPathForFile(attachmentFile);
