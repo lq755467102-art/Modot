@@ -36,7 +36,7 @@ import os
 import time
 from pathlib import Path
 
-from .filelock import atomic_json
+from .filelock import FileLock, atomic_json
 from .windows_paths import io_path
 
 NAME = "control.json"
@@ -64,7 +64,15 @@ def path(sess_dir) -> Path:
     return Path(sess_dir) / NAME
 
 
-def request_stop(sess_dir, why: str = "", after_turn: bool = False, interrupt_model: bool = False) -> Path:
+def request_stop(
+    sess_dir,
+    why: str = "",
+    after_turn: bool = False,
+    interrupt_model: bool = False,
+    *,
+    target_pid: int | None = None,
+    target_run_id: str | None = None,
+) -> Path:
     """写一个停止请求。**只写不删** —— 停过这件事本身要留痕。
 
     `after_turn=True` 是「步边界暂停/插话」：当前执行步（模型调用 + 它要的工具）
@@ -78,8 +86,39 @@ def request_stop(sess_dir, why: str = "", after_turn: bool = False, interrupt_mo
         obj["after_turn"] = True
     if interrupt_model:
         obj["interrupt_model"] = True
-    atomic_json(p, obj)
+    if target_pid is not None:
+        obj["target_pid"] = int(target_pid)
+    if target_run_id:
+        obj["target_run_id"] = str(target_run_id)
+    with FileLock(p.parent / "control.lock"):
+        atomic_json(p, obj)
     return p
+
+
+def clear_stale(sess_dir, *, pid: int | None = None, run_id: str | None = None) -> bool:
+    """在控制文件锁内原子清理不属于当前进程/轮次的过期停止请求；若文件不存在或指向当前进程/轮次则绝不删除。"""
+    pp = Path(sess_dir)
+    target = pp if pp.name == NAME else path(pp)
+    with FileLock(target.parent / "control.lock"):
+        if not io_path(target).exists():
+            return False
+        try:
+            existing = json.loads(io_path(target).read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+        if isinstance(existing, dict):
+            tpid = existing.get("target_pid")
+            trid = existing.get("target_run_id")
+            if (pid is not None and tpid is not None and tpid == int(pid)) or (run_id and trid == str(run_id)):
+                return False
+        try:
+            io_path(target).unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            _log.warning("无法清除上一轮停止指令 %s：%s", target, error)
+            return False
 
 
 def clear(sess_dir) -> Path:
@@ -97,9 +136,11 @@ def clear(sess_dir) -> Path:
     pp = Path(sess_dir)
     target = pp if pp.name == NAME else path(pp)
     try:
-        io_path(target).unlink()
-    except FileNotFoundError:
-        pass
+        with FileLock(target.parent / "control.lock"):
+            try:
+                io_path(target).unlink()
+            except FileNotFoundError:
+                pass
     except OSError as error:
         _log.warning("无法清除上一轮停止指令 %s：%s", target, error)
     return target

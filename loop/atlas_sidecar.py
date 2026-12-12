@@ -15,7 +15,7 @@ from .tools import Registry, Tool
 
 from atlas_core.boundaries import checked_source, is_excluded
 from atlas_core.engine import _source_text, source_digest
-from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map
+from atlas_core.graph import build_annotation_plan, module_paths_map
 
 _DEBOUNCE = 1.2
 # 每档分别给出模型轮数和运行秒数。副核心在后台独立处理白话，不参加主会话的工具循环。
@@ -663,13 +663,10 @@ def _generate(job):
 
     guard()
     _report_step(job, "正在扫描源码快照与图谱结构…")
-    if not job.snapshots:
-        before, snapshot, _ = native_atlas_preview.workspace_snapshots(auth)
-    else:
-        before, snapshot = job.snapshots[:2]
-    guard()
-    notes = atlas_annotations.read_notes(auth)
-    graph = build_graph(before, snapshot, annotations=notes)
+    with atlas_annotations._source_errors():
+        before, snapshot, notes, graph = native_atlas_preview.annotation_graph(
+            auth, snapshots=job.snapshots, guard=guard,
+        )
     if not graph["overview"]["modules"]:
         return "idle", snapshot.revision, "此目录没有可解读的源码"
     _report_step(job, "正在梳理待补全的模块与关系清单…")

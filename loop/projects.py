@@ -567,7 +567,7 @@ def _read_document(ident, item, locator, offset):
 
 
 def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
-                  image_only=False, view=None, text_page=None, stopped=None, defer_video=False):
+                  image_only=False, view=None, text_page=None, stopped=None, defer_video=False, max_bytes=None):
     t, snap, r, root = _read_scope(conversation_id, resource_id)
     w = {"path": r["path"]}
     from . import attachment_references, documents, image_evidence, project_image_view, video_frames
@@ -713,6 +713,27 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
             if not live or live["path"] != r["path"]:
                 raise W.Problem("resource_denied", "读取期间授权已变化，未返回文件内容", 403)
             in_range = bool(result["text"])
+        elif max_bytes is not None:
+            # B16：超长指令等受限前缀读取仍走完整授权/快照/暂存草稿/底线链路，按字节上限截断并如实回执 clipped。
+            if staged:
+                raw = staged.read(relative, 0, max_bytes + 1)
+            else:
+                if not native.is_file():
+                    raise W.Problem("not_found", "不是可读取文件", 404)
+                with native.open("rb") as stream:
+                    raw = stream.read(max_bytes + 1)
+            clipped = len(raw) > max_bytes
+            head = raw[:max_bytes]
+            if b"\0" in head:
+                raise W.Problem("binary", "二进制/UTF-16 文件暂不支持文本读取", 415)
+            text = head.decode("utf-8-sig", "ignore")
+            result = {
+                "path": relative,
+                "text": text,
+                "revision": W.digest(head),
+                "clipped": clipped,
+            }
+            in_range = bool(text)
         else:
             if staged:
                 raw = staged.read(relative, 0, W.LIMIT + 1)

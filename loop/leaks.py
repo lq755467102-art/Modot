@@ -74,6 +74,15 @@ def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+def has_high_confidence_secret(text: str) -> bool:
+    """只匹配高置信度真实凭据形状（私钥块、sk-、AKIA、ghp_、xox-、AIza），避免误伤普通代码标识符。"""
+    t = str(text or "")
+    return bool(t and any(pat.search(t) for pat, _ in _PATTERNS))
+
+
+_CODE_IDENTIFIER = re.compile(r"^(?:[A-Z][a-z]+){2,}$|^[a-z_][a-z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_.]*$")
+
+
 def _config_spans(text):
     # Look at each maximal key token once. Retrying a growing prefix from
     # every word boundary makes concatenated streaming IDs quadratic.
@@ -88,7 +97,9 @@ def _config_spans(text):
         value = _CONFIG_VALUE.match(text, assignment.end())
         if value:
             consumed = value.end()
-            if not _PLACEHOLDER.match(value[0]):
+            token = value[0]
+            # 排除明显的代码表达式/类名（如 DefaultPasswordPolicy、os.environ.setdefault），仅拦截真实疑似密钥。
+            if not _PLACEHOLDER.match(token) and not _CODE_IDENTIFIER.match(token):
                 yield value.start(), consumed, _CONFIG_KIND
 
 

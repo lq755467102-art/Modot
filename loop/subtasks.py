@@ -214,7 +214,7 @@ def assign_nicknames(rows):
     return used
 
 
-def _source(parent, row):
+def _source(parent, row, *, strict_permission=False):
     if row.get('worker'):
         from .worker_plugins import check_grant
         check_grant(row)
@@ -237,8 +237,22 @@ def _source(parent, row):
         deadline=row['worker'].get('deadline')
         if deadline is not None and time.monotonic()>=deadline:
             raise W.Problem('worker_deadline','原委派已到执行截止',409)
-        if row['worker']['permissionRevision'] != permissions.profile(parent)['revision']:
-            raise W.Problem('permission_changed', '委派来源权限已变更', 403)
+        cur_prof = permissions.profile(parent)
+        if row['worker']['permissionRevision'] != cur_prof['revision']:
+            orig_mode = row['worker'].get('permissionMode')
+            cur_mode = cur_prof.get('mode')
+            orig_draft = row['worker'].get('permissionSandboxDraft')
+            # G2：跨父轮次委派在手动唤醒/运行期允许单纯权限升档（如 ask -> auto -> full 且未改变沙箱草稿策略）；
+            # 自动后台唤醒（strict_permission=True）与权限降级/缺失基线时仍严格拒绝。
+            upgraded = (
+                not strict_permission
+                and orig_mode in permissions.RANK
+                and cur_mode in permissions.RANK
+                and permissions.RANK[cur_mode] > permissions.RANK[orig_mode]
+                and (orig_draft is None or bool(cur_prof.get('sandboxDraft')) == bool(orig_draft))
+            )
+            if not upgraded:
+                raise W.Problem('permission_changed', '委派来源权限已变更', 403)
         if not live:
             # Preparation may still hold the copy loaded before the final checkpoint.
             latest=load(parent,row['id'])
@@ -253,15 +267,16 @@ def _source(parent, row):
         raise W.Problem("resource_revoked", "父任务所属项目已变化", 403)
     for original in row["resources"]:
         live = resources.get(original["id"])
+        # 允许权限升档（如 ask -> full 放开 write/execute），仅在目录/类型变更、读权撤销或原需写/执行权被收紧时中止子任务。
         if (
             not live
-            or any(
-                live.get(k) != original.get(k)
-                for k in ("path", "permission", "write", "execute", "kind")
-            )
-            or live["permission"] != "read"
+            or live.get("path") != original.get("path")
+            or live.get("kind") != original.get("kind")
+            or live.get("permission") != "read"
+            or (original.get("write") and not live.get("write"))
+            or (original.get("execute") and not live.get("execute"))
         ):
-            raise W.Problem("resource_revoked", "父任务资料授权已变化，子任务停止", 403)
+            raise W.Problem("resource_revoked", "父任务资料授权已收紧或移除，子任务停止", 403)
     return resources
 
 
@@ -1220,31 +1235,37 @@ def invoke(parent, operation, args, sv, validate_live):
 
 
 def _overview_text(value, limit):
-    """Use short prose only. Legacy technical output remains in the evidence store."""
+    """Sanitize short prose/coding titles and summaries without blanking filenames or backticks."""
     from .evidence_redaction import redact
 
     if not isinstance(value, str):
         return ""
-    text = value.strip()
-    if (not text or len(text) > limit or "\n" in text or "\r" in text
-            or re.search(r'[`/\\{}<>]|\b(?:https?:|traceback\b|diff\b|[\w-]+\.(?:py|tsx?|jsx?|md|txt|json|ya?ml|toml|css|html|exe)\b)', text, re.I)
-            or re.match(r'(?:def |class |import |return |print\(|\w+\s*=|\$ )', text)):
+    raw = value.strip()
+    if not raw:
         return ""
-    return redact(text)
+    if raw.startswith(("Traceback (most recent call last):", "diff --git ")) or re.match(
+        r"^(?:def |class |import |return |print\(|\$ )", raw
+    ):
+        return ""
+    # Strip fenced code blocks and flatten whitespace while preserving filenames/symbols.
+    cleaned = re.sub(r"```[\s\S]*?```", " ", raw)
+    cleaned = cleaned.replace("`", "")
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return ""
+    safe = redact(cleaned)
+    if len(safe) > limit:
+        safe = safe[: max(1, limit - 1)].rstrip() + "…"
+    return safe
 
 
 def _summary_text(value):
-    direct = _overview_text(value, 240)
-    if direct or not isinstance(value, str):
-        return direct
-    paragraph = value.strip().split("\n\n", 1)[0]
-    if "\n" in paragraph or "`" in paragraph:
+    if not isinstance(value, str) or not value.strip():
         return ""
-    for sentence in re.split(r"(?<=[。！？])|(?<=[.!?])\s+", paragraph)[:2]:
-        text = _overview_text(sentence, 240)
-        if text:
-            return text
-    return ""
+    paragraph = value.strip().split("\n\n", 1)[0]
+    if paragraph.startswith(("```", "Traceback (most recent call last):", "diff --git ")):
+        return ""
+    return _overview_text(paragraph, 240)
 
 
 def _overview(row):

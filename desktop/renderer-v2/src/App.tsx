@@ -236,9 +236,11 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     setSurface(value);
     return true;
   }
-  function openAtlasApp(target: AtlasOpenTarget) {
+  function openAtlasApp(target?: AtlasOpenTarget) {
     if (settingsPage || !switchSurface("atlas")) return;
-    setAtlasFocus({ ...target, serial: ++atlasFocusSerial.current });
+    if (target) {
+      setAtlasFocus({ ...target, serial: ++atlasFocusSerial.current });
+    }
   }
   function openSharedAtlasProject(target: AtlasSharedOpened) {
     if (!switchSurface("workbench")) return;
@@ -701,6 +703,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
         <PanelBoundary><Suspense fallback={<p role="status">{t("正在打开图谱应用…")}</p>}>
           <AtlasApplicationPage conversationId={conversationId} visible={surface === "atlas" && !settingsPage}
             atlasActivity={atlasActivity} focusRequest={atlasFocus}
+            onSelectBoundRoot={openAtlasApp}
             onClearFocusRequest={() => setAtlasFocus(undefined)} onFocusApplied={onAtlasFocusApplied}
             onOpenFile={openWorkroomFile} onAtlasWatch={setAtlasWatchOwner}
             onSelectConversation={onSelection} onOpenConversation={() => switchSurface("agent")}
@@ -720,7 +723,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
         <PanelBoundary><Suspense fallback={<p role="status">正在打开工作间…</p>}><WorkroomPage conversationId={conversationId} chromeCommand={command}
           fileRequest={workroomFile} rootRequest={sharedRoot?.conversationId === conversationId ? sharedRoot : undefined}
           onClearFileRequest={()=>{setWorkroomFile(undefined);setSharedRoot(undefined)}} onOpenConversation={()=>switchSurface('agent')}
-          onOpenFile={openWorkroomFile} onOpenFullAtlas={openAtlasApp} onAtlasWatch={setAtlasWatchOwner} atlasActivity={atlasActivity}
+          onOpenFile={openWorkroomFile} onOpenFullAtlas={openAtlasApp}
           visible={inWorkroom && !activeWorkroomPage} onHandoff={(value,newDraft,stayInWorkroom)=>{
           setHandoff({...value,id:++handoffSerial.current,owner:newDraft?"":conversationId});
           if(newDraft || !stayInWorkroom)switchSurface("agent");

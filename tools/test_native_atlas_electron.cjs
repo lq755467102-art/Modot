@@ -239,7 +239,7 @@ async function run() {
     const endpoint = "/api/v2/projects/" + project.id + "/resources";
     const resource = await api(endpoint, {kind:"code", path:roots[key]});
     await api(endpoint + "/" + resource.id + "/permission", {permission:"read",write:key === "a",execute:key === "a",confirm:true});
-    const thread = await api(threads, {title, projectId:project.id, permissionMode:"ask"});
+    const thread = await api(threads, {title, projectId:project.id, permissionMode:"auto"});
     await api(threads + "/" + thread.id + "/scope", {projectId:project.id, resourceIds:[resource.id]});
     return {thread, resource, endpoint:threads + "/" + thread.id};
   }
@@ -263,8 +263,12 @@ async function run() {
     const bound = node(".workroom-project-picker summary strong");
     await expect(visible(toggle) + " && " + bound + "?.textContent===" + q(expectedProject),
                  "Wait for the native workroom control in " + expectedProject);
-    await js("(()=>{const control=" + toggle + ";if(control.getAttribute('aria-pressed')!=='true')control.click()})()");
-    await expect(visible(host), "Wait for the Workroom Atlas to mount");
+    // 工作间已与图谱解耦：不再存在左侧「图谱」标签，点击顶部「图谱」按钮直接跳到专属图谱页。
+    assert.equal(await js("!!document.querySelector('[data-workroom-atlas-nav]')"), false,
+      "Workroom must no longer embed a duplicate Atlas sidebar tab");
+    await click(toggle, "Jump from Workroom to dedicated Atlas page");
+    await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host),
+                 "Wait for the dedicated Atlas surface to mount");
   }
   async function graphOverview(item) {
     const scope = await api("/api/v2/workroom?conversationId=" + item.thread.id);
@@ -396,7 +400,294 @@ async function run() {
       await click(atlas("[data-atlas-scope-btn]"), "Return to the scope menu");
       await click(atlas('[data-atlas-scope-option="working"]'), "Return to the working tree");
       await expect(atlas(".av-scope-label") + "?.textContent.includes('工作区')", "Restore the working view");
-      return {themes:["light","dark"], locales:["zh","en"], compared:"master"};
+
+      // 验证悬浮工具坞、隐藏重复品牌头，以及窄窗下详情栏自动切到底部抽屉并支持手动切换停靠模式。
+      await expect(visible(node("[data-atlas-floating-dock]")), "Show floating canvas dock");
+      assert.equal(await js(atlas(".av-shell") + "?.dataset.hideBrand"), "1");
+      await capture("atlas-full-1440");
+
+      await driver.page.call("Emulation.setDeviceMetricsOverride", {width:700,height:620,deviceScaleFactor:1,mobile:false});
+      await click(await searchSymbol("atlas_add_alpha"), "Open inspector in 700x620 narrow window");
+      await expect(atlas(".av-body") + "?.dataset.inspectorDock==='bottom'", "Auto-dock inspector to bottom on 700x620 window");
+      await capture("atlas-narrow-700-bottom");
+      await click(atlas('[data-atlas-inspector-dock="float"]'), "Switch inspector to float overlay at 700x620");
+      await expect(atlas(".av-body") + "?.dataset.inspectorDock==='float'", "Apply float inspector dock");
+      // A6 回归：700×620 窄窗下浮层详情面板绝不可与底部悬浮工具坞（含「编辑白话」按钮）重叠。
+      const overlap = await js(`(()=>{
+        const ins = (${atlas(".av-inspector")})?.getBoundingClientRect();
+        const dock = (${node("[data-atlas-floating-dock]")})?.getBoundingClientRect();
+        if (!ins || !dock) return { ok: false, reason: "missing" };
+        const ox = Math.max(0, Math.min(ins.right, dock.right) - Math.max(ins.left, dock.left));
+        const oy = Math.max(0, Math.min(ins.bottom, dock.bottom) - Math.max(ins.top, dock.top));
+        return { ok: ox * oy === 0, ox: Math.round(ox), oy: Math.round(oy), insBottom: Math.round(ins.bottom), dockTop: Math.round(dock.top) };
+      })()`);
+      assert.equal(overlap.ok, true, "Float inspector overlapped floating dock at 700x620: " + JSON.stringify(overlap));
+      await capture("atlas-narrow-700-float");
+      await click(atlas('[data-atlas-inspector-dock="right"]'), "Switch inspector back to right");
+      await expect(atlas(".av-body") + "?.dataset.inspectorDock==='right'", "Restore right inspector dock");
+      // 同步验证共享项目库：A5 回归（预览甲后乙在后台重发布产生 409 版本冲突，再点乙必须清空甲画布且顶栏/错误均归属乙）。
+      await driver.page.call("Emulation.setDeviceMetricsOverride", {width:1440,height:950,deviceScaleFactor:1,mobile:false});
+      await click(node("[data-atlas-shared-projects]"), "Open shared projects library");
+      await expect(visible(node("[data-atlas-shared-project]")), "Show shared projects selector");
+      const sharedList = await api("/api/v2/atlas/shared-projects");
+      const sharedA = sharedList.projects.find(p => p.path.toLowerCase() === roots.a.toLowerCase());
+      const sharedB = sharedList.projects.find(p => p.path.toLowerCase() === roots.b.toLowerCase());
+      assert.ok(sharedA && sharedB, "Both A and B must be present in shared library");
+      await click(node(`[data-atlas-shared-project="${sharedA.id}"]`), "Preview shared project A");
+      await expect(visible(node("[data-atlas-shared-preview]")) + " && " + visible(node("[data-atlas-shared-path]")), "Load shared project A preview");
+      await expect(`((${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "").includes("calc.py") || ((${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "").includes("atlas_add_alpha")`, "Confirm A graph rendered in shared canvas");
+      await capture("atlas-shared-1440");
+      // 在共享列表已加载后，给乙新增函数并同步重发布乙，使前端列表里乙的 revision 过期（触发 409 版本冲突）。
+      fs.writeFileSync(path.join(roots.b, "other.py"), "def atlas_beta_only():\n    return 1\n\ndef atlas_beta_v2():\n    return 2026\n", "utf8");
+      await graphOverview(b);
+      const updatedSharedB = (await api("/api/v2/atlas/shared-projects")).projects.find(p => p.id === sharedB.id);
+      assert.notEqual(updatedSharedB?.revision, sharedB.revision, "Shared B revision must advance before clicking stale list entry");
+      // 打开顶部单行选择器切换到乙，确认顶栏显示乙路径、出现版本冲突提示，且旧画布甲的独有文件/符号被彻底收起。
+      await js(`(()=>{const d = document.querySelector(".atlas-shared-picker"); if (d) { d.open = true; d.dispatchEvent(new Event("toggle")); }})()`);
+      await click(node(`[data-atlas-shared-project="${sharedB.id}"]`), "Switch to stale-revision shared project B");
+      await expect(`(${node("[data-atlas-shared-path]")})?.textContent?.toLowerCase() === ${q(roots.b.toLowerCase())}`, "Header switches to B path");
+      await expect(`((${node("[data-atlas-shared-preview]")})?.shadowRoot?.querySelector(".av-status-msg")?.classList.contains("is-error"))`, "Show B version conflict error");
+      const staleLeak = await js(`(()=>{
+        const txt = (${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "";
+        return txt.includes("atlas_add_alpha") || txt.includes("calc.py");
+      })()`);
+      assert.equal(staleLeak, false, "Stale project A nodes/files leaked after switching to conflicting shared project B");
+      await click(node("[data-atlas-shared-projects]"), "Return from shared projects to live Atlas");
+      await expect(visible(node("[data-modot-atlas-preview]")) + " && " + visible(node("[data-atlas-edit-summary]")),
+                   "Return to live Atlas canvas and finish loading");
+
+      // A4 回归：保留甲会话与甲图谱，在工作间把项目切到乙（已有会话）以及丁（无活跃会话），点「图谱」必须分别带到乙图谱和丁专属引导。
+      const rootD = path.join(out, "project-d-no-session");
+      fs.mkdirSync(rootD, { recursive: true });
+      fs.writeFileSync(path.join(rootD, "solo.py"), "def atlas_delta_solo():\n    return 4\n", "utf8");
+      const projD = await api("/api/v2/projects", { name: "Atlas 丁 · 无会话" });
+      const resD = await api("/api/v2/projects/" + projD.id + "/resources", { kind: "code", path: rootD });
+      await api("/api/v2/projects/" + projD.id + "/resources/" + resD.id + "/permission", { permission: "read", write: false, execute: false, confirm: true });
+
+      const bProjectId = (await api("/api/v2/workroom?conversationId=" + b.thread.id)).project.id;
+      const rootB2 = path.join(fixture, "checkout-b-second");
+      fs.mkdirSync(rootB2);
+      fs.writeFileSync(path.join(rootB2, "second.py"), "# Second B root\n\ndef atlas_beta_second():\n    return 42\n");
+      const resourcesB = "/api/v2/projects/" + bProjectId + "/resources";
+      const b2 = await api(resourcesB, {kind:"code", path:rootB2});
+      await api(resourcesB + "/" + b2.id + "/permission", {permission:"read", write:false, execute:false, confirm:true});
+      await api(b.endpoint + "/scope", {projectId:bProjectId, resourceIds:[b.resource.id, b2.id]});
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Switch to Workroom while Chat A stays active");
+      await expect(visible(node('[data-surface="workbench"]')), "Show Workroom surface");
+      // 1) 工作间切换到乙项目（与甲会话解耦）
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = ${q(bProjectId)}; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`document.querySelector('[data-surface="workbench"] .workroom-project-picker summary strong')?.textContent === ${q(names.b)}`, "Workroom switches to project B");
+      await click(node(button), "Click Workroom Atlas button on project B");
+      await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host), "Open Atlas page for project B");
+      await searchSymbol("atlas_beta_only");
+
+      // 主聊天保留在甲。图谱里仅切换乙的代码根，检查每次读取和实际打开的源码。
+      const picker = node('[data-surface="atlas"] .workroom-project-picker');
+      const readOverviews = () => JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests
+        .filter(r => new URL(r.path, "http://localhost").searchParams.get("section") === "overview");
+      const startB2 = readOverviews().length;
+      await click(picker + ".querySelector('summary')", "Open project B picker in Atlas");
+      const selectRoot = picker + ".querySelector('select[aria-label=项目代码目录]')";
+      await expect(visible(selectRoot) + " && " + selectRoot + ".value===" + q(b.resource.id), "B starts on its first root");
+      await js(`(()=>{const field=${selectRoot};field.value=${q(b2.id)};field.dispatchEvent(new Event("change",{bubbles:true}));})()`);
+      await wait(() => readOverviews().length > startB2, 15000);
+      const requestedB2 = () => readOverviews().slice(startB2).every(request => {
+        const url = new URL(request.path, "http://localhost");
+        return request.status === 200 && url.pathname === b.endpoint + "/atlas-preview"
+          && url.searchParams.get("resourceId") === b2.id;
+      });
+      assert.ok(requestedB2(), "Selecting B2 must stay in B: " + JSON.stringify(readOverviews().slice(startB2)));
+      await expect(picker + ".querySelector('summary').title===" + q(rootB2), "Show the selected B2 checkout");
+      await click(await searchSymbol("atlas_beta_second"), "Locate B2's unique symbol");
+      await click(atlas('[data-atlas-code-tab="source"]'), "Show the B2 source");
+      await click(atlas("[data-atlas-preview-open-source]"), "Open second.py from Atlas");
+      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_beta_second') && (" + cm +
+        ")?.state.doc.lineAt((" + cm + ").state.selection.main.head).number===3", "Open second.py at line 3");
+      assert.ok(requestedB2(), "The Atlas owner must remain on B while opening the source");
+      await click(node('.surface-navigation [aria-label="对话"]'), "Check the active chat after opening B2");
+      await expect(node(".conversation-header") + "?.textContent.includes(" + q(names.a) + ")", "Keep the main chat on A");
+
+      // 2) 工作间切换到无活跃会话的丁项目，点「图谱」必须展示丁专属绑定引导，而不是回到甲图谱！
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Return to Workroom to select sessionless project D");
+      await expect(visible(node('[data-surface="workbench"]')), "Show Workroom surface for D");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = ${q(projD.id)}; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`document.querySelector('[data-surface="workbench"] .workroom-project-picker summary strong')?.textContent === "Atlas 丁 · 无会话"`, "Workroom switches to sessionless project D");
+      await click(node(button), "Click Workroom Atlas button on sessionless project D");
+      await expect(visible(node('[data-surface="atlas"] [data-atlas-empty-guide]')) + ` && (document.querySelector('[data-surface="atlas"] [data-atlas-empty-guide]')?.textContent || "").includes("Atlas 丁 · 无会话")`, "Show project D's own binding guide instead of project A");
+
+      // 3) A4 二次复核回归：同项目存在「较早原目录会话」与「较新独立工作树会话」（两棵检出各放独有符号），主聊天保持甲。
+      //    分别从原目录与独立工作树点顶部「图谱」并点「源码」，以及验证无匹配原目录会话时绝不误用独立工作树会话。
+      const rootMulti = path.join(out, "project-multi-checkout");
+      fs.mkdirSync(rootMulti, { recursive: true });
+      fs.writeFileSync(path.join(rootMulti, "orig_only.py"), "def atlas_multi_orig_only():\n    return 101\n", "utf8");
+      const gitMulti = (...args) => execFileSync(git, ["-C", rootMulti, "-c", "user.name=Atlas Fixture", "-c", "user.email=atlas@fixture.invalid", "-c", "commit.gpgsign=false", ...args], { windowsHide: true, encoding: "utf8" });
+      gitMulti("init", "-b", "master");
+      gitMulti("add", ".");
+      gitMulti("commit", "-m", "original checkout");
+      const projMulti = await api("/api/v2/projects", { name: "Atlas 戊 · 多检出" });
+      const resMulti = await api("/api/v2/projects/" + projMulti.id + "/resources", { kind: "code", path: rootMulti });
+      await api("/api/v2/projects/" + projMulti.id + "/resources/" + resMulti.id + "/permission", { permission: "read", write: true, execute: false, confirm: true });
+      const olderThread = await api(threads, { title: "戊 · 原目录早会话", projectId: projMulti.id, permissionMode: "auto" });
+      await api(threads + "/" + olderThread.id + "/scope", { projectId: projMulti.id, resourceIds: [resMulti.id] });
+      await sleep(1100);
+      const newerThread = await api(threads, { title: "戊 · 独立工作树新会话", projectId: projMulti.id, permissionMode: "auto" });
+      const newerEp = threads + "/" + newerThread.id;
+      await api(newerEp + "/scope", { projectId: projMulti.id, resourceIds: [resMulti.id] });
+      const wtPlan = await api(newerEp + "/worktree-session?resource=" + resMulti.id);
+      assert.deepEqual(wtPlan.blocked, []);
+      const wtSwitched = await api(newerEp + "/worktree-session", { resourceId: resMulti.id, token: wtPlan.token, confirm: true });
+      assert.equal(wtSwitched.state, "switched");
+      assert.notEqual(wtSwitched.path.toLowerCase(), rootMulti.toLowerCase());
+      fs.writeFileSync(path.join(wtSwitched.path, "wt_only.py"), "def atlas_multi_wt_only():\n    return 202\n", "utf8");
+      const wtCtx = await api("/api/v2/workroom?conversationId=" + newerThread.id);
+      const wtRoot = wtCtx.roots.find(r => r.path.toLowerCase() === wtSwitched.path.toLowerCase());
+      assert.ok(wtRoot, "Independent worktree root must exist");
+
+      // 3a) 正向：主聊天保持甲，工作间选戊（原目录），点「图谱」必须命中较早原目录会话的 atlas_multi_orig_only，且点源码打开 orig_only.py。
+      const reqBeforeOrig = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.length;
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Switch to Workroom for multi-checkout original dir");
+      await expect(visible(node('[data-surface="workbench"]')), "Show Workroom surface for multi-checkout");
+      await expect(`Array.from(document.querySelectorAll('[data-surface="workbench"] .workroom-project-picker select[aria-label="工作间项目"] option')).some(o=>o.value===${q(projMulti.id)})`, "Wait for multi-checkout project option");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = ${q(projMulti.id)}; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`document.querySelector('[data-surface="workbench"] .workroom-project-picker summary strong')?.textContent === "Atlas 戊 · 多检出"`, "Workroom selects multi-checkout original dir");
+      await click(node(button), "Jump to Atlas from original checkout of multi-checkout project");
+      await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host), "Mount Atlas for original checkout");
+      await click(await searchSymbol("atlas_multi_orig_only"), "Find and open original checkout unique symbol");
+      const reqAfterOrig = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.slice(reqBeforeOrig);
+      assert.ok(reqAfterOrig.some(r => r.path.includes(olderThread.id) && r.path.includes("section=overview") && r.status === 200),
+        "Original checkout jump must hit older original-dir thread with 200: " + JSON.stringify(reqAfterOrig));
+      assert.equal(reqAfterOrig.some(r => r.path.includes(newerThread.id)), false,
+        "Original checkout jump must never send Atlas request to newer worktree thread: " + JSON.stringify(reqAfterOrig));
+      await click(atlas('[data-atlas-code-tab="source"]'), "Show original checkout symbol source");
+      await click(atlas("[data-atlas-preview-open-source]"), "Open orig_only.py from Atlas");
+      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_multi_orig_only')", "Open orig_only.py in Workroom");
+
+      // 3b) 反向对照：先从独立工作树会话的工作间点「图谱」并点「源码」，验证命中 atlas_multi_wt_only；
+      //     再把主聊天切回甲，给戊增加第二个同仓 worktree 检出目录（由新会话授权），在主聊天始终留在甲的前提下于工作间切到该独立工作树点「图谱」，验证命中其独有符号且主聊天仍在甲。
+      const reqBeforeWt = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.length;
+      await click(node('.surface-navigation [aria-label="对话"]'), "Switch to chat to open independent worktree thread");
+      const wtRow = node("[data-conversation-id=" + q(newerThread.id) + "] > button");
+      if (!(await js(visible(wtRow)))) {
+        await click(node('.sidebar-project-toggle[aria-label="Atlas 戊 · 多检出"][aria-expanded=false]'), "Expand project multi-checkout");
+      }
+      await click(wtRow, "Select newer independent worktree thread");
+      await expect(node(".conversation-header") + "?.textContent.includes('独立工作树新会话')", "Open worktree thread");
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Open Workroom on independent worktree");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = "follow"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(visible(node('[data-surface="workbench"]')) + ` && document.querySelector('[data-surface="workbench"] .project-workroom')?.innerText.includes("wt_only.py")`, "Workroom shows wt_only.py");
+      await click(node(button), "Jump to Atlas from independent worktree");
+      await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host), "Mount Atlas for independent worktree");
+      await click(await searchSymbol("atlas_multi_wt_only"), "Find and open independent worktree unique symbol");
+      const reqAfterWt = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.slice(reqBeforeWt);
+      assert.ok(reqAfterWt.some(r => r.path.includes(newerThread.id) && r.path.includes(wtRoot.resourceId) && r.path.includes("section=overview") && r.status === 200),
+        "Worktree jump must hit newer worktree thread with 200: " + JSON.stringify(reqAfterWt));
+      await click(atlas('[data-atlas-code-tab="source"]'), "Show worktree symbol source");
+      await click(atlas("[data-atlas-preview-open-source]"), "Open wt_only.py from Atlas");
+      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_multi_wt_only')", "Open wt_only.py in Workroom");
+
+      // 3b-2) 主聊天切回甲且绝不离开甲，工作间选戊的第二个同仓 Git worktree 根目录，点「图谱」必须精准命中该 worktree 的会话与独有符号且主聊天仍在甲。
+      const wt2Dir = path.join(out, "project-multi-wt2");
+      gitMulti("worktree", "add", "--detach", wt2Dir, "HEAD");
+      fs.writeFileSync(path.join(wt2Dir, "wt2_only.py"), "def atlas_multi_wt2_only():\n    return 303\n", "utf8");
+      const resWt2 = await api("/api/v2/projects/" + projMulti.id + "/resources", { kind: "code", path: wt2Dir });
+      await api("/api/v2/projects/" + projMulti.id + "/resources/" + resWt2.id + "/permission", { permission: "read", write: false, execute: false, confirm: true });
+      const wt2Thread = await api(threads, { title: "戊 · 第二工作树会话", projectId: projMulti.id, permissionMode: "auto" });
+      await api(threads + "/" + wt2Thread.id + "/scope", { projectId: projMulti.id, resourceIds: [resWt2.id] });
+      await showChat(a);
+      const reqBeforeWt2 = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.length;
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Open Workroom while main chat stays on A");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = ${q(projMulti.id)}; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`Array.from(document.querySelectorAll('[data-surface="workbench"] .workroom-project-picker select[aria-label="项目代码目录"] option')).some(o=>o.value===${q(resWt2.id)})`, "Wait for wt2 root option");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const rootSel = picker?.querySelector('select[aria-label="项目代码目录"]');
+        if (rootSel) { rootSel.value = ${q(resWt2.id)}; rootSel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`document.querySelector('[data-surface="workbench"] .project-workroom')?.innerText.includes("wt2_only.py")`, "Workroom switches to wt2 directory");
+      await click(node(button), "Jump to Atlas from wt2 directory while main chat stays on A");
+      await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host), "Mount Atlas for wt2 directory");
+      await click(await searchSymbol("atlas_multi_wt2_only"), "Find and open wt2 unique symbol");
+      const reqAfterWt2 = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.slice(reqBeforeWt2);
+      assert.ok(reqAfterWt2.some(r => r.path.includes(wt2Thread.id) && r.path.includes(resWt2.id) && r.path.includes("section=overview") && r.status === 200),
+        "wt2 jump must hit wt2Thread with 200: " + JSON.stringify(reqAfterWt2));
+      await click(atlas('[data-atlas-code-tab="source"]'), "Show wt2 symbol source");
+      await click(atlas("[data-atlas-preview-open-source]"), "Open wt2_only.py from Atlas");
+      await expect("(" + cm + ")?.state.doc.toString().includes('def atlas_multi_wt2_only')", "Open wt2_only.py in Workroom");
+      // 切回对话页确认主聊天全程仍在甲。
+      await click(node('.surface-navigation [aria-label="对话"]'), "Verify main chat stayed on A");
+      await expect(node(".conversation-header") + "?.textContent.includes(" + q(names.a) + ")", "Main chat remained on A");
+
+      // 3c) 无匹配原目录会话（仅存在独立工作树会话）时，从原目录点图谱绝不能误选独立工作树会话，必须展示绑定引导。
+      await api(threads + "/" + olderThread.id + "/archive", { archived: true });
+      const reqBeforeMissing = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.length;
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Return to Workroom after archiving original-dir thread");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = ${q(projMulti.id)}; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`Array.from(document.querySelectorAll('[data-surface="workbench"] .workroom-project-picker select[aria-label="项目代码目录"] option')).some(o=>o.value===${q(resMulti.id)})`, "Wait for original dir root option");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const rootSel = picker?.querySelector('select[aria-label="项目代码目录"]');
+        if (rootSel) { rootSel.value = ${q(resMulti.id)}; rootSel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      await expect(`document.querySelector('[data-surface="workbench"] .project-workroom')?.innerText.includes("orig_only.py")`, "Workroom selects original dir with no active original session");
+      await click(node(button), "Click Workroom Atlas when only worktree sessions exist");
+      await expect(visible(node('[data-surface="atlas"] [data-atlas-empty-guide]')) + ` && (document.querySelector('[data-surface="atlas"] [data-atlas-empty-guide]')?.textContent || "").includes("Atlas 戊 · 多检出")`, "Show binding guide instead of hijacking independent worktree session");
+      const reqAfterMissing = JSON.parse(fs.readFileSync(guard, "utf8")).atlasRequests.slice(reqBeforeMissing);
+      assert.equal(reqAfterMissing.some(r => r.path.includes(newerThread.id) || r.path.includes(wt2Thread.id)), false,
+        "Missing original-dir session must never substitute worktree threads: " + JSON.stringify(reqAfterMissing));
+
+      // 还原工作间跟随当前会话，不影响后续用例。
+      await click(node('.surface-navigation [aria-label="工作间"]'), "Return to Workroom to restore follow mode");
+      await js(`(()=>{
+        const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
+        if (picker) picker.open = true;
+        const sel = picker?.querySelector('select[aria-label="工作间项目"]');
+        if (sel) { sel.value = "follow"; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+      })()`);
+      return {
+        themes: ["light", "dark"],
+        locales: ["zh", "en"],
+        compared: "master",
+        docks: ["bottom", "float", "right"],
+        floatOverlap: overlap,
+        sharedConflictCleared: true,
+        workroomAtlasTarget: true,
+        secondRoot: { conversation: b.thread.id, resource: b2.id, file: "second.py", line: 3 },
+        multiCheckoutOriginalThread: olderThread.id,
+        multiCheckoutWorktreeThread: newerThread.id,
+        multiCheckoutNoSubstitute: true,
+      };
     });
 
     await check("Folders without Git and folders without supported sources return the right overview", async () => {

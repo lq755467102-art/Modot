@@ -32,22 +32,15 @@ def _source_errors():
             raise W.Problem("atlas_source_invalid", "图谱无法核对源码、边界配置或编译器", 409) from error
 
 
-def read_notes(auth):
-    native_atlas._recheck(auth)
-    with _source_errors():
-        notes = _store(auth).load()
-    native_atlas._recheck(auth)
-    return notes
-
-
 def _current(auth):
     with _source_errors():
         return native_atlas_preview.workspace_snapshots(auth)
 
 
-# snapshot 是调用方读过的检出快照，annotations 是待应用的标注列表。
+# snapshots 是调用方读过的 HEAD、检出快照和源码，annotations 是待应用的标注列表。
 # AnnotationStore 写入前会调用 before_replace，再核对源码版本与权限；guard 供后台任务检查取消和期限。
-def _write(auth, snapshot, annotations, *, clear=False, guard=None):
+def _write(auth, snapshots, annotations, *, clear=False, guard=None):
+    snapshot = snapshots[1]
     if redact(annotations) != annotations:
         raise W.Problem("atlas_arguments", "白话标注包含敏感凭据，无法保存")
 
@@ -65,6 +58,13 @@ def _write(auth, snapshot, annotations, *, clear=False, guard=None):
         try:
             store = _store(auth)
             notes = store.load()
+            # 旧模块关系只有整份标注文件的时间可供追溯。第一次局部保存会
+            # 改写这个时间，需趁它还在，按旧关系自身的版本固定当时的调用。
+            if not clear and store.has_legacy_relations(notes):
+                versions = store.legacy_relation_versions(notes, snapshot.files)
+                _, verified = store.load_legacy_relation_baselines(versions)
+                if versions.keys() - verified:
+                    native_atlas_preview.annotation_graph(auth, snapshots=snapshots, guard=guard)
             structure = StructuralIndex(snapshot)
             return store.apply(
                 annotations, live_files=snapshot.files, live_modules=module_paths_map(snapshot),
@@ -83,7 +83,8 @@ def _write(auth, snapshot, annotations, *, clear=False, guard=None):
 def apply_sidecar_annotations(auth, expected_revision, annotations, *, read_fingerprints, guard=None):
     if guard is not None:
         guard()
-    _, snapshot, _ = _current(auth)
+    snapshots = _current(auth)
+    snapshot = snapshots[1]
     if snapshot.revision != expected_revision or any(
         snapshot.files.get(path) != fingerprint for path, fingerprint in read_fingerprints.items()
     ):
@@ -98,7 +99,7 @@ def apply_sidecar_annotations(auth, expected_revision, annotations, *, read_fing
             target = row.get("target")
             if not isinstance(target, str) or target.split("#", 1)[0] not in read_fingerprints:
                 raise W.Problem("atlas_evidence_scope", "先读取标注对应的源码文件", 403)
-    return _write(auth, snapshot, annotations, guard=guard)
+    return _write(auth, snapshots, annotations, guard=guard)
 
 
 def _authority(session, root, resource_id):
@@ -109,16 +110,16 @@ def _authority(session, root, resource_id):
 
 def annotate(session, root, resource_id, annotations, *, clear=False):
     auth = _authority(session, root, resource_id)
-    _, snapshot, _ = _current(auth)
-    saved = _write(auth, snapshot, annotations, clear=clear)
+    snapshots = _current(auth)
+    saved = _write(auth, snapshots, annotations, clear=clear)
     native_atlas_preview._queue_publication(auth)
-    return {"ok": True, "revision": snapshot.revision, **saved}
+    return {"ok": True, "revision": snapshots[1].revision, **saved}
 
 
 def annotation_plan(session, root, resource_id, *, include_tests=True, symbol_scope="core"):
     auth = _authority(session, root, resource_id)
-    before, after, _ = _current(auth)
-    graph = build_graph(before, after, annotations=read_notes(auth))
+    with _source_errors():
+        _, after, _, graph = native_atlas_preview.annotation_graph(auth)
     try:
         plan = build_annotation_plan(graph, include_tests=include_tests, symbol_scope=symbol_scope)
     except ValueError as error:

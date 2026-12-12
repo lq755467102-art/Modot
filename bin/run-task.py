@@ -392,6 +392,20 @@ def _prepare_run_context(a, provider):
     # a.ctx 是本轮手动选定的 token 窗口，0 表示探测；provider 提供实际端点的窗口与输入上限。
     config = CH.load_config()
     api_window = discover_model_window(provider) or 0
+    # 若端点上报了单次输出上限，接入 probe_output_max 防止默认 128K 输出预留超出模型真实上限。
+    if (getattr(provider, "base_url", "") and getattr(provider, "model", "")
+            and not getattr(provider, "model_output_limit", None)):
+        try:
+            from loop import limits as _LIM
+            probed_output = _LIM.probe_output_max(
+                provider.base_url, getattr(provider, "api_key", ""), provider.model, timeout=3.0
+            )
+            if probed_output and probed_output > 0:
+                provider.model_output_limit = probed_output
+                if getattr(provider, "max_tokens", 0) > probed_output:
+                    provider.max_tokens = probed_output
+        except Exception:
+            pass
     if int(getattr(a, "ctx", 0) or 0) <= 0:
         try:
             configured_window = int(config.get("context_limit") or 0)
@@ -594,15 +608,13 @@ def _build_cli_registry(a, _sess, work_root, prov, _mem, *, _drafting, _delegati
 
 
 def _prepare_cli_stop_watch(_sess, _execution_config):
-    """Prepare the stop watcher while preserving requests for managed child runs."""
+    """Prepare the stop watcher while preserving stop signals targeted at this process/run."""
     _ctrl = CTRL.path(_sess.dir)
     _managed_child = bool(_execution_config and _execution_config.get("subtaskId"))
-    # Child runs may already have a stop request from their parent.
-    _old_stop = not _managed_child and io_path(_ctrl).exists()
+    # B14：通过 control.lock 原子清理过期控制文件，消除“检查不存在 -> 宿主写入本轮信号 -> 子进程 clear 误删”的 TOCTOU 竞态。
     if not _managed_child:
-        CTRL.clear(_sess.dir)
-    if _old_stop and not io_path(_ctrl).exists():
-        print("⚠ 清掉了上一轮留下的停止请求（不清的话这一轮开跑第一秒就会被它停掉）")
+        if CTRL.clear_stale(_sess.dir, pid=os.getpid(), run_id=getattr(_sess, "run_id", None)):
+            print("⚠ 清掉了上一轮留下的停止请求（不清的话这一轮开跑第一秒就会被它停掉）")
     _watch = CTRL.StopWatch(_ctrl, deadline=CTRL.benchmark_deadline(_sess.dir, "executor"))
     return _managed_child, _watch
 
@@ -733,6 +745,9 @@ def _persist_cli_task_input(
     _sess.effective_requirements = _effective
     task = task_input.effective_text(_effective)
     _checkpoint = dict(taskInput=_task_input, effectiveRequirements=_effective, status='running')
+    if selection := getattr(_sess, 'task_selection', None):
+        _checkpoint['dialogueTasks'] = selection.directory
+        _task_input['selection'] = 'pending'
     if _native_l0 or _input_kind in {'new', 'amend', 'answer_amend'}:
         _checkpoint['roleWait'] = None
     if _fresh_native:
@@ -985,7 +1000,7 @@ def main(argv=None) -> int:
         _wire_fallback(provider, session)
         return provider
 
-    def _classify_resume_input(state, prior_config, *, same_delegation):
+    def _classify_resume_input(state, prior_config, *, same_delegation, directory=None):
         """Classify input for a reopened session after binding its run configuration."""
         if same_delegation:
             return "answer" if _controller.get("userAnswer") else "resume"
@@ -1056,7 +1071,22 @@ def main(argv=None) -> int:
             return 2
         prov = _prepare_session_provider(_sess, prov)
         if not _fresh_native:
-            _input_kind = _classify_resume_input(_st, _prior_config, same_delegation=_same_delegation)
+            _input_kind = _classify_resume_input(
+                _st, _prior_config, same_delegation=_same_delegation, directory=_sess.dir,
+            )
+
+        if _input_kind == "select":
+            if _drafting and _st.get('status') == 'needs_human' and _st.get('waitQuestion'):
+                _input_kind = "answer"
+            elif _controller or _drafting or any((_bound_thread or {}).get(key) for key in
+                                               ("scheduledPlanId", "subtaskOf", "readonlyEvidence")):
+                _input_kind = "amend"
+            else:
+                from loop.task_selection import TaskSelection
+                _sess.task_selection = TaskSelection(_st, directory=_sess.dir, reads=_read_bindings)
+                # Keep the physical history intact. The first request uses the
+                # current submission and scoped public dialogue, not an old goal.
+                _input_kind = "new"
 
         # ★★ 工作目录必须跟着存档走。
         #   不跟的话，工具里的相对路径全指错地方，而且**不会报错** ——
@@ -1097,6 +1127,8 @@ def main(argv=None) -> int:
             print("中断重开：已带上 %d 段正文、%d 条动作记录"
                   % (len(_intr.get("said_tail") or []), len(_intr.get("tools_tail") or [])))
         else:
+            if _intr and getattr(_sess, 'task_selection', None):
+                _sess.task_selection.interrupted(_intr)
             _intr = None
             # ★ 这份材料**只生效一次**：留着它的话，之后每一句普通续聊都会被
             #   当成"中断重开"——重新规划 + 重复注入整合要求，越跑越偏。
@@ -1202,30 +1234,44 @@ def main(argv=None) -> int:
         except Exception as error:
             print("自检：无法启动，本轮继续执行：%s" % error)
     _task_input = task_input.bind(_st.get("taskInput") or {}, _input_kind, _sess.run_id, _st)
+    _selection = getattr(_sess, 'task_selection', None)
+    if _selection:
+        _selection.submission = _followup_msg
+        _selection.text = _display if _display is not None else (_raw_intent or a.say or "")
     if _native_l0:
         _task_input['messageStart'] = getattr(_sess, 'task_history_start', 0)
         if _user_event:
             _task_input['userMessageSeq'] = _user_event['seq']
         if _read_bindings is not None:
             _task_input['readBindings'] = _read_bindings
-    if _input_kind == "answer_amend":
-        answer, amendment = task_input.split_answer(_raw_intent or _display or a.say)
-        _task_input.update(answerChars=len(answer), amendmentChars=len(amendment or ""))
+    if _input_kind == "new" and not _selection and _display:
+        from loop.evidence import redact
+        _task_input['title'] = task_input._clip_middle(redact(_display), 600)
     if _input_kind == "new" and a.resume:
         task = _controller["contract"]["goal"] if _controller else (_display or _raw_intent or a.say or task)
-    # 对话可引用上一轮的公开答复，逻辑任务仍从新任务边界开始。
-    if (_native_l0 and not _controller and a.resume and a.say and _input_kind == "new" and _read_bindings is not None
+    # 同一会话内只要存在前序归档历史，就默认附带近期干净公开对话窗口（剥离旧工具输出、逐轮校验读权限），
+    # 让模型自然承接多轮上下文（包括前序未完结状态与“新任务但强相关”指代），并在无关新话题时自行忽略前文。
+    if (_native_l0 and not _controller and a.resume and a.say and _read_bindings is not None
             and not any((_bound_thread or {}).get(key) for key in ("scheduledPlanId", "subtaskOf", "readonlyEvidence"))
-            and not task_input.explicit_task_switch(_display or _raw_intent or a.say)):
-        _sess.previous_public_exchange = task_input.previous_public_exchange(_st, _sess.dir)
+            and (_input_kind == "new" or getattr(_sess, 'task_history_start', 0) > 0)):
+        _exclude_runs = {_sess.run_id}
+        _exclude_task_id = None
+        if _input_kind != "new" and not _history_withheld:
+            if _st.get("run_id"):
+                _exclude_runs.add(_st["run_id"])
+            _exclude_task_id = _task_input.get("id")
+        _sess.recent_public_dialogue = task_input.recent_public_dialogue(
+            _st, _sess.dir, exclude_run_ids=_exclude_runs, exclude_task_id=_exclude_task_id,
+        )
     task = _persist_cli_task_input(
         _sess, _st, _task_input, task, _raw_intent or _display or a.say or "", _resume_msgs,
         _history_withheld=_history_withheld, _native_l0=_native_l0, _fresh_native=_fresh_native,
     )
-    if _bound_thread and _execution_config and _execution_config['crew'] == 'l0' and not (_drafting or _controller):
+    if not _selection and _bound_thread and _execution_config and _execution_config['crew'] == 'l0' and not (_drafting or _controller):
         from loop.delivery_review import bind_pending_requirements
         bind_pending_requirements(_sess.dir.name, _task_input['id'])
-    _sess.emit('task_input', **_task_input)
+    if not _selection:
+        _sess.emit('task_input', **_task_input)
     _entry = native_entry.NativeEntry(_sess, work_root, lambda: _stop['v'] or _watch.immediate(),
                                       delegated=_managed_child, drafting=_drafting,
                                       standalone=_standalone_l0)

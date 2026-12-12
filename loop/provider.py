@@ -465,13 +465,86 @@ class StreamAcc:
     def reset(self):
         self._text: list[str] = []
         self._reason: list[str] = []
-        self._calls: dict[int, dict] = {}
+        # ★ 有些兼容接口（如 Gemini OpenAI 兼容流）会在并行工具调用里把每条都标成
+        #   index=0，但分别带上不同的 id。按 (id / 活跃 index 槽位) 归并，避免把多个并行调用粘成一个坏 JSON。
+        self._calls: list[dict] = []
+        self._calls_by_id: dict[tuple[int, str], dict] = {}
+        self._calls_by_index: dict[int, dict] = {}
         self._finish = ""
         self._usage: dict = {}
         self.done = False
 
     def empty(self) -> bool:
         return not (self._text or self._reason or self._calls)
+
+    @staticmethod
+    def _complete_json_object(raw: str) -> bool:
+        text = (raw or "").strip()
+        if not (text.startswith("{") and text.endswith("}")):
+            return False
+        try:
+            return isinstance(json.loads(text), dict)
+        except Exception:
+            return False
+
+    def _tool_slot(self, index: int, call_id: str, fn_name: str) -> dict:
+        if call_id:
+            key = (index, call_id)
+            slot = self._calls_by_id.get(key)
+            if slot is None:
+                current = self._calls_by_index.get(index)
+                if not fn_name:
+                    # 延迟携带 ID 的尾段（如 A 首段无 ID、中间插了完整 B，随后 A 尾段才带 id-A）：
+                    # 仅在同索引恰有唯一一个无 ID 且参数未闭合的槽位时安全归还；若存在多个不可区分的未闭合槽位则明确报错。
+                    incomplete_idless = [
+                        c for c in self._calls
+                        if c["index"] == index and not c["id"] and not self._complete_json_object(c["args"])
+                    ]
+                    if len(incomplete_idless) == 1:
+                        slot = incomplete_idless[0]
+                    elif len(incomplete_idless) > 1:
+                        raise ProviderError("模型流式工具调用存在多个同索引未闭合的无 ID 片段，无法区分归属", kind="incomplete_stream")
+                    elif current is not None and not current["id"]:
+                        slot = current
+                else:
+                    # 新分片自带 call_id 且有函数名：若当前无 ID 槽位已有函数名且已开始参数（或已闭合），
+                    # 必属新工具调用，绝不把 B 的函数名与参数粘进 A。
+                    if (current is not None and not current["id"]
+                            and not (current["name"] and (current["args"] or self._complete_json_object(current["args"])))):
+                        slot = current
+                if slot is None:
+                    slot = {"index": index, "seq": len(self._calls), "id": "", "name": "", "args": ""}
+                    self._calls.append(slot)
+                slot["id"] = call_id
+                self._calls_by_id[key] = slot
+            self._calls_by_index[index] = slot
+            return slot
+
+        current = self._calls_by_index.get(index)
+        if current is not None:
+            if fn_name and current["name"] and self._complete_json_object(current["args"]):
+                slot = {"index": index, "seq": len(self._calls), "id": "", "name": "", "args": ""}
+                self._calls.append(slot)
+                self._calls_by_index[index] = slot
+                return slot
+            # 若同索引最新槽位（如并行插进来的完整调用 B）已形成完整 JSON，
+            # 而当前分片没有 id 也没有函数名，仅当该索引下恰有唯一一个未闭合槽位时归还；多于一个时不可区分，明确报错。
+            if not fn_name and self._complete_json_object(current["args"]):
+                incomplete = [
+                    c for c in self._calls
+                    if c["index"] == index and not self._complete_json_object(c["args"])
+                ]
+                if len(incomplete) == 1:
+                    self._calls_by_index[index] = incomplete[0]
+                    return incomplete[0]
+                if len(incomplete) > 1:
+                    raise ProviderError("模型流式工具调用存在多个同索引未闭合片段且缺少唯一 ID，无法区分归属", kind="incomplete_stream")
+            return current
+
+        slot = {"index": index, "seq": len(self._calls), "id": "", "name": "", "args": ""}
+        self._calls.append(slot)
+        self._calls_by_index[index] = slot
+        return slot
 
     def feed(self, obj: dict) -> dict:
         """喂一个 chunk，返回这批新增（给 on_delta 用，不重复旧内容）。"""
@@ -509,14 +582,14 @@ class StreamAcc:
                 i = tc.get("index")
                 if i is None:
                     i = 0
-                slot = self._calls.setdefault(i, {"id": "", "name": "", "args": ""})
-                if tc.get("id"):
-                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                call_id = tc.get("id") or ""
+                fn_name = fn.get("name") or ""
+                slot = self._tool_slot(i, call_id, fn_name)
                 if tc.get("extra_content"):
                     slot["extra_content"] = tc["extra_content"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    slot["name"] += fn["name"]
+                if fn_name:
+                    slot["name"] += fn_name
                     add["tool"] = slot["name"]
                 if fn.get("arguments"):
                     slot["args"] += fn["arguments"]
@@ -526,8 +599,8 @@ class StreamAcc:
 
     def reply(self) -> Reply:
         calls = []
-        for i in sorted(self._calls):
-            s = self._calls[i]
+        ordered = sorted(self._calls, key=lambda s: (s["index"], s["seq"]))
+        for pos, s in enumerate(ordered):
             raw = s["args"].strip()
             args = {}
             bad = ""
@@ -539,7 +612,7 @@ class StreamAcc:
                     #   报错在很远的地方。留个记号，让上层能看见。
                     bad = "参数不是合法 JSON（%s）：%s" % (e, raw[:120])
                     args = {"_raw": raw}
-            calls.append({"id": s["id"] or ("call_%d" % i), "name": s["name"], "args": args,
+            calls.append({"id": s["id"] or ("call_%d" % pos), "name": s["name"], "args": args,
                           **({"_bad_args": bad} if bad else {}),
                           **({"extra_content": s["extra_content"]} if s.get("extra_content") else {})})
         return Reply(text="".join(self._text), tool_calls=calls,
@@ -882,12 +955,21 @@ class OpenAICompatProvider(Provider):
             "messages": wire_messages,
         }, parts)
         output = self.max_tokens
+        output_from_default = False
         if max_tokens is not None:
             from .models import output_limit
             output = output_limit(max_tokens)
             capability = getattr(self, "model_output_limit", None)
             if capability and output > capability:
                 output = capability
+        elif getattr(self, "max_tokens_source", "") == "service_default":
+            output_from_default = True
+            if owner:
+                from .context_manager import model_window
+                window = model_window(owner[0], self)
+                if window:
+                    output = min(output, max(1024, window // 4))
+        body.output_from_default = output_from_default
         from . import gemini_video, video_inputs
         if any(video_inputs.marker(part) for message in wire_messages
                for part in (message["content"] if isinstance(message.get("content"), list) else ())):

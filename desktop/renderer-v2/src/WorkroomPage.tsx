@@ -38,8 +38,7 @@ import type {WorkroomContext,WorkroomOpened} from "./generated";
 import "./workroom-layout.css";
 import { normalizeEditorText } from "./EditorView";
 import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLink";
-import { WorkroomAtlas } from "./WorkroomAtlas";
-import { refreshSharedAtlas, type AtlasActivity, type AtlasOpenTarget } from "./workroomAtlasData";
+import { ATLAS_WORKROOM_SAVED_EVENT, refreshSharedAtlas, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import { WorkroomFileTabs } from "./WorkroomFileTabs";
 import {useLanguageSession,languageFor} from './workroomLanguage';
@@ -67,14 +66,12 @@ type WorkroomPageProps = {
   onClearFileRequest: () => void;
   onOpenConversation: () => void;
   onOpenFile: (target: WorkroomFileTarget) => void;
-  onOpenFullAtlas?: (target: AtlasOpenTarget) => void;
-  onAtlasWatch: (owner: string) => void;
-  atlasActivity?: AtlasActivity;
+  onOpenFullAtlas?: (target?: AtlasOpenTarget) => void;
 };
 
 export default function WorkroomPage({
   conversationId, visible, chromeCommand, onHandoff, fileRequest, rootRequest, onClearFileRequest, onOpenConversation,
-  onOpenFile, onOpenFullAtlas, onAtlasWatch, atlasActivity,
+  onOpenFile, onOpenFullAtlas,
 }: WorkroomPageProps) {
   const { t } = useUiLanguage();
   const primary = usePersistentDraftOwner();
@@ -105,7 +102,7 @@ export default function WorkroomPage({
           return <WorkbenchApp key={binding.workspaceId} primary={primary} binding={binding}
             context={context} conversationId={conversationId} visible={visible} onHandoff={onHandoff}
             fileRequest={fileRequest} onOpenConversation={onOpenConversation} followConversation={followConversation}
-            onOpenFile={onOpenFile} onOpenFullAtlas={onOpenFullAtlas} onAtlasWatch={onAtlasWatch} atlasActivity={atlasActivity} />;
+            onOpenFile={onOpenFile} onOpenFullAtlas={onOpenFullAtlas} />;
         }}
       </ProjectWorkroom>
     </WorkroomWorkspaceState>
@@ -114,7 +111,7 @@ export default function WorkroomPage({
 
 // 工程工具按需挂载；会话输入、文件草稿和运行记录分别保留自己的工作区归属。
 type WorkbenchProps = Pick<WorkroomPageProps, "conversationId" | "visible" | "fileRequest" | "onOpenConversation" | "onHandoff"
-  | "onOpenFile" | "onOpenFullAtlas" | "onAtlasWatch" | "atlasActivity"> & {
+  | "onOpenFile" | "onOpenFullAtlas"> & {
   binding: WorkroomOpened;
   context: WorkroomContext;
   followConversation: () => void;
@@ -123,7 +120,7 @@ type WorkbenchProps = Pick<WorkroomPageProps, "conversationId" | "visible" | "fi
 
 function WorkbenchApp({
   onHandoff, visible, binding, context, conversationId, fileRequest, onOpenConversation, followConversation, primary,
-  onOpenFile, onOpenFullAtlas, onAtlasWatch, atlasActivity,
+  onOpenFile, onOpenFullAtlas,
 }: WorkbenchProps) {
   const initialWorkspaceId = binding.workspaceId;
   const { t } = useUiLanguage();
@@ -151,16 +148,9 @@ function WorkbenchApp({
   const [ui,setUI]=useWorkspaceState<UIState>(initialWorkspaceId,'ui',()=>{
     const saved=loadJSON<UIState>('layout',initialUI),legacy=saved.workspaceId===initialWorkspaceId?saved:reduceUI(saved,{type:'workspace',id:initialWorkspaceId});
     const restored=loadJSON<UIState>('workroom-layout:'+initialWorkspaceId,{...legacy,layout:'develop',navigation:'files',rightVisible:false});
-    return ['files','search','changes','atlas','tasks','inbox'].includes(restored.navigation)?restored:{...restored,navigation:'files'};
+    // 图谱已独立为专属页面，旧缓存残留的 navigation="atlas" 自动回退到文件树。
+    return ['files','search','changes','tasks','inbox'].includes(restored.navigation)?restored:{...restored,navigation:'files'};
   });
-  const atlasSelected = ui.navigation === "atlas";
-  const atlasOwner = visible && atlasSelected && matched ? conversationId : "";
-  const [atlasFileRevision, setAtlasFileRevision] = useWorkspaceState(initialWorkspaceId, "atlasFileRevision", 0);
-  useEffect(() => {
-    if (!atlasOwner) return;
-    onAtlasWatch(atlasOwner);
-    return () => onAtlasWatch("");
-  }, [atlasOwner, onAtlasWatch]);
   const applyUI=(action:UIAction)=>setUI(old=>reduceUI(old,action));
   const [error, setError] = useWorkspaceState(initialWorkspaceId,"error",() => new URLSearchParams(location.search).get("bootError") || "");
   const runSettings = useWorkroomRunSettings(initialWorkspaceId);
@@ -259,7 +249,7 @@ function WorkbenchApp({
     owner: initialWorkspaceId, workspace: ui.workspaceId, base, folder, visible, active, tabsRef,
     setTabs, openFile, removeFile, refresh, fail,
     onSaved: () => {
-      setAtlasFileRevision(value => value + 1);
+      window.dispatchEvent(new Event(ATLAS_WORKROOM_SAVED_EVENT));
       if (context.conversationId) void refreshSharedAtlas({
         conversationId: context.conversationId, resourceId: binding.resourceId, scopeRevision: binding.scopeRevision,
       }).catch(error => fail(Error(t("文件已保存，共享图谱更新失败。") + " " + error.message)));
@@ -359,11 +349,38 @@ function WorkbenchApp({
     const value = fileReference();
     if (value) setHandoffPreview(value);
   }
+  function openAtlasPage(path?: string) {
+    if (!onOpenFullAtlas) return;
+    const activeRoot = context.roots.find(item => item.resourceId === binding.resourceId);
+    const projectId = binding.projectId ?? context.project?.id ?? undefined;
+    if (context.conversationId) {
+      onOpenFullAtlas({
+        conversationId: context.conversationId,
+        projectId,
+        resourceId: binding.resourceId,
+        originResourceId: activeRoot?.originResourceId,
+        scopeRevision: binding.scopeRevision,
+        checkoutPath: binding.path,
+        checkout: binding.checkout,
+        ...(path ? { path } : {}),
+      });
+    } else if (projectId) {
+      onOpenFullAtlas({
+        projectId,
+        resourceId: binding.resourceId,
+        originResourceId: activeRoot?.originResourceId,
+        scopeRevision: binding.scopeRevision,
+        checkoutPath: binding.path,
+        checkout: binding.checkout,
+        ...(path ? { path } : {}),
+      });
+    } else {
+      onOpenFullAtlas();
+    }
+  }
   function locateInAtlas(path: string) {
-    if (!context.conversationId) return;
-    onOpenFullAtlas?.({
-      conversationId: context.conversationId, resourceId: binding.resourceId, scopeRevision: binding.scopeRevision, path,
-    });
+    if (!context.conversationId && !binding.projectId && !context.project?.id) return;
+    openAtlasPage(path);
   }
   const commands = [
     ["查看旧任务记录", legacyTasks.openHistory],
@@ -401,11 +418,11 @@ function WorkbenchApp({
     >
       {visible&&<WorkroomToolbar>
         <button type="button" className="workroom-tree-toggle" aria-label={filesOpen?t("收起文件栏"):t("展开文件栏")} aria-expanded={filesOpen} onClick={()=>setFilesOpen(!filesOpen)}><UiIcon name="sidebar"/></button>
-        <button type="button" className="workroom-atlas-open" data-workroom-atlas-open
-          aria-label={t("图谱")} aria-pressed={atlasSelected}
-          onClick={() => dispatch({ type: "navigation", navigation: atlasSelected ? "files" : "atlas" })}>
-          <UiIcon name="agents"/><span className="optional-label">{t("图谱")}</span>
-        </button>
+        {onOpenFullAtlas && <button type="button" className="workroom-atlas-open" data-workroom-atlas-open
+          aria-label={t("图谱")} title={t("在专属图谱页打开当前项目")}
+          onClick={() => openAtlasPage()}>
+          <UiIcon name="atlas"/><span className="optional-label">{t("图谱")}</span>
+        </button>}
         <details className="workroom-actions-menu workroom-utilities"><summary aria-label={t("工作间更多操作")}><UiIcon name="more"/></summary><div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')?.removeAttribute('open');}}>
           <button type="button" data-workroom-quick-open aria-label={t("快速打开文件")} onClick={()=>openQuickOpen("file")}>{t("快速打开文件")}</button>
           <button type="button" aria-label={t("运行当前配置")} onClick={()=>void runCheck()} disabled={!w||runPending||!!argvError}>{t("运行当前配置")}</button>
@@ -447,13 +464,11 @@ function WorkbenchApp({
               ["files", "文件"],
               ["search", "搜索"],
               ["changes", "变更"],
-              ["atlas", "图谱"],
               ["tasks", "任务"],
             ] as const).map(([id, label]) => (
               <button
                 key={id}
                 className={ui.navigation === id ? "selected" : ""}
-                data-workroom-atlas-nav={id === "atlas" ? "" : undefined}
                 aria-pressed={ui.navigation === id}
                 onClick={() => dispatch({ type: "navigation", navigation: id })}
               >
@@ -517,7 +532,6 @@ function WorkbenchApp({
             {ui.navigation === "changes" && (
               <WorkroomChanges workspaceId={ui.workspaceId} {...changeList} onError={fail} />
             )}
-            {atlasSelected && !matched && <p role="status">{t("当前会话没有使用这个目录。")}</p>}
             {ui.navigation === "tasks" && <WorkroomLegacyTaskList tasks={legacyTasks} revision={git?.revision} />}
             {ui.navigation === "workspaces" && w && (
               <WorkspacesPane
@@ -562,9 +576,9 @@ function WorkbenchApp({
         </aside>
         <main className="editor-area">
           <WorkroomFileTabs files={openFiles} active={ui.activeFile}
-            onSelect={key => { if (atlasSelected) dispatch({ type: "navigation", navigation: "files" }); selectFile(key); }}
+            onSelect={key => { selectFile(key); }}
             onClose={closeFile}/>
-          {!atlasSelected && <div className="editor-toolbar">
+          <div className="editor-toolbar">
             <span>
               {ui.navigation === "changes"
                 ? diffFile || "工作区全部差异"
@@ -582,7 +596,7 @@ function WorkbenchApp({
                 <button className="workroom-save" disabled={!!fileStates[active.instance]?.pending||active.draft===active.text} onClick={()=>void saveFile()}><UiIcon name="save"/>{fileStates[active.instance]?.pending?t('保存中…'):t("保存")}</button>
                 </>}
                 <details className="workroom-file-options workroom-actions-menu"><summary aria-label={t("文件操作")}><UiIcon name="more"/></summary><div>
-                {onOpenFullAtlas&&context.conversationId&&active.workspaceId===binding.workspaceId&&
+                {onOpenFullAtlas&&(context.conversationId||context.project?.id)&&active.workspaceId===binding.workspaceId&&
                   <button type="button" data-workroom-locate-atlas onClick={()=>locateInAtlas(active.path)}>{t("在图谱中定位")}</button>}
                 {!active.readOnly&&<><button onClick={compareDisk}>{t("比较磁盘版本")}</button><button onClick={addContext}>{t("附到对话")}</button></>}
                 <button
@@ -600,17 +614,9 @@ function WorkbenchApp({
                 </button></div></details>
               </>
             )}
-          </div>}
+          </div>
           <div className="editor-content">
-            {atlasSelected ? (
-              atlasOwner ? <WorkroomAtlas
-                key={JSON.stringify([atlasOwner, binding.workspaceId, binding.resourceId, binding.scopeRevision, binding.path])}
-                owner={{conversationId: atlasOwner, resourceId: binding.resourceId, scopeRevision: binding.scopeRevision}}
-                activity={atlasActivity}
-                currentRun={conversation?.runtime?.run_id} fileRevision={atlasFileRevision} onOpenFile={onOpenFile}
-                onOpenFullAtlas={onOpenFullAtlas} />
-                : visible && <p className="workroom-atlas-message" role="status">{t("请先在当前会话选择有读取权限的代码目录。")}</p>
-            ) : ui.navigation === "changes" ? (
+            {ui.navigation === "changes" ? (
               <WorkroomVersionReview workspace={initialWorkspaceId} review={versionReview} onHandoff={setHandoffPreview} />
             ) : active?.readOnly && active.workspaceId === ui.workspaceId ? (
               <WorkroomFileReader key={active.instance} workspace={active.workspaceId} path={active.path} visible={visible}/>

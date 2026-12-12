@@ -98,7 +98,7 @@ def _read_completed(messages, session, by_id, current, requirements, previous):
         if (receipt.get("ok") is not True
                 or receipt.get("state") not in (None, "completed", "success")
                 or any(receipt.get(key) for key in ("error", "errors", "process", "operationId",
-                    "needs_human", "pending", "hasMore", "truncated", "spill", "historicalEvidence"))):
+                    "needs_human", "pending", "historicalEvidence"))):
             return False
         resource_id = args.get("resource_id")
         if not isinstance(resource_id, str) or resource_id not in by_id or args.get("resource_ids"):

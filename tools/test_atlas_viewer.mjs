@@ -841,6 +841,28 @@ test("Batch 2 dense-repo controls: 1D class folding, 18-symbol core shelf, wire 
   viewer.destroy();
 });
 
+test("stale relation notes stay readable but visibly out of date on the edge and in its inspector", () => {
+  for (const stale of [true, false]) {
+    const { doc } = createDom();
+    const root = doc.createElement("div");
+    const payload = samplePayload({ withTurn: false });
+    const rel = payload.overview.relations[0];
+    rel.labelStale = stale;
+    const viewer = mountAtlasViewer({ root });
+    viewer.setGraph(payload);
+    root.querySelector('[data-atlas-mode="arch"]').click();
+    const pill = root.querySelector(".av-edge-pill");
+    assert.equal(pill.textContent.includes("待更新"), stale);
+    assert.equal(pill.getAttribute("title").includes("待更新"), stale);
+    assert.ok(pill.getAttribute("title").includes(rel.label));
+    pill.click();
+    const detail = root.querySelector(".av-rel-label");
+    assert.equal(detail.textContent, rel.label);
+    assert.equal(Boolean(detail.parentNode.querySelector(".av-badge-stale")), stale);
+    viewer.destroy();
+  }
+});
+
 test("Batch 3 layout polish: compact AI menu, log-scaled edge weights, header-safe bypass labels, and Inspector auto-pan", async () => {
   const { doc } = createDom();
   const root = doc.createElement("div");
@@ -1305,4 +1327,40 @@ test("Bilingual ZH/EN switcher: host locale sync, manual toggle lock, and strict
   dispatch({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en-US" } });
   assert.equal(appViewer.getLocale(), "zh");
   appViewer.destroy();
+});
+
+test("Inspector supports hideBrand, dock mode switching (right/bottom/float), resizer handle, and onLayoutChange", () => {
+  const { doc } = createDom();
+  const root = doc.createElement("div");
+  const layouts = [];
+  const viewer = mountAtlasViewer({
+    root,
+    hideBrand: true,
+    onLayoutChange: info => layouts.push(info),
+  });
+  assert.equal(root.querySelector('[data-hide-brand="1"]') !== null, true);
+
+  const payload = samplePayload({ scale: "local", withTurn: false });
+  payload.overview.changeFlows = [];
+  viewer.setGraph(payload);
+  root.querySelector('[data-atlas-mode="arch"]').click();
+  root.querySelector('[data-atlas-module="api"]').click();
+  assert.ok(root.querySelector('[data-atlas-inspector-resizer="1"]'), "resizer handle rendered");
+  assert.equal(layouts.at(-1).inspectorOpen, true);
+  assert.equal(layouts.at(-1).dock, "right");
+  assert.ok(layouts.at(-1).width >= 260);
+
+  // Switch to bottom dock -> height reported, width cleared!
+  root.querySelector('[data-atlas-inspector-dock="bottom"]').click();
+  assert.equal(layouts.at(-1).dock, "bottom");
+  assert.equal(layouts.at(-1).width, 0);
+  assert.ok(layouts.at(-1).height >= 170);
+
+  // Switch to float dock -> overlays canvas with zero stage inset!
+  root.querySelector('[data-atlas-inspector-dock="float"]').click();
+  assert.equal(layouts.at(-1).dock, "float");
+  assert.equal(layouts.at(-1).width, 0);
+  assert.equal(layouts.at(-1).height, 0);
+
+  viewer.destroy();
 });

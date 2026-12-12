@@ -179,6 +179,11 @@ raise RuntimeError(result)
             common = dict(relative_path="calc.py", expected_revision=revision)
             truncated = C.invoke(self.execution_root, "write", rid, **common, text="placeholder")
             self.assertEqual(truncated.get("code"), "unsafe_replacement")
+            allowed_shrink = C.invoke(self.execution_root, "write", rid, **common, text="# refactored\ndef add(a,b):\n    return a+b\n", allow_shrink=True)
+            self.assertTrue(allowed_shrink["ok"], allowed_shrink)
+            file.write_bytes(original)
+            revision = W.digest(original)
+            common = dict(relative_path="calc.py", expected_revision=revision)
             ambiguous = C.invoke(self.execution_root, "write", rid, **common, old_text="# preserved", new_text="# changed")
             self.assertEqual(ambiguous.get("code"), "ambiguous_edit")
             result = C.invoke(self.execution_root, "write", rid, **common, old_text="    return a-b", new_text="    return a+b")
@@ -270,8 +275,12 @@ raise RuntimeError(result)
         finally:
             reset_call(token)
 
-    def setup_code(self):
-        _, t = self.call("POST")
+    def setup_code(self, *, permission_mode=None):
+        profile = None if permission_mode is None else dict(
+            permissionMode=permission_mode, confirmFullAccess=permission_mode == "full",
+        )
+        status, t = self.call("POST", body=profile)
+        self.assertEqual(status, 200, t)
         _, p = W.handle("POST", "/api/v2/projects", {}, {"name": "Code"}, self.sv)
         path = self.root / "code"
         path.mkdir()

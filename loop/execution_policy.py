@@ -7,6 +7,7 @@ not a currency cap: transport retries/fallbacks may incur additional charges.
 # 主要引用方包括 `workbench.py` 和 `tools.py`。
 
 import json
+import re
 from pathlib import Path
 import time
 from . import workbench as W, projects
@@ -197,6 +198,28 @@ def configure(ident, body):
     return W.change_registry(change)
 
 
+# 起草持续委托有单独的工具集和预算，须在启动前按原有起草命令选定。
+# 这些命令仅对「请 Agent 起草」的专用入口生效，不参与普通对话的任务归属。
+_DRAFT_AMENDMENT = r"(?:补充|更正|amend)\s*[：:]"
+_DRAFT_CONTINUE = re.compile(
+    r"(?:"
+    r"(?:继续|恢复|接着(?:做|来|跑|干|完成|执行)?)(?:(?:刚才|之前|前面|先前|上(?:一(?:[个次轮])?|[个次轮])|那个)(?:的)?(?:任务|工作|活|操作|步骤)?)(?:吧|呀|啊|一下)?"
+    r"|(?:继续|接着)(?:做|来|跑|干|完成|执行)?(?:吧|呀|啊|一下)?"
+    r"|恢复(?:吧|一下)?"
+    r"|重试(?:一下|一遍|一次|吧)?|重跑(?:一下|一遍|一次|吧)?|再试(?:一次|一下|一遍)?|重新(?:跑|执行|试)(?:一下|一遍|一次|吧)?"
+    r"|continue|resume|keep\s+going|go\s+on|retry"
+    r")"
+    r"(?:\s*[。！!？?~～….]+$|$|\s*[,，:：]\s*(.+))",
+    re.I | re.S,
+)
+
+
+def _draft_command(body, checkpoint):
+    text = str(body.get('text', '')).strip()
+    return (checkpoint.get('status') == 'needs_human' and checkpoint.get('waitQuestion')
+            or _DRAFT_CONTINUE.fullmatch(text) or re.match(_DRAFT_AMENDMENT, text, re.I))
+
+
 # 从会话下一轮设置与发送条件生成此次运行配置。受控子任务需由其父方调度。
 def for_send(ident, body):
     thread = projects.conversation(ident)
@@ -215,10 +238,8 @@ def for_send(ident, body):
     if purpose is None:
         directory = W.P.data_root() / "runs" / ident
         checkpoint = W.read(directory / "session.json")
-        if native_draft_checkpoint(checkpoint_config(directory, checkpoint)):
-            from .task_input import classify
-            if classify(str(body.get("text", "")), checkpoint) != "new":
-                purpose = "delegation_draft"
+        if native_draft_checkpoint(checkpoint_config(directory, checkpoint)) and _draft_command(body, checkpoint):
+            purpose = "delegation_draft"
     if purpose == "delegation_draft":
         value.update(
             crew="l0",

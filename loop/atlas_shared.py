@@ -10,8 +10,11 @@ from . import native_atlas_preview, project_workroom, projects, workbench as W
 from atlas_core.shared_projects import SharedProjects
 
 
-_pages = OrderedDict()
+_overview_pages = OrderedDict()
+_symbol_pages = OrderedDict()
 _pages_lock = Lock()
+_MAX_OVERVIEW_CACHE = 6
+_MAX_SYMBOL_CACHE = 2
 
 
 # project 是共享缓存里的条目，path 对应原检出。由用户确认打开时才进入 Modot 项目注册和会话资料绑定。
@@ -51,35 +54,43 @@ def _open(project, sv):
             "scopeRevision": context["scopeRevision"], "path": match["path"]}
 
 
-# 列表只读共享元数据。这里按 project.revision 取出已保存的完整图谱，再为总览和符号分别生成分页内容。
+# 列表只读共享元数据。按 section 分开懒加载：读 overview 时直接走轻量快读侧文件、不触碰 20MB 级符号区，
+# 只有真正钻取函数层时才读取并脱敏 symbols，兼顾打开速度和常驻内存上限。
 def _preview(store, project, section):
     key = (store.cache_root, project["id"], project["revision"])
+    cache = _overview_pages if section == "overview" else _symbol_pages
+    limit = _MAX_OVERVIEW_CACHE if section == "overview" else _MAX_SYMBOL_CACHE
     with _pages_lock:
-        if key in _pages:
-            _pages.move_to_end(key)
-            return _pages[key][section]
-    package = store.read(project["id"])
-    if not package or package["project"]["revision"] != project["revision"]:
-        raise W.Problem("atlas_changed", "共享图谱已更新，请重新读取。", 409)
-    graph = native_atlas_preview._redact_graph(package["graph"])
-    symbols = graph.pop("symbols")
-    impact = graph["overview"].get("impact", {})
-    changed = impact.get("changedFileCount", 0)
-    has_git = bool(graph.get("hasGit"))
-    graph.update(
-        revision=project["revision"], projectName=project["name"], activeScope="working",
-        hasGit=has_git, canCompareMaster=False,
-        timeline=dict(activeScope="working", hasGit=has_git, canCompareMaster=False,
-                      workingChangedCount=changed, hasUnrecorded=bool(changed),
-                      latestTurnId=None, batches=[]),
-    )
-    pages = {name: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-             for name, value in (("overview", graph), ("symbols", symbols))}
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+    if section == "overview":
+        package = store.read_overview(project["id"])
+        if not package or package["project"]["revision"] != project["revision"]:
+            raise W.Problem("atlas_changed", "共享图谱已更新，请重新读取。", 409)
+        graph = dict(package["graph"])
+        graph.pop("symbols", None)
+        impact = graph["overview"].get("impact", {})
+        changed = impact.get("changedFileCount", 0)
+        has_git = bool(graph.get("hasGit"))
+        graph.update(
+            revision=project["revision"], projectName=project["name"], activeScope="working",
+            hasGit=has_git, canCompareMaster=False,
+            timeline=dict(activeScope="working", hasGit=has_git, canCompareMaster=False,
+                          workingChangedCount=changed, hasUnrecorded=bool(changed),
+                          latestTurnId=None, batches=[]),
+        )
+        encoded = native_atlas_preview._redact_and_dump_json(graph)
+    else:
+        package = store.read(project["id"])
+        if not package or package["project"]["revision"] != project["revision"]:
+            raise W.Problem("atlas_changed", "共享图谱已更新，请重新读取。", 409)
+        encoded = native_atlas_preview._redact_and_dump_json(package["graph"]["symbols"])
     with _pages_lock:
-        _pages[key] = pages
-        while len(_pages) > 4:
-            _pages.popitem(last=False)
-    return pages[section]
+        cache[key] = encoded
+        while len(cache) > limit:
+            cache.popitem(last=False)
+    return encoded
 
 
 def route(method, parts, query, body, sv, *, page_chars):

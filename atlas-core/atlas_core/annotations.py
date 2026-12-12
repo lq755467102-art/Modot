@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .boundaries import BoundaryError, is_link, project_path_parts, project_root
 from .engine import cache_directory
-from .shared_projects import read_lock, write_lock
+from .shared_projects import _PACKAGE as _SHARED_PACKAGE, read_lock, write_lock
 
 
 _VERSION = 2
@@ -19,6 +20,68 @@ _MAX_SUMMARY = 180
 _MAX_DETAIL = 400
 _MAX_CAPABILITY = 48
 _MAX_CAPABILITIES = 5
+# 多文件模块/子模块在正常版本迭代时的结构漂移容忍阈值：
+# 文件数 >= 5 且新增/删除/边界改动占比低于 20% 时，继续沿用已有白话而不强制标成过期。
+_DRIFT_MIN_FILES = 5
+_DRIFT_RATIO_LIMIT = 0.20
+_MAX_LEGACY_BASELINE_BYTES = 1024 * 1024
+
+
+def _git_common_dir(root: Path) -> Path | None:
+    """只读定位当前目录所属 Git 仓库的公共 .git 目录（同一仓库的主目录与所有 worktree 返回同一路径）。"""
+    cur = root
+    while True:
+        dot_git = cur / ".git"
+        try:
+            info = dot_git.lstat()
+        except OSError:
+            info = None
+        if info is not None and not is_link(info):
+            if dot_git.is_dir():
+                try:
+                    return dot_git.resolve()
+                except OSError:
+                    return None
+            if dot_git.is_file():
+                try:
+                    first = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+                except (OSError, IndexError):
+                    return None
+                if first.lower().startswith("gitdir:"):
+                    raw = first.split(":", 1)[1].strip()
+                    gd = Path(raw)
+                    try:
+                        gd = (cur / gd).resolve() if not gd.is_absolute() else gd.resolve()
+                        common_file = gd / "commondir"
+                        if common_file.is_file() and not is_link(common_file.lstat()):
+                            rel = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+                            if rel:
+                                return (gd / rel).resolve()
+                        return gd
+                    except OSError:
+                        return None
+                return None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _repo_annotation_path(root: Path, cache_root: Path) -> tuple[Path | None, Path | None]:
+    """返回 (仓库公共 .git 目录, 仓库级共享白话文件路径)；非 Git 目录或路径越界时返回 (None, None)。"""
+    common = _git_common_dir(root)
+    if common is None:
+        return None, None
+    resolved_cache = Path(cache_root).resolve()
+    if resolved_cache.is_relative_to(root):
+        return None, None
+    repo_id = sha256(os.path.normcase(str(common)).encode("utf-8")).hexdigest()
+    repos_dir = resolved_cache / "repos" / repo_id
+    try:
+        if repos_dir.exists() and (is_link(repos_dir.lstat()) or repos_dir.resolve() != repos_dir):
+            return None, None
+    except OSError:
+        return None, None
+    return common, repos_dir / "annotations.json"
 
 
 def module_fingerprint(paths, file_digests) -> str:
@@ -40,12 +103,18 @@ class StructuralIndex:
             edge_list = edges or ()
         self.exports_by_path: dict[str, list[list[str]]] = defaultdict(list)
         self.out_paths_by_path: dict[str, set[str]] = defaultdict(set)
+        self.symbol_sig: dict[str, tuple[str, str]] = {}
+        self.cross_edges_by_src: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
         node_path: dict[str, str] = {}
         for node in nodes:
             if node.get("change") == "removed":
                 continue
             path = node["path"]
             node_path[node["id"]] = path
+            self.symbol_sig[node["id"]] = (
+                str(node.get("kind") or ""),
+                str(node.get("signature") or ""),
+            )
             if node.get("exported") or node.get("entrypoint"):
                 ep = node.get("entrypoint")
                 ep_sig = f"{ep.get('kind')}:{ep.get('name')}" if isinstance(ep, dict) else ""
@@ -62,6 +131,22 @@ class StructuralIndex:
             dp = node_path.get(edge["target"])
             if sp and dp and sp != dp:
                 self.out_paths_by_path[sp].add(dp)
+                self.cross_edges_by_src[sp].append((
+                    dp,
+                    str(edge["source"]),
+                    str(edge["target"]),
+                    str(edge.get("kind") or ""),
+                ))
+
+    def file_boundary_fingerprint(self, path: str) -> str:
+        """单文件对外结构边界短指纹（导出 API 签名 + 外部依赖），用于多文件模块的漂移容忍比对。"""
+        exports = sorted(self.exports_by_path.get(path, ()))
+        deps = sorted(self.out_paths_by_path.get(path, ()))
+        encoded = json.dumps({"e": exports, "d": deps}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return sha256(encoded).hexdigest()[:12]
+
+    def path_boundary_map(self, paths) -> dict[str, str]:
+        return {path: self.file_boundary_fingerprint(path) for path in sorted(set(paths))}
 
     def fingerprint(self, paths) -> str:
         live_paths = sorted(set(paths))
@@ -78,6 +163,35 @@ class StructuralIndex:
         payload = {"files": live_paths, "exports": exports, "deps": sorted(ext_deps)}
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return "struct:" + sha256(encoded).hexdigest()
+
+    def relation_boundary_fingerprint(self, src_paths, dst_paths) -> str:
+        """基于 A -> B 实际跨边界符号调用边与目标符号签名的关系指纹：
+        - 改两端无关文件不标过期；
+        - 真实跨模块调用更换目标符号（如 run -> safe_run）或目标符号签名变化立即标过期。"""
+        src_set = set(src_paths)
+        dst_set = set(dst_paths)
+        exact_edges: list[list[str]] = []
+        touched_dst: set[str] = set()
+        for sp in sorted(src_set):
+            for dp, src_sym, dst_sym, kind in self.cross_edges_by_src.get(sp, ()):
+                if dp in dst_set:
+                    dst_kind, dst_sig = self.symbol_sig.get(dst_sym, ("", ""))
+                    exact_edges.append([sp, dp, src_sym, dst_sym, kind, dst_kind, dst_sig])
+                    touched_dst.add(dp)
+        if not exact_edges:
+            # 协议类或运行时松耦合边没有静态调用边，只要两端仍存活就保持稳定。
+            encoded = json.dumps({"protocol": True, "hasSrc": bool(src_set), "hasDst": bool(dst_set)},
+                                 separators=(",", ":")).encode("utf-8")
+            return "rel:" + sha256(encoded).hexdigest()
+        exact_edges.sort()
+        target_exports = sorted(
+            item
+            for dp in sorted(touched_dst)
+            for item in self.exports_by_path.get(dp, ())
+        )
+        payload = {"edges": exact_edges, "targetExports": target_exports}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return "rel:" + sha256(encoded).hexdigest()
 
 
 def structural_fingerprint(paths, snapshot_or_nodes, edges=None) -> str:
@@ -104,12 +218,30 @@ def symbol_fingerprints_map(snapshot) -> dict[str, str]:
     }
 
 
-def fingerprint_stale(saved_fp: str, current_fp: str, *, legacy_fp: str | None = None) -> bool:
-    """Compare layered fingerprint while staying backward-compatible with untouched legacy hashes."""
+def fingerprint_stale(
+    saved_fp: str,
+    current_fp: str,
+    *,
+    legacy_fp: str | None = None,
+    saved_path_fps: dict[str, str] | None = None,
+    current_path_fps: dict[str, str] | None = None,
+) -> bool:
+    """Compare layered fingerprint with gentle drift tolerance for multi-file modules/submodules."""
     if saved_fp == current_fp:
         return False
-    if legacy_fp is not None and not saved_fp.startswith(("struct:", "sym:")) and saved_fp == legacy_fp:
+    if legacy_fp is not None and not saved_fp.startswith(("struct:", "sym:", "rel:")) and saved_fp == legacy_fp:
         return False
+    if (
+        isinstance(saved_path_fps, dict)
+        and isinstance(current_path_fps, dict)
+        and len(current_path_fps) >= _DRIFT_MIN_FILES
+        and saved_path_fps
+    ):
+        all_paths = saved_path_fps.keys() | current_path_fps.keys()
+        changed = sum(1 for p in all_paths if saved_path_fps.get(p) != current_path_fps.get(p))
+        denom = max(len(saved_path_fps), len(current_path_fps), 1)
+        if (changed / denom) < _DRIFT_RATIO_LIMIT:
+            return False
     return True
 
 
@@ -124,13 +256,23 @@ def relation_stale(
     *,
     legacy_src_fp: str | None = None,
     legacy_dst_fp: str | None = None,
+    boundary_fp: str | None = None,
+    boundary_changed: bool = False,
+    endpoints_fresh: bool = False,
 ) -> bool:
+    if boundary_fp and saved_fp == boundary_fp:
+        return False
+    # 若旧版关系指纹等于当前两端全部源码字节的精确内容哈希，则源码逐字节未变，必然为最新。
+    if legacy_src_fp and legacy_dst_fp and saved_fp == relation_fingerprint(legacy_src_fp, legacy_dst_fp):
+        return False
+    # 只要精确跨边界调用/目标签名已在当前对比窗口中变化，旧版非 rel: 结构关系指纹不能再当作最新沿用。
+    if boundary_changed:
+        return True
     if not src_fp or not dst_fp:
         return False
     if saved_fp == relation_fingerprint(src_fp, dst_fp):
         return False
-    if legacy_src_fp and legacy_dst_fp and saved_fp == relation_fingerprint(legacy_src_fp, legacy_dst_fp):
-        return False
+    # 旧版非 rel: 关系无法证明目标调用/签名未变，不再用宽泛的模块级 endpoints_fresh 放行。
     return True
 
 
@@ -154,26 +296,69 @@ def _clean_capabilities(value, label: str) -> list[str]:
     return out
 
 
+def _merge_annotations(base: dict, overlay: dict) -> dict:
+    """将仓库共享底座与当前检出目录本地覆盖合并：本地显式写入优先，缺失项自动继承底座。"""
+    merged = AnnotationStore._empty()
+    for bucket in ("files", "modules", "submodules", "relations", "symbols"):
+        combined = dict(base.get(bucket) or {})
+        combined.update(overlay.get(bucket) or {})
+        merged[bucket] = combined
+    return merged
+
+
 class AnnotationStore:
-    """Persist verified 4D/3D/2D/relation notes per project with automatic staleness."""
+    """Persist verified 4D/3D/2D/relation notes per checkout with repo-wide inheritance."""
 
     def __init__(self, root, cache_root):
         self.root = project_root(root)
-        self.path = cache_directory(self.root, cache_root) / "annotations.json"
+        self.cache_root = Path(cache_root).resolve()
+        self.path = cache_directory(self.root, self.cache_root) / "annotations.json"
+        self.repo_common_dir, self.repo_path = _repo_annotation_path(self.root, self.cache_root)
 
     @staticmethod
     def _empty() -> dict:
         return {"files": {}, "modules": {}, "submodules": {}, "relations": {}, "symbols": {}}
 
-    def disk_signature(self) -> tuple[int, int] | None:
-        """O(1) stat signature so readers detect cross-process background annotation writes."""
+    @staticmethod
+    def _stat_sig(path: Path | None, raw_bytes: bytes | None = None) -> tuple[int, int, int, str] | None:
+        if path is None:
+            return None
         try:
-            info = self.path.lstat()
+            info = path.lstat()
         except OSError:
             return None
         if is_link(info):
             return None
-        return (int(info.st_mtime_ns), int(info.st_size))
+        if raw_bytes is None:
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError:
+                return None
+        digest = sha256(raw_bytes).hexdigest()
+        return (int(info.st_mtime_ns), int(info.st_size), int(info.st_ino), digest)
+
+    def _combined_sig_unlocked(self) -> tuple | None:
+        local_sig = self._stat_sig(self.path)
+        repo_sig = self._stat_sig(self.repo_path)
+        if repo_sig is None:
+            return local_sig
+        return (local_sig, repo_sig)
+
+    def disk_signature(self) -> tuple | None:
+        """统一锁序（repo -> local）下的 stat + 内容摘要签名，同时覆盖共享底座与尚未建底座时的兄弟工作树。"""
+        if self.repo_path is None:
+            with read_lock(self.path.with_suffix(".lock")):
+                return self._stat_sig(self.path)
+        self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+        with read_lock(self.repo_path.with_suffix(".lock")):
+            with read_lock(self.path.with_suffix(".lock")):
+                local_sig = self._stat_sig(self.path)
+            if self.repo_path.exists() or self.repo_path.is_symlink():
+                repo_file_sig = self._stat_sig(self.repo_path)
+                repo_sig = None if repo_file_sig is None else ("repo", repo_file_sig)
+            else:
+                _, repo_sig = self._read_repo_base_with_sig_locked(strict_siblings=False)
+            return local_sig if repo_sig is None else (local_sig, repo_sig)
 
     @staticmethod
     def count_entries(data: dict | None) -> int:
@@ -188,36 +373,31 @@ class AnnotationStore:
             + len(data.get("symbols") or {})
         )
 
-    def load(self) -> dict:
-        if not self.path.exists() and not self.path.is_symlink():
-            return self._empty()
-        with read_lock(self.path.with_suffix(".lock")):
-            return self._load_locked()
-
-    def snapshot(self) -> tuple[dict, tuple[int, int] | None]:
-        """Return notes and their generation together for a graph projection."""
-        with write_lock(self.path.with_suffix(".lock")):
-            return self._load_locked(), self.disk_signature()
-
-    def _load_locked(self) -> dict:
+    @classmethod
+    def _read_file_with_sig_unlocked(cls, path: Path) -> tuple[dict, tuple[int, int, int, str] | None]:
         try:
-            info = self.path.lstat()
+            info = path.lstat()
         except FileNotFoundError:
-            return self._empty()
+            return cls._empty(), None
         if is_link(info):
             raise BoundaryError("The Atlas annotation store cannot be a linked file.")
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return self._empty()
+            raw_bytes = path.read_bytes()
+        except OSError:
+            return cls._empty(), None
+        sig = (int(info.st_mtime_ns), int(info.st_size), int(info.st_ino), sha256(raw_bytes).hexdigest())
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return cls._empty(), sig
         if not isinstance(raw, dict) or raw.get("version") not in (1, _VERSION):
-            return self._empty()
+            return cls._empty(), sig
         files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
         modules = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
         submodules = raw.get("submodules") if isinstance(raw.get("submodules"), dict) else {}
         relations = raw.get("relations") if isinstance(raw.get("relations"), dict) else {}
         symbols = raw.get("symbols") if isinstance(raw.get("symbols"), dict) else {}
-        return {
+        parsed = {
             "files": {k: v for k, v in files.items() if _valid_record(k, v)},
             "modules": {k: v for k, v in modules.items() if _valid_record(k, v)},
             "submodules": {
@@ -228,6 +408,257 @@ class AnnotationStore:
             "relations": {k: v for k, v in relations.items() if _valid_record(k, v)},
             "symbols": {k: v for k, v in symbols.items() if _valid_record(k, v)},
         }
+        return parsed, sig
+
+    @classmethod
+    def _read_file_unlocked(cls, path: Path) -> dict:
+        parsed, _ = cls._read_file_with_sig_unlocked(path)
+        return parsed
+
+    def _read_repo_base_with_sig_locked(self, *, strict_siblings: bool = False) -> tuple[dict, tuple | None]:
+        """在已持有 repo.lock（且不持有任何 local.lock）的前提下读取共享底座或聚合兄弟工作树白话及内容签名。"""
+        if self.repo_path is None or self.repo_common_dir is None:
+            return self._empty(), None
+        if self.repo_path.exists() or self.repo_path.is_symlink():
+            base, file_sig = self._read_file_with_sig_unlocked(self.repo_path)
+            return base, (None if file_sig is None else ("repo", file_sig))
+        # 存量兼容：尚未建共享底座时按路径有序逐个短持锁读取同仓库兄弟检出目录，避免与 repo.lock 产生锁序反转。
+        siblings: list[tuple[int, str, dict, tuple | None]] = []
+        if self.cache_root.exists():
+            pkg_paths = sorted(self.cache_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p))
+            for pkg_path in pkg_paths:
+                ann_path = pkg_path.parent / "annotations.json"
+                if ann_path == self.path or not ann_path.exists():
+                    continue
+                try:
+                    if is_link(pkg_path.lstat()) or is_link(ann_path.lstat()):
+                        continue
+                    with pkg_path.open(encoding="utf-8") as handle:
+                        header = json.loads(handle.readline())
+                    raw_path = header.get("path") if isinstance(header, dict) else None
+                    if not isinstance(raw_path, str) or not raw_path:
+                        continue
+                    sibling_root = Path(raw_path)
+                    if not sibling_root.exists():
+                        continue
+                    if _git_common_dir(sibling_root) != self.repo_common_dir:
+                        continue
+                except (OSError, ValueError, BoundaryError):
+                    continue
+                try:
+                    with read_lock(ann_path.with_suffix(".lock")):
+                        loaded, ann_sig = self._read_file_with_sig_unlocked(ann_path)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, BoundaryError):
+                    if strict_siblings:
+                        raise
+                    continue
+                count = self.count_entries(loaded)
+                if count > 0 or ann_sig is not None:
+                    siblings.append((count, str(ann_path), loaded, ann_sig))
+        if not siblings:
+            return self._empty(), None
+        # 签名按稳定路径顺序汇总，便于任何兄弟工作树（含旧宿主 9bb5d976）更新白话时立刻失效旧快照。
+        sig_entries = tuple((path_key, ann_sig) for _, path_key, _, ann_sig in sorted(siblings, key=lambda item: item[1]))
+        # 条目越多说明标注越完整，按升序依次覆盖，使最全的兄弟目录优胜。
+        siblings.sort(key=lambda item: (item[0], item[1]))
+        merged = self._empty()
+        for _, _, sibling_data, _ in siblings:
+            if self.count_entries(sibling_data):
+                merged = _merge_annotations(merged, sibling_data)
+        return merged, ("siblings", sig_entries)
+
+    def _load_repo_base_locked(self) -> dict:
+        base, _ = self._read_repo_base_with_sig_locked(strict_siblings=False)
+        return base
+
+    def _load_repo_base(self) -> dict:
+        if self.repo_path is None or self.repo_common_dir is None:
+            return self._empty()
+        self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+        with read_lock(self.repo_path.with_suffix(".lock")):
+            return self._load_repo_base_locked()
+
+    def load(self) -> dict:
+        merged, _ = self.snapshot()
+        return merged
+
+    @staticmethod
+    def has_legacy_relations(notes: dict | None) -> bool:
+        rels = (notes or {}).get("relations")
+        if not isinstance(rels, dict):
+            return False
+        return any(
+            isinstance(rec, dict)
+            and isinstance(rec.get("fingerprint"), str)
+            and not rec["fingerprint"].startswith("rel:")
+            for rec in rels.values()
+        )
+
+    def _legacy_baseline_path(self) -> Path:
+        base_dir = self.repo_path.parent if self.repo_path is not None else self.path.parent
+        return base_dir / "legacy-relation-baselines.json"
+
+    def legacy_relation_anchor_mtime_ns(self) -> int | None:
+        """Return the latest mtime_ns among annotation files currently holding legacy non-rel: relations."""
+        candidates: list[Path] = [self.path]
+        if self.repo_path is not None:
+            candidates.append(self.repo_path)
+            if not self.repo_path.exists() and self.repo_common_dir is not None and self.cache_root.exists():
+                for pkg_path in sorted(self.cache_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p)):
+                    ann_path = pkg_path.parent / "annotations.json"
+                    if ann_path == self.path or not ann_path.exists():
+                        continue
+                    try:
+                        if is_link(pkg_path.lstat()) or is_link(ann_path.lstat()):
+                            continue
+                        with pkg_path.open(encoding="utf-8") as handle:
+                            header = json.loads(handle.readline())
+                        raw_path = header.get("path") if isinstance(header, dict) else None
+                        if isinstance(raw_path, str) and raw_path and Path(raw_path).exists():
+                            if _git_common_dir(Path(raw_path)) == self.repo_common_dir:
+                                candidates.append(ann_path)
+                    except (OSError, ValueError, BoundaryError):
+                        continue
+        latest: int | None = None
+        for path in candidates:
+            try:
+                info = path.lstat()
+                if is_link(info) or not info.st_size:
+                    continue
+                data = self._read_file_unlocked(path)
+                if self.has_legacy_relations(data):
+                    mtime = int(info.st_mtime_ns)
+                    if latest is None or mtime > latest:
+                        latest = mtime
+            except (OSError, ValueError, BoundaryError):
+                continue
+        return latest
+
+    @staticmethod
+    def legacy_relation_versions(notes: dict, files: dict) -> dict[str, str]:
+        """文件和符号关系自带内容指纹，只有旧模块关系需要追溯保存时的跨模块调用。"""
+        versions = {}
+        for target, record in notes.get("relations", {}).items():
+            fp = record["fingerprint"]
+            if fp.startswith("rel:") or any(ep.partition("#")[0] in files for ep in target.split("->", 1)):
+                continue
+            encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            versions[f"{target}\0{fp}"] = sha256(encoded).hexdigest()
+        return versions
+
+    def load_legacy_relation_baselines(self, versions: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+        """返回可参考的基线和已按本条白话核对过的键。其他标注更新不影响已核对的关系。"""
+        path = self._legacy_baseline_path()
+        pinned, verified = {}, set()
+        if not versions or not path.exists():
+            return pinned, verified
+        try:
+            with read_lock(path.with_suffix(".lock")):
+                info = path.lstat()
+                if is_link(info) or info.st_size > _MAX_LEGACY_BASELINE_BYTES:
+                    return pinned, verified
+                raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, BoundaryError):
+            return pinned, verified
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return pinned, verified
+        old_anchor = None
+        for key, version in versions.items():
+            item = entries.get(key)
+            if not isinstance(item, dict):
+                continue
+            bfp = item.get("boundaryFp")
+            if not isinstance(bfp, str) or not bfp.startswith("rel:"):
+                continue
+            if "noteVersion" in item:
+                if item["noteVersion"] != version:
+                    continue
+                verified.add(key)
+            else:
+                # 旧缓存只记过整份文件的时间，仍需与标注时的历史源码比对。
+                if old_anchor is None:
+                    old_anchor = self.legacy_relation_anchor_mtime_ns()
+                saved = item.get("sourceMtimeNs")
+                if old_anchor is not None and isinstance(saved, int) and old_anchor > saved:
+                    continue
+            pinned[key] = bfp
+        return pinned, verified
+
+    def remember_legacy_relation_baselines(
+        self, updates: dict[str, str], *, versions: dict[str, str], verified_at: int,
+    ) -> None:
+        """只允许按同一份白话的历史源码纠正旧缓存，保留已核对的条目和其他关系。"""
+        if not updates or verified_at != self.legacy_relation_anchor_mtime_ns():
+            return
+        path = self._legacy_baseline_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with write_lock(path.with_suffix(".lock")):
+                existing: dict[str, dict] = {}
+                if path.exists():
+                    try:
+                        info = path.lstat()
+                        if not is_link(info) and info.st_size <= _MAX_LEGACY_BASELINE_BYTES:
+                            raw = json.loads(path.read_text(encoding="utf-8"))
+                            if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+                                existing = dict(raw["entries"])
+                    except (OSError, ValueError):
+                        existing = {}
+                changed = False
+                for key, bfp in updates.items():
+                    if key not in versions or not isinstance(bfp, str) or not bfp.startswith("rel:"):
+                        continue
+                    prev = existing.get(key)
+                    if (
+                        isinstance(prev, dict)
+                        and isinstance(prev.get("boundaryFp"), str)
+                        and prev["boundaryFp"].startswith("rel:")
+                        and prev.get("noteVersion") == versions[key]
+                    ):
+                        continue
+                    existing[key] = {
+                        "boundaryFp": bfp,
+                        "noteVersion": versions[key],
+                        "sourceMtimeNs": verified_at,
+                    }
+                    changed = True
+                if not changed:
+                    return
+                if len(existing) > 2048:
+                    for stale_key in list(existing.keys())[: len(existing) - 2048]:
+                        del existing[stale_key]
+                payload = {"version": 1, "entries": existing}
+                temporary = None
+                try:
+                    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+                        temporary = Path(handle.name)
+                        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    temporary.replace(path)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+        except (OSError, ValueError, BoundaryError):
+            pass
+
+    def snapshot(self) -> tuple[dict, tuple | None]:
+        """在统一锁序（repo -> local，且先释放 local 再读兄弟目录）下原子读取白话与内容签名，杜绝死锁与旧快照发布。"""
+        if self.repo_path is None:
+            with read_lock(self.path.with_suffix(".lock")):
+                return self._read_file_with_sig_unlocked(self.path)
+        self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+        with read_lock(self.repo_path.with_suffix(".lock")):
+            with read_lock(self.path.with_suffix(".lock")):
+                local, local_sig = self._read_file_with_sig_unlocked(self.path)
+            base, repo_sig = self._read_repo_base_with_sig_locked(strict_siblings=False)
+            merged = _merge_annotations(base, local) if self.count_entries(base) else local
+            sig = local_sig if repo_sig is None else (local_sig, repo_sig)
+            return merged, sig
+
+    def _load_locked(self) -> dict:
+        return self._read_file_unlocked(self.path)
 
     def apply(
         self,
@@ -242,12 +673,26 @@ class AnnotationStore:
         before_replace=None,
     ) -> dict:
         """Validate target existence against the live snapshot and persist atomically."""
+        # 全局统一锁序：先取 repo.lock，再取本检出 local.lock 落盘本地文件，释放 local.lock 后再同步共享底座（含兄弟读取）。
+        if self.repo_path is not None:
+            self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+            with write_lock(self.repo_path.with_suffix(".lock")):
+                with write_lock(self.path.with_suffix(".lock")):
+                    result, sync_payload = self._apply(
+                        updates, live_files=live_files, live_modules=live_modules,
+                        live_submodules=live_submodules, live_symbols=live_symbols,
+                        structural_fp_fn=structural_fp_fn, clear=clear, before_replace=before_replace,
+                    )
+                if sync_payload is not None:
+                    self._sync_repo_base_locked(*sync_payload)
+                return result
         with write_lock(self.path.with_suffix(".lock")):
-            return self._apply(
+            result, _ = self._apply(
                 updates, live_files=live_files, live_modules=live_modules,
                 live_submodules=live_submodules, live_symbols=live_symbols,
                 structural_fp_fn=structural_fp_fn, clear=clear, before_replace=before_replace,
             )
+            return result
 
     def _apply(
         self, updates, *, live_files, live_modules, live_submodules,
@@ -261,6 +706,20 @@ class AnnotationStore:
         sub_map = live_submodules or {}
         sym_map = live_symbols
         mod_fp_fn = structural_fp_fn or (lambda paths: module_fingerprint(paths, live_files))
+        struct_idx = (
+            structural_fp_fn.__self__
+            if isinstance(getattr(structural_fp_fn, "__self__", None), StructuralIndex)
+            else None
+        )
+        repo_upserts = self._empty()
+        repo_removals: list[tuple[str, str]] = []
+
+        def endpoint_paths(endpoint: str) -> list[str] | None:
+            if endpoint in live_modules:
+                return live_modules[endpoint]
+            if endpoint in sub_map:
+                return sub_map[endpoint]
+            return None
 
         def endpoint_fp(endpoint: str) -> str | None:
             if endpoint in live_modules:
@@ -298,6 +757,7 @@ class AnnotationStore:
                     if target in data["submodules"]:
                         del data["submodules"][target]
                         removed += 1
+                    repo_removals.append(("submodules", target))
                     continue
                 if not isinstance(groups, list):
                     raise ValueError(f"annotations[{idx}].submodules must be an array.")
@@ -335,6 +795,8 @@ class AnnotationStore:
                         "isHub": bool(group.get("isHub", False)),
                         "isTest": bool(group.get("isTest", False)),
                     }
+                    if struct_idx is not None:
+                        rec["pathFps"] = struct_idx.path_boundary_map(valid_paths)
                     if group.get("summary") is not None and str(group["summary"]).strip():
                         rec["summary"] = _clean_text(
                             group["summary"], _MAX_SUMMARY, f"annotations[{idx}].submodules[{g_idx}].summary",
@@ -342,20 +804,23 @@ class AnnotationStore:
                     cleaned_groups.append(rec)
                     sub_map[rec["id"]] = valid_paths
                 data["submodules"][target] = cleaned_groups
+                repo_upserts["submodules"][target] = cleaned_groups
                 updated += 1
                 continue
 
-            bucket = (
-                data["files"] if kind == "file"
-                else data["modules"] if kind == "module"
-                else data["symbols"] if kind == "symbol"
-                else data["relations"]
+            bucket_name = (
+                "files" if kind == "file"
+                else "modules" if kind == "module"
+                else "symbols" if kind == "symbol"
+                else "relations"
             )
+            bucket = data[bucket_name]
             summary = item.get("summary")
             if summary is None or (isinstance(summary, str) and not summary.strip()):
                 if target in bucket:
                     del bucket[target]
                     removed += 1
+                repo_removals.append((bucket_name, target))
                 continue
 
             if kind == "file":
@@ -388,13 +853,19 @@ class AnnotationStore:
                 if not src_fp or not dst_fp:
                     raise ValueError(f"annotations[{idx}] relation targets unknown endpoints: {target!r}")
                 target = f"{src_ep}->{dst_ep}"
-                fingerprint = relation_fingerprint(src_fp, dst_fp)
+                src_p, dst_p = endpoint_paths(src_ep), endpoint_paths(dst_ep)
+                if struct_idx is not None and src_p is not None and dst_p is not None:
+                    fingerprint = struct_idx.relation_boundary_fingerprint(src_p, dst_p)
+                else:
+                    fingerprint = relation_fingerprint(src_fp, dst_fp)
 
             record = {
                 "summary": _clean_text(summary, _MAX_SUMMARY, f"annotations[{idx}].summary"),
                 "fingerprint": fingerprint,
             }
             if kind == "module":
+                if struct_idx is not None:
+                    record["pathFps"] = struct_idx.path_boundary_map(live_modules[target])
                 if item.get("name") is not None and str(item["name"]).strip():
                     record["name"] = _clean_text(item["name"], _MAX_NAME, f"annotations[{idx}].name")
                 if item.get("capabilities") is not None:
@@ -405,10 +876,11 @@ class AnnotationStore:
                 if isinstance(item["detail"], str) and item["detail"].strip():
                     record["detail"] = _clean_text(item["detail"], _MAX_DETAIL, f"annotations[{idx}].detail")
             bucket[target] = record
+            repo_upserts[bucket_name][target] = record
             updated += 1
 
         self._save(data, before_replace=before_replace)
-        return {
+        summary_out = {
             "updated": updated,
             "removed": removed,
             "fileAnnotations": len(data["files"]),
@@ -417,10 +889,17 @@ class AnnotationStore:
             "relationAnnotations": len(data["relations"]),
             "symbolAnnotations": len(data["symbols"]),
         }
+        sync_payload = (
+            (repo_upserts, repo_removals, clear, data)
+            if self.repo_path is not None and (clear or self.count_entries(repo_upserts) or repo_removals)
+            else None
+        )
+        return summary_out, sync_payload
 
-    def _save(self, data: dict, *, before_replace=None):
+    @staticmethod
+    def _write_json_atomic(path: Path, data: dict, *, before_replace=None):
         try:
-            info = self.path.lstat()
+            info = path.lstat()
         except FileNotFoundError:
             pass
         else:
@@ -436,15 +915,65 @@ class AnnotationStore:
         }
         temporary = None
         try:
-            with NamedTemporaryFile(mode="w", dir=self.path.parent, encoding="utf-8", delete=False) as handle:
+            with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as handle:
                 temporary = Path(handle.name)
                 json.dump(payload, handle, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             if before_replace is not None:
                 before_replace()
-            temporary.replace(self.path)
+            temporary.replace(path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def _save(self, data: dict, *, before_replace=None):
+        self._write_json_atomic(self.path, data, before_replace=before_replace)
+
+    def _sync_repo_base_locked(
+        self,
+        upserts: dict,
+        removals: list[tuple[str, str]],
+        clear: bool,
+        seed_local: dict | None = None,
+    ):
+        """在已持有 repo.lock（且不持有任何 local.lock）的前提下，将本次新增/修改同步到仓库级共享白话底座。"""
+        if self.repo_path is None:
+            return
+        if not clear and not self.count_entries(upserts) and not removals:
+            return
+        try:
+            if clear:
+                repo_data = self._empty()
+            elif self.repo_path.exists() or self.repo_path.is_symlink():
+                repo_data = self._read_file_unlocked(self.repo_path)
+            else:
+                # 首次建立仓库底座时，严格聚合全部兄弟检出目录 + 本检出目录已有的完整历史白话；
+                # 若读取某个兄弟目录发生非预期锁/IO错误，宁可跳过本次建底座也不写入残缺底座遮蔽兄弟历史。
+                repo_data, _ = self._read_repo_base_with_sig_locked(strict_siblings=True)
+                if seed_local is not None and self.count_entries(seed_local):
+                    repo_data = _merge_annotations(repo_data, seed_local)
+            for bucket_name, key in removals:
+                repo_data[bucket_name].pop(key, None)
+            repo_data = _merge_annotations(repo_data, upserts)
+            self._write_json_atomic(self.repo_path, repo_data)
+        except (OSError, BoundaryError):
+            pass
+
+    def _sync_repo_base(
+        self,
+        upserts: dict,
+        removals: list[tuple[str, str]],
+        *,
+        clear: bool,
+        seed_local: dict | None = None,
+    ):
+        if self.repo_path is None:
+            return
+        try:
+            self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+            with write_lock(self.repo_path.with_suffix(".lock")):
+                self._sync_repo_base_locked(upserts, removals, clear=clear, seed_local=seed_local)
+        except (OSError, BoundaryError):
+            pass
 
 
 def _valid_fingerprint(fp) -> bool:
@@ -452,7 +981,7 @@ def _valid_fingerprint(fp) -> bool:
         return False
     if len(fp) == 64:
         return True
-    if fp.startswith(("struct:", "sym:")):
+    if fp.startswith(("struct:", "sym:", "rel:")):
         return len(fp.split(":", 1)[1]) == 64
     return False
 

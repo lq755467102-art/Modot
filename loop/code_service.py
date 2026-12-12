@@ -72,7 +72,7 @@ def selected_write_paths(ident):
     ]
 
 
-def context_resource(root, resource_id, capability=None, *, register_workspace=True):
+def context_resource(root, resource_id, capability=None, *, register_workspace=True, require_repo_root=False):
     # `root` 绑定启动时的工作区，`resource_id` 来自工具参数。
     # `tools.current_call` 提供实际动作归属，授权以 `projects.py` 的实时范围和本轮快照为准。
     from .tools import current_call
@@ -136,10 +136,10 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
     ws = conversation_record.check_workspace(ws, thread, resource_id)
     if child_task:
         ws = dict(ws, isolatedTask=child_task["id"])
-    if capability and W.local_writer_root(path) != resolve_path(path):
+    if capability and require_repo_root and W.local_writer_root(path) != resolve_path(path):
         raise W.Problem(
             "repository_root_required",
-            "代码写入和运行请授权 Git 工作树根目录，子目录可作为只读资料",
+            "创建或切换 Git 分支/仓库请授权 Git 工作树根目录，子目录可直接读写与检查",
             403,
         )
     return (
@@ -973,12 +973,19 @@ def check_diagnostics(output):
     argv = output.get('argv') or output['process'].get('argv') or []
     node = bool(argv and Path(argv[0]).name.lower() in {'node','node.exe'})
     node_counts, node_block, named = Counter(), {}, False
+    # B11：把弱噪音（小写 "status: error"）和真实失败分开记录，防止早期 mock 行盖掉末尾的真实 result: FAILURE。
+    weak_output_failure = None
     for line, after, text in _check_log_lines(output["process"]["id"]):
         if not text:
             continue
-        if output_failure is None and re.match(
+        if re.match(
                 r'^(?:(?:result|status|outcome)\s*[:=]\s*(?:fail(?:ed|ure)?|error)\b|FAILED\s*(?:$|:))', text, re.I):
-            output_failure = _check_log_entry(line, after, text)
+            entry = _check_log_entry(line, after, text)
+            if re.match(r'^status\s*[:=]\s*error\b', text):
+                if weak_output_failure is None:
+                    weak_output_failure = entry
+            elif output_failure is None:
+                output_failure = entry
         if re.match(r'^\d+\s+(?:checks?|tests?|assertions?|cases?)\b.*\b(?:passed|failed|errors?)\b', text, re.I):
             reported_total = _check_log_entry(line, after, text)
         if node:
@@ -1072,6 +1079,10 @@ def check_diagnostics(output):
                 report_framework = 'pytest'
     if node_counts:
         counts, report_framework = dict(node_counts), 'node:test'
+    # 仅在没有真实强失败行且测试框架未汇总全通过时，才把弱小写 "status: error" 当作 outputFailure。
+    if output_failure is None and weak_output_failure is not None:
+        if not (counts.get('passed', 0) > 0 and not counts.get('failed') and not counts.get('errors')):
+            output_failure = weak_output_failure
     diagnostics = dict(
         counts=counts,
         failedCases=list(failures.values()),
@@ -1724,7 +1735,9 @@ def _invoke_read(root, operation, resource_id, thread, ws, args, *, project_view
 def _locked_preflight(root, resource_id, capability, operation, args, project_view, require_running):
     from . import project_task_view
 
-    bindings = context_resource(root, resource_id, capability)
+    bindings = context_resource(
+        root, resource_id, capability, require_repo_root=operation in {"initialize", "branch"}
+    )
     thread, _, ws, _ = bindings
     require_running()
     W.guard_workspace_writer(
@@ -1836,12 +1849,12 @@ def _prepare_file_edit(thread, source, ws, args, project_view):
             text, result_sources = compose_transcription(thread, source, parts)
         if text is None:
             raise W.Problem("invalid_arguments", "提供 parts、唯一已采用的转写成果或完整 text")
-        if old:
+        if old and not args.get("allow_shrink"):
             previous = old["text"]
             removed = len(previous.splitlines()) - len(text.splitlines())
             if (removed >= 100 or removed >= 30 and len(text) * 2 < len(previous)
                     or len(previous) >= 2048 and len(text) * 4 < len(previous)):
-                raise W.Problem("unsafe_replacement", "整文件保存会丢失大量原文。使用 edit_project_file 提供唯一原文片段和替换文本。", 409)
+                raise W.Problem("unsafe_replacement", "整文件保存会丢失大量原文。若确需大幅重构或删减，请传 allow_shrink=true，或改用 edit_project_file。", 409)
         replacement = W.file_text_bytes(text, None if result_sources else old)
     return _FileEdit(
         path=path, target=target, create=create, original=original, replacement=replacement,
@@ -2126,8 +2139,12 @@ def _launch_check(root, thread, resource, ws, source, state, op, check, *,
     from .subtasks import command_policy
 
     command_policy(thread["id"], argv)
+    # 无论只读隔离检查还是写回检查，始终执行项目显式 commands.deny / commands.only 与无效配置校验；
+    # 仅对只读隔离副本或 full 档放宽宿主破坏词表（skip_danger=True），避免误杀无害测试命令。
+    from . import permissions as _check_permissions
+    skip_danger = (not capture_changes) or (_check_permissions.effective_mode() == "full")
     allowed, why = Policy("workspace", root=Path(ws["path"])).check(
-        "run_check", {"cmd": argv}, kind="exec"
+        "run_check", {"cmd": argv}, kind="exec", skip_danger=skip_danger,
     )
     if not allowed:
         raise W.Problem("policy_denied", why, 403)
@@ -2348,9 +2365,16 @@ def _complete_check_receipt(thread, ws, state, op, check, result, *,
                         report['state'] = 'failed' if any(not r['passed'] for r in workroom_report['assertions']) else 'passed'
                     result['assessment']['kind'] = 'test_report'
             failed_assertion = any(case['state'] == 'failed' for case in report.get('cases', ()))
+            out_fail = result['diagnostics'].get('outputFailure')
+            counts = result['diagnostics'].get('counts') or {}
+            # 若测试框架已明确汇总全部通过（passed>0 且 failed=errors=0），过滤掉普通 mock 日志里小写的 "status: error" 误报。
+            if (out_fail and counts.get('passed', 0) > 0
+                    and not counts.get('failed') and not counts.get('errors')
+                    and re.match(r'^status\s*[:=]\s*error\b', out_fail.get('text') or '')):
+                out_fail = None
             if (verification in {'passed','failed'} and process.get('exitCode')==0
                     and not result['diagnostics']['environmentBlockers']
-                    and (failed_assertion or result['diagnostics'].get('outputFailure'))):
+                    and (failed_assertion or out_fail)):
                 verification = 'failed'
                 result['verification'].update(status=verification,
                     reason='assertion_failed' if failed_assertion else 'output_reported_failure')
@@ -2496,7 +2520,7 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             "search": {"query", "relative_path", "limit", "offset", "context_lines", "cursor"},
             "output": {"process_id", "after", "query", "stream"},
             "branch": {"branch", "expected_revision"},
-            "write": {"relative_path", "text", "parts", "expected_revision", "create", "old_text", "new_text", "edits"},
+            "write": {"relative_path", "text", "parts", "expected_revision", "create", "allow_shrink", "old_text", "new_text", "edits"},
             "check": {"argv", "directory", "script", "script_operation_id", "expected_revision", "include_conversation_record", "timeout", "capture_changes", "material", "retain_output", "scope_reason", "purpose", "writable_copy", "environment_id", "scenario", "parameters"},
             "restore": {"plan_id", "source_operation_id"},
         }
@@ -2523,7 +2547,9 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
         ):
             raise W.Problem("invalid_arguments", "整文件写入须在 text 与 parts 中选一项，局部编辑使用编辑字段")
         require_running()
-        thread, resource, ws, source = context_resource(root, resource_id, capability)
+        thread, resource, ws, source = context_resource(
+            root, resource_id, capability, require_repo_root=operation in {"initialize", "branch"}
+        )
         from . import project_task_view
         project_view = (project_task_view.for_action(root, thread, resource, ws, source, capability)
                         if operation in {'check','write','restore'} or operation == 'inspect' and args.get('include_check_revision') else None)

@@ -83,15 +83,45 @@ def observe(session, body):
             calls[call['id']]=call.get('function',{})
         if message.get('role')!='tool':continue
         fn=calls.get(message.get('tool_call_id'),{})
-        if fn.get('name') not in {'inspect_code','read_project_resource','edit_project_file','write_project_file'}:
+        tool_name = fn.get('name')
+        if tool_name not in {'inspect_code','read_project_resource','edit_project_file','write_project_file',
+                             'search_project_code','run_project_shell','read_local_file'}:
             continue
         try:
             result=json.loads(message.get('content') or '{}')
             args=json.loads(fn.get('arguments') or '{}')
-            rid=args.get('resource_id')
-            if (rid in paths and isinstance(result,dict) and result.get('ok') is not False
+            if not (isinstance(result,dict) and result.get('ok') is not False
                     and not result.get('needs_human') and not result.get('error')):
-                paths[rid].append(args.get('relative_path') or args.get('path') or '.')
+                continue
+            rid=args.get('resource_id')
+            if rid in paths:
+                raw_rel = args.get('relative_path') or args.get('directory') or args.get('cwd') or args.get('path') or '.'
+                rel = '.'
+                if isinstance(raw_rel, str) and raw_rel.strip():
+                    candidate_p = Path(raw_rel)
+                    if candidate_p.is_absolute():
+                        try:
+                            cand_root = Path(resources[rid]['path']).resolve()
+                            resolved_p = candidate_p.resolve()
+                            if resolved_p == cand_root or resolved_p.is_relative_to(cand_root):
+                                rel = resolved_p.relative_to(cand_root).as_posix() or '.'
+                        except (OSError, ValueError):
+                            rel = '.'
+                    else:
+                        rel = raw_rel
+                paths[rid].append(rel)
+            elif tool_name in {'run_project_shell', 'read_local_file'}:
+                raw_local = args.get('cwd') or args.get('path')
+                if isinstance(raw_local, str) and raw_local.strip():
+                    try:
+                        resolved_local = Path(raw_local).resolve()
+                        for cand_rid, cand_res in resources.items():
+                            cand_root = Path(cand_res['path']).resolve()
+                            if resolved_local == cand_root or resolved_local.is_relative_to(cand_root):
+                                rel = resolved_local.relative_to(cand_root).as_posix() or '.'
+                                paths[cand_rid].append(rel)
+                    except (OSError, ValueError):
+                        pass
         except (ValueError,TypeError,AttributeError):continue
     for row in previous.values():
         if row.get('resourceId') in paths and row.get('operation')!='remove':
@@ -105,35 +135,55 @@ def observe(session, body):
                 source=fingerprint([rid,str(root),relative])
                 allowed.add(source)
                 try:
-                    candidate=W.agent_file_path({'path':str(root)},relative)
-                    stat=candidate.stat()  # FileNotFound is confirmed absence.
-                    if not candidate.is_file():continue
-                    if stat.st_size>MAX_BYTES:
-                        uncertain.add(source);notes.append((relative,'over_budget'));continue
-                    data=projects.read_resource(Path(session.dir).name,rid,relative)
-                    text=data.get('text','').strip()
-                    if not text:continue  # An observed empty file has no active rules.
-                    remaining=MAX_BYTES-used
-                    raw=text.encode('utf8')
-                    if len(raw)>remaining:
-                        text=raw[:remaining].decode('utf8','ignore')
-                        notes.append((relative,'clipped'))
+                    # B16：无论大小，所有指令文件一律经由 projects.read_resource 读取（传入 max_bytes=MAX_BYTES），
+                    # 统一受授权快照、路径边界、安全底线和暂存草稿覆盖约束，并如实回执 clipped。
+                    from . import project_task_view
+                    sid = Path(session.dir).name
+                    if project_task_view.lookup(sid, rid) is None:
+                        candidate = W.agent_file_path({'path': str(root)}, relative)
+                        candidate.stat()  # FileNotFound is confirmed absence.
+                        if not candidate.is_file():
+                            continue
+                    try:
+                        data = projects.read_resource(sid, rid, relative, max_bytes=MAX_BYTES)
+                    except TypeError as type_err:
+                        if 'max_bytes' not in str(type_err):
+                            raise
+                        data = projects.read_resource(sid, rid, relative)
+                    text = data.get('text', '').strip()
+                    was_clipped = bool(data.get('clipped'))
                     if not text:
-                        uncertain.add(source);continue
-                    current[source]=dict(sourceId=source,resourceId=rid,project=resource['name'],
-                        path=relative,version=fingerprint(text),text=text,
-                        clipped=len(raw)>remaining)
-                    used+=len(text.encode('utf8'))
+                        continue  # An observed empty file has no active rules.
+                    remaining = MAX_BYTES - used
+                    raw = text.encode('utf8')
+                    over_budget = len(raw) > remaining
+                    if over_budget:
+                        text = raw[:remaining].decode('utf8', 'ignore')
+                    is_clipped = was_clipped or over_budget
+                    if is_clipped:
+                        notes.append((relative, 'clipped'))
+                    if not text:
+                        uncertain.add(source)
+                        continue
+                    current[source] = dict(
+                        sourceId=source, resourceId=rid, project=resource['name'],
+                        path=relative, version=fingerprint(text), text=text,
+                        clipped=is_clipped,
+                    )
+                    used += len(text.encode('utf8'))
                 except FileNotFoundError:
                     continue
                 except W.Problem as error:
-                    if error.code not in {'resource_denied','protected_resource','invalid_path','resource_moved'}:
+                    if error.code == 'not_found':
+                        continue
+                    if error.code not in {'resource_denied', 'protected_resource', 'invalid_path', 'resource_moved'}:
                         uncertain.add(source)
                     else:
                         allowed.discard(source)
-                    notes.append((relative,error.code))
-                except (OSError,UnicodeError,ValueError) as error:
-                    uncertain.add(source);notes.append((relative,type(error).__name__))
+                    notes.append((relative, error.code))
+                except (OSError, UnicodeError, ValueError) as error:
+                    uncertain.add(source)
+                    notes.append((relative, type(error).__name__))
     session.context_instruction_observation=dict(files=len(current),notes=notes)
     session._instruction_allowed=allowed
     return current,uncertain

@@ -15,13 +15,15 @@ export function WorkroomToolbar({children}:{children:ReactNode}){
 }
 
 // 解析当前工作间的检出目录，并保存各项目最近选择的代码根。
-export function ProjectWorkroom({conversationId,visible,children,projectRequest=0,bindingRequest,onClearBindingRequest,renderUnavailable}:{
+export function ProjectWorkroom({conversationId,visible,children,projectRequest=0,bindingRequest,onClearBindingRequest,onSelectBoundRoot,renderUnavailable,headerEnd}:{
   conversationId:string;visible:boolean;
   children:(opened:WorkroomOpened,context:WorkroomContext,followConversation:()=>void)=>ReactNode;
   projectRequest?:number;
   bindingRequest?:WorkroomBindingRequest;
   onClearBindingRequest:()=>void;
+  onSelectBoundRoot?:(next:WorkroomBindingRequest)=>void;
   renderUnavailable?:(state:{context:WorkroomContext;createConversationFolder:()=>void;selectProject:(id:string)=>void;followConversation:()=>void})=>ReactNode;
+  headerEnd?:ReactNode;
 }){
   const { t } = useUiLanguage();
   const {
@@ -39,12 +41,12 @@ export function ProjectWorkroom({conversationId,visible,children,projectRequest=
       <details ref={picker} className="workroom-project-picker" onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();picker.current?.removeAttribute('open');picker.current?.querySelector('summary')?.focus();}}}>
       <summary aria-label={t("选择项目和目录")} title={root?.path||t("选择项目")}><UiIcon name="folder-open"/><strong>{context?.project?.name||root?.name||t("工作间")}</strong></summary>
       <div className="workroom-project-options"><label>{t("项目范围")}
-      <select aria-label={t("工作间项目")} value={bindingRequest?'follow':selection} onChange={e=>{selectProject(e.target.value);picker.current?.removeAttribute('open');}}>
+      <select aria-label={t("工作间项目")} value={bindingRequest ? (bindingRequest.conversationId ? 'follow' : (bindingRequest.projectId || 'follow')) : selection} onChange={e=>{selectProject(e.target.value);picker.current?.removeAttribute('open');}}>
         <option value="follow">{t("跟随当前会话")}{context?.conversationId&&context.project?' · '+context.project.name:''}</option>
         {projects?.map(project=><option key={project.id} value={project.id}>{project.name}</option>)}
       </select>
       </label>
-      {context?.project&&context.roots.length>1&&<select aria-label={t("项目代码目录")} value={root?.originResourceId||''} onChange={e=>selectRoot(e.target.value)}>
+      {context?.project&&context.roots.length>1&&<select aria-label={t("项目代码目录")} value={root?.originResourceId||''} onChange={e=>selectRoot(e.target.value,onSelectBoundRoot)}>
         {context.roots.map(item=><option key={item.resourceId} value={item.originResourceId}>{item.name}</option>)}</select>}
       {visible&&context?.status==="ready"&&context.project&&context.conversationId&&<button type="button" onClick={async()=>{
         if (await attachRepository(context.conversationId!, context.scopeRevision)) picker.current?.removeAttribute('open');
@@ -54,6 +56,7 @@ export function ProjectWorkroom({conversationId,visible,children,projectRequest=
       </div></details>
       {root?.checkout==='worktree'&&<small className="workroom-checkout">{t("独立工作树")}</small>}
       <div className="workroom-toolbar" ref={setToolbar}/>
+      {headerEnd}
     </header>
     {bindingError!==undefined?<p role="alert">{bindingError}</p>:
       !context?<p role="status">{t("正在读取项目范围…")}</p>:

@@ -5,7 +5,26 @@ import { api, loadJSON, saveJSON } from "./client";
 import type { ConversationScope, Project, WorkroomContext, WorkroomOpened } from "./generated";
 import type { WorkroomFileTarget } from "./WorkroomChangeLink";
 
-export type WorkroomBindingRequest = Pick<WorkroomFileTarget, "conversationId" | "resourceId" | "scopeRevision" | "kind">;
+export type WorkroomBindingRequest = {
+  conversationId?: string;
+  projectId?: string;
+  resourceId: string;
+  originResourceId?: string;
+  scopeRevision?: string;
+  checkoutPath?: string;
+  checkout?: "local" | "worktree";
+  kind?: WorkroomFileTarget["kind"];
+};
+
+function normalizeCheckoutPath(value?: string | null) {
+  return (value || "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function sameCheckoutPath(a?: string | null, b?: string | null) {
+  const na = normalizeCheckoutPath(a);
+  const nb = normalizeCheckoutPath(b);
+  return !!na && na === nb;
+}
 
 export function useProjectWorkroomBinding(
   conversationId: string,
@@ -21,7 +40,12 @@ export function useProjectWorkroomBinding(
   const [retry, setRetry] = useState(0);
   useEffect(() => { saveJSON("workroom-selection", selection); }, [selection]);
 
-  const source: Record<string, string> = bindingRequest ? { conversationId: bindingRequest.conversationId }
+  const source: Record<string, string> = bindingRequest
+    ? (bindingRequest.conversationId
+        ? { conversationId: bindingRequest.conversationId }
+        : bindingRequest.projectId
+          ? { projectId: bindingRequest.projectId }
+          : {})
     : selection === "follow" ? (conversationId ? { conversationId } : {}) : { projectId: selection };
   const sourceKey = JSON.stringify(source);
   const projects = useQuery<{ projects: Project[] }>({
@@ -51,14 +75,42 @@ export function useProjectWorkroomBinding(
 
   const rootPreferenceKey = sourceKey + ":" + JSON.stringify(context?.importLocation ?? null);
   const requestScopeMatches = !bindingRequest?.scopeRevision || bindingRequest.scopeRevision === context?.scopeRevision;
+  const matchRequestedRoot = (rootsList: WorkroomContext["roots"] | undefined) => {
+    if (!rootsList || !bindingRequest) return undefined;
+    if (bindingRequest.checkoutPath) {
+      return (
+        rootsList.find(item =>
+          item.resourceId === bindingRequest.resourceId
+          && sameCheckoutPath(item.path, bindingRequest.checkoutPath)
+          && (!bindingRequest.checkout || item.checkout === bindingRequest.checkout))
+        || rootsList.find(item =>
+          sameCheckoutPath(item.path, bindingRequest.checkoutPath)
+          && (!bindingRequest.checkout || item.checkout === bindingRequest.checkout))
+      );
+    }
+    return (
+      rootsList.find(item => item.resourceId === bindingRequest.resourceId)
+      || (!bindingRequest.scopeRevision && bindingRequest.originResourceId
+        ? rootsList.find(item => item.originResourceId === bindingRequest.originResourceId)
+        : undefined)
+    );
+  };
   const selectedRoot = bindingRequest
-    ? (requestScopeMatches && context?.conversationId === bindingRequest.conversationId
-        ? context.roots.find(root => root.resourceId === bindingRequest.resourceId) : undefined)
+    ? (bindingRequest.conversationId
+        ? (requestScopeMatches && context?.conversationId === bindingRequest.conversationId
+            ? matchRequestedRoot(context?.roots)
+            : undefined)
+        : (requestScopeMatches && context?.project?.id === bindingRequest.projectId
+            ? matchRequestedRoot(context?.roots)
+            : undefined))
     : context?.roots.find(root => root.originResourceId === roots[rootPreferenceKey]) ||
       context?.roots.find(root => root.resourceId === context.importLocation?.resourceId) ||
       context?.roots.find(root => root.originResourceId === roots[context.project?.id || ""]) || context?.roots[0];
   const chatRoot = pinned && liveChat?.status === "ready" && liveChat.conversationId === conversationId && liveChat.project?.id === source.projectId
-    ? liveChat.roots.find(item => item.originResourceId === selectedRoot?.originResourceId) : undefined;
+    ? liveChat.roots.find(item =>
+        item.originResourceId === selectedRoot?.originResourceId
+        && sameCheckoutPath(item.path, selectedRoot?.path))
+    : undefined;
   const root = chatRoot ?? selectedRoot;
   const bindingContext = chatRoot ? liveChat : context;
   const bindingSource = chatRoot ? chatSource : source;
@@ -82,8 +134,20 @@ export function useProjectWorkroomBinding(
     setSelection(value);
   }
 
-  function selectRoot(id: string) {
-    if (bindingRequest) {
+  function selectRoot(id: string, onSelectBoundRoot?: (next: WorkroomBindingRequest) => void) {
+    const next = context?.roots.find(item => item.originResourceId === id);
+    if (bindingRequest && onSelectBoundRoot && context && next) {
+      // 图谱可能由另一项目的工作间打开。换根只替换当前检出，清掉旧文件定位，不切回主聊天。
+      onSelectBoundRoot({
+        conversationId: context.conversationId ?? undefined,
+        projectId: context.project?.id,
+        resourceId: next.resourceId,
+        originResourceId: next.originResourceId,
+        scopeRevision: context.scopeRevision,
+        checkoutPath: next.path,
+        checkout: next.checkout,
+      });
+    } else if (bindingRequest) {
       setSelection("follow");
       onClearBindingRequest();
     }

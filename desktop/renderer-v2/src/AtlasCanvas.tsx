@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   mountAtlasViewer, type AtlasFile, type AtlasGraphPayload, type AtlasSymbolsPayload, type AtlasViewerController,
@@ -157,6 +157,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const { conversationId, resourceId, scopeRevision } = owner;
   const ownerKey = JSON.stringify([conversationId, resourceId, scopeRevision]);
   const host = useRef<HTMLDivElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
   const viewer = useRef<AtlasViewerController | undefined>(undefined);
   const binding = useRef<GraphBinding | undefined>(undefined);
   const sharedProject = useRef<AtlasSharedProject | undefined>(undefined);
@@ -172,6 +173,8 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const [summarySaved, setSummarySaved] = useState(false);
   const [showChecks, setShowChecks] = useState(false);
   const [runChoice, setRunChoice] = useState("");
+  const [inspectorOffset, setInspectorOffset] = useState({ right: 0, bottom: 0 });
+  const [dockClearance, setDockClearance] = useState(0);
   const selectedRun = runs.find(run => run.id === runChoice) ?? runs[0];
   const queryClient = useQueryClient();
   const sidecar = useQuery({
@@ -222,6 +225,14 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
 
     const instance = mountAtlasViewer({
       root, css: viewerCSS, theme: appTheme(), locale: language.current.locale,
+      hideBrand: true,
+      onLayoutChange: layout => {
+        setInspectorOffset(old => {
+          const right = layout.inspectorOpen && layout.dock === "right" ? layout.width : 0;
+          const bottom = layout.inspectorOpen && layout.dock === "bottom" ? layout.height : 0;
+          return old.right === right && old.bottom === bottom ? old : { right, bottom };
+        });
+      },
       onRefresh: () => {
         setRefresh(value => value + 1);
         void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
@@ -375,35 +386,82 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     }
   }
 
-  return <>
-    <div className="workroom-atlas-controls">
-      {selectedRun && <button type="button" data-atlas-preview-checks aria-expanded={showChecks}
-        onClick={() => setShowChecks(value => !value)}>{t("检查回执")}</button>}
-      {scope === "working" && !!graphBinding && files.length > 0 && <button type="button" data-atlas-edit-summary aria-expanded={editingSummary}
-        onClick={() => {setEditingSummary(value => !value); setSummarySaved(false);}}>{t("编辑白话")}</button>}
-      {summarySaved && <span role="status">{t("白话已保存")}</span>}
-      {scope === "working" && !!graphBinding && <button type="button" data-atlas-sidecar-action={sidecarRunning ? "cancel" : "refresh"}
-        onClick={() => void changeSidecar(sidecarRunning ? "cancel" : "refresh")}>{t(sidecarRunning ? "停止解读" : "更新白话")}</button>}
-      {(sidecarIssue || (sidecar.data && sidecar.data.state !== "idle")) &&
-        <span className="workroom-atlas-sidecar-status" data-atlas-sidecar-state={sidecarIssue ? "error" : sidecar.data?.state}
-          title={sidecarStatusText} role="status">
-          {sidecarRunning && !sidecarIssue && <span className="workroom-atlas-sidecar-spinner" aria-hidden="true" />}
-          <span className="workroom-atlas-sidecar-text">{sidecarStatusText}</span>
-        </span>}
-    </div>
-    {scope === "working" && editingSummary && <SummaryEditor owner={owner} files={files} revision={graphBinding?.revision ?? ""}
-      onSaved={() => {setEditingSummary(false); setSummarySaved(true); setRefresh(value => value + 1);}}
-      onClose={() => setEditingSummary(false)} />}
-    {showChecks && selectedRun && <section className="workroom-atlas-preview-checks" aria-label={t("检查回执")}>
-      <nav className="workroom-atlas-controls workroom-atlas-history" aria-label={t("运行时间轴")}>
-        {runs.map(run => <button key={run.id} type="button" data-atlas-preview-check-run={run.id}
-          title={run.id} aria-pressed={selectedRun.id === run.id} onClick={() => setRunChoice(run.id)}>
-          {run.label}
-        </button>)}
-      </nav>
-      <PreviewChecks key={JSON.stringify([graphBinding, selectedRun.id])} owner={owner} run={selectedRun}
-        binding={graphBinding} onOpenCheck={onOpenCheck} />
-    </section>}
+  const hasFloatingControls = Boolean(
+    selectedRun
+    || (scope === "working" && graphBinding)
+    || summarySaved
+    || sidecarIssue
+    || (sidecar.data && sidecar.data.state !== "idle"),
+  );
+  // 动态量测底部悬浮工具坞高度，经 CSS 变量透传进 ShadowDOM，确保浮层详情面板绝不遮挡工具坞按钮。
+  useLayoutEffect(() => {
+    const node = dockRef.current;
+    if (!hasFloatingControls || !node) {
+      setDockClearance(0);
+      return;
+    }
+    const sync = () => {
+      const height = Math.ceil(node.getBoundingClientRect().height);
+      const next = height > 0 ? height + 26 : 64;
+      setDockClearance(old => (old === next ? old : next));
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasFloatingControls]);
+  const stageStyle = {
+    "--atlas-inspector-right": `${inspectorOffset.right}px`,
+    "--atlas-inspector-bottom": `${inspectorOffset.bottom}px`,
+    "--av-float-bottom-inset": `${dockClearance}px`,
+  } as CSSProperties;
+
+  return <div className="atlas-canvas-stage" style={stageStyle}>
     <div className="workroom-atlas-viewer" data-modot-atlas-preview ref={host} />
-  </>;
+    {scope === "working" && editingSummary && (
+      <div className="atlas-floating-popover" role="region" aria-label={t("编辑白话")}>
+        <div className="atlas-floating-popover-head">
+          <strong>{t("编辑白话")}</strong>
+          <button type="button" className="atlas-floating-popover-close" aria-label={t("关闭")} onClick={() => setEditingSummary(false)}>×</button>
+        </div>
+        <SummaryEditor owner={owner} files={files} revision={graphBinding?.revision ?? ""}
+          onSaved={() => {setEditingSummary(false); setSummarySaved(true); setRefresh(value => value + 1);}}
+          onClose={() => setEditingSummary(false)} />
+      </div>
+    )}
+    {showChecks && selectedRun && (
+      <section className="atlas-floating-popover workroom-atlas-preview-checks" aria-label={t("检查回执")}>
+        <div className="atlas-floating-popover-head">
+          <strong>{t("检查回执")}</strong>
+          <button type="button" className="atlas-floating-popover-close" aria-label={t("关闭")} onClick={() => setShowChecks(false)}>×</button>
+        </div>
+        <nav className="workroom-atlas-controls workroom-atlas-history" aria-label={t("运行时间轴")}>
+          {runs.map(run => <button key={run.id} type="button" data-atlas-preview-check-run={run.id}
+            title={run.id} aria-pressed={selectedRun.id === run.id} onClick={() => setRunChoice(run.id)}>
+            {run.label}
+          </button>)}
+        </nav>
+        <PreviewChecks key={JSON.stringify([graphBinding, selectedRun.id])} owner={owner} run={selectedRun}
+          binding={graphBinding} onOpenCheck={onOpenCheck} />
+      </section>
+    )}
+    {hasFloatingControls && (
+      <div ref={dockRef} className="workroom-atlas-controls atlas-floating-dock" data-atlas-floating-dock>
+        {selectedRun && <button type="button" data-atlas-preview-checks aria-expanded={showChecks}
+          onClick={() => { setShowChecks(value => !value); setEditingSummary(false); }}>{t("检查回执")}</button>}
+        {scope === "working" && !!graphBinding && files.length > 0 && <button type="button" data-atlas-edit-summary aria-expanded={editingSummary}
+          onClick={() => { setEditingSummary(value => !value); setShowChecks(false); setSummarySaved(false); }}>{t("编辑白话")}</button>}
+        {summarySaved && <span className="atlas-floating-saved" role="status">{t("白话已保存")}</span>}
+        {scope === "working" && !!graphBinding && <button type="button" data-atlas-sidecar-action={sidecarRunning ? "cancel" : "refresh"}
+          onClick={() => void changeSidecar(sidecarRunning ? "cancel" : "refresh")}>{t(sidecarRunning ? "停止解读" : "更新白话")}</button>}
+        {(sidecarIssue || (sidecar.data && sidecar.data.state !== "idle")) &&
+          <span className="workroom-atlas-sidecar-status" data-atlas-sidecar-state={sidecarIssue ? "error" : sidecar.data?.state}
+            title={sidecarStatusText} role="status">
+            {sidecarRunning && !sidecarIssue && <span className="workroom-atlas-sidecar-spinner" aria-hidden="true" />}
+            <span className="workroom-atlas-sidecar-text">{sidecarStatusText}</span>
+          </span>}
+      </div>
+    )}
+  </div>;
 }

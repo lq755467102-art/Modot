@@ -685,6 +685,210 @@ class AtlasGraphTests(unittest.TestCase):
         self.assertNotEqual(first_meta["revision"], second_meta["revision"])
         self.assertEqual(1, second_meta["annotationCount"])
 
+    def test_drift_tolerant_modules_and_boundary_scoped_relations_survive_minor_edits(self):
+        # 构造一个含 6 个文件的业务模块 ui 和 6 个文件的核心模块 core，验证小步迭代不会误伤已有 4D 白话。
+        files = {
+            "ui/entry.py": "from core.engine import run\ndef main():\n    return run()\n",
+            "ui/a.py": "def fa(): return 1\n",
+            "ui/b.py": "def fb(): return 2\n",
+            "ui/c.py": "def fc(): return 3\n",
+            "ui/d.py": "def fd(): return 4\n",
+            "ui/e.py": "def fe(): return 5\n",
+            "core/engine.py": "def run(): return 10\n",
+            "core/c1.py": "def g1(): return 1\n",
+            "core/c2.py": "def g2(): return 2\n",
+            "core/c3.py": "def g3(): return 3\n",
+            "core/c4.py": "def g4(): return 4\n",
+            "core/c5.py": "def g5(): return 5\n",
+        }
+        proj, cache, engine, before, after = self._scan(files)
+        store = AnnotationStore(proj, cache)
+        struct_index = StructuralIndex(after)
+        store.apply(
+            [
+                {"targetType": "module", "target": "ui", "summary": "前端界面层", "capabilities": ["交互渲染"]},
+                {"targetType": "module", "target": "core", "summary": "核心执行层", "capabilities": ["调度引擎"]},
+                {"targetType": "relation", "target": "ui->core", "summary": "前端层靠核心层执行主引擎"},
+            ],
+            live_files=after.files,
+            live_modules=module_paths_map(after),
+            structural_fp_fn=struct_index.fingerprint,
+        )
+        # 在 ui 新增 1 个不涉及 core 的独立辅助文件（1/7 < 20% 漂移阈值）：
+        # ui 的 4D 模块白话和 ui->core 的 4D 关系白话均应继续保持新鲜（stale=False）！
+        (proj / "ui/f_extra.py").write_text("def ff(): return 6\n", encoding="utf-8")
+        after2 = engine.scan(["ui/f_extra.py"])
+        g2 = build_graph(after, after2, annotations=store.load())
+        ui_mod = next(m for m in g2["overview"]["modules"] if m["id"] == "ui")
+        rel_ui_core = next(r for r in g2["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+        self.assertFalse(ui_mod["stale"])
+        self.assertFalse(rel_ui_core["labelStale"])
+
+        # 但一旦真正修改跨边界目标函数 core/engine.py#run 的签名，ui->core 关系立即精准标成待更新。
+        (proj / "core/engine.py").write_text("def run(mode: str = 'fast'): return 10\n", encoding="utf-8")
+        after3 = engine.scan(["core/engine.py"])
+        g3 = build_graph(after2, after3, annotations=store.load())
+        rel_ui_core_3 = next(r for r in g3["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+        self.assertTrue(rel_ui_core_3["labelStale"])
+
+    def test_relation_marks_stale_on_same_file_target_switch_and_legacy_target_signature_change(self):
+        """A3 回归：同目标文件改调 run->safe_run 或旧格式关系的目标签名变更，必须立刻标过期；改模块内无关文件保持最新。"""
+        files = {
+            "ui/entry.py": "from core.engine import run, safe_run\ndef main():\n    return run()\n",
+            "ui/a.py": "def fa(): return 1\n",
+            "ui/b.py": "def fb(): return 2\n",
+            "ui/c.py": "def fc(): return 3\n",
+            "ui/d.py": "def fd(): return 4\n",
+            "ui/e.py": "def fe(): return 5\n",
+            "core/engine.py": "def run(): return 10\ndef safe_run(): return 20\n",
+            "core/c1.py": "def g1(): return 1\n",
+            "core/c2.py": "def g2(): return 2\n",
+            "core/c3.py": "def g3(): return 3\n",
+            "core/c4.py": "def g4(): return 4\n",
+            "core/c5.py": "def g5(): return 5\n",
+        }
+        proj, cache, engine, before, after = self._scan(files)
+        store = AnnotationStore(proj, cache)
+        struct_index = StructuralIndex(after)
+        store.apply(
+            [
+                {"targetType": "module", "target": "ui", "summary": "前端模块", "capabilities": ["界面"]},
+                {"targetType": "module", "target": "core", "summary": "核心模块", "capabilities": ["执行"]},
+                {"targetType": "relation", "target": "ui->core", "summary": "前端调 core 的 run"},
+            ],
+            live_files=after.files,
+            live_modules=module_paths_map(after),
+            structural_fp_fn=struct_index.fingerprint,
+        )
+        # 1. 只修改模块内无关文件 ui/a.py -> 关系白话继续保持最新。
+        (proj / "ui/a.py").write_text("def fa(): return 99\n", encoding="utf-8")
+        after_unrelated = engine.scan(["ui/a.py"])
+        g_unrelated = build_graph(after, after_unrelated, annotations=store.load())
+        rel_unrelated = next(r for r in g_unrelated["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+        self.assertFalse(rel_unrelated["labelStale"])
+
+        # 2. 目标文件未变（仍是 core/engine.py），但调用符号从 run 换成 safe_run -> 关系白话必须标过期！
+        (proj / "ui/entry.py").write_text("from core.engine import run, safe_run\ndef main():\n    return safe_run()\n", encoding="utf-8")
+        after_switch = engine.scan(["ui/entry.py"])
+        g_switch = build_graph(after_unrelated, after_switch, annotations=store.load())
+        rel_switch = next(r for r in g_switch["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+        self.assertTrue(rel_switch["labelStale"])
+
+        # 3. 旧格式（非 rel: 指纹）的关系记录，即使两端模块整体漂移仍在容忍阈值内，一旦目标签名变化也必须标过期！
+        legacy_store = AnnotationStore(proj, cache)
+        legacy_store.apply(
+            [
+                {"targetType": "module", "target": "ui", "summary": "前端模块", "capabilities": ["界面"]},
+                {"targetType": "module", "target": "core", "summary": "核心模块", "capabilities": ["执行"]},
+                {"targetType": "relation", "target": "ui->core", "summary": "旧版关系白话"},
+            ],
+            live_files=after_switch.files,
+            live_modules=module_paths_map(after_switch),
+            structural_fp_fn=None,  # 写入非 rel: 旧格式关系指纹
+        )
+        (proj / "core/engine.py").write_text("def run(): return 10\ndef safe_run(timeout: int = 5): return 20\n", encoding="utf-8")
+        after_sig = engine.scan(["core/engine.py"])
+        g_sig = build_graph(after_switch, after_sig, annotations=legacy_store.load())
+        rel_sig = next(r for r in g_sig["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+        self.assertTrue(rel_sig["labelStale"])
+
+    def test_genuine_9bb5d976_legacy_structural_relation_staleness(self):
+        """A3 二次复核回归：用真实 9bb5d976 StructuralIndex 写入旧关系白话，同文件换调 run->safe_run 与内部函数 _hidden 改签名均须标过期，改无关文件继续沿用。"""
+        import os, shutil, subprocess, types
+
+        executable = os.environ.get("HARNESS_GIT") or shutil.which("git")
+        if not executable:
+            self.skipTest("Git binary unavailable")
+        repo_root = Path(__file__).resolve().parents[1]
+        show = subprocess.run(
+            [executable, "-C", str(repo_root), "show", "9bb5d976:atlas-core/atlas_core/annotations.py"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if show.returncode != 0:
+            self.skipTest("9bb5d976 commit unavailable in current git checkout")
+        old_mod = types.ModuleType("atlas_core._legacy_9bb5d976_a3")
+        old_mod.__package__ = "atlas_core"
+        exec(compile(show.stdout, "9bb5d976:atlas_core/annotations.py", "exec"), old_mod.__dict__)
+        LegacyStore = old_mod.AnnotationStore
+        LegacyStruct = old_mod.StructuralIndex
+
+        files = {
+            "ui/entry.py": (
+                "from core.engine import run, safe_run, _hidden\n"
+                "def main():\n"
+                "    _hidden()\n"
+                "    return run()\n"
+            ),
+            "ui/a.py": "def fa(): return 1\n",
+            "ui/b.py": "def fb(): return 2\n",
+            "ui/c.py": "def fc(): return 3\n",
+            "ui/d.py": "def fd(): return 4\n",
+            "ui/e.py": "def fe(): return 5\n",
+            "core/engine.py": (
+                "def _hidden(): return 0\n"
+                "def run(): return 10\n"
+                "def safe_run(): return 20\n"
+            ),
+            "core/c1.py": "def g1(): return 1\n",
+            "core/c2.py": "def g2(): return 2\n",
+            "core/c3.py": "def g3(): return 3\n",
+            "core/c4.py": "def g4(): return 4\n",
+            "core/c5.py": "def g5(): return 5\n",
+        }
+        proj, cache, engine, _, base_snap = self._scan(files)
+        # 用真实 9bb5d976 入口以结构指纹写入关系白话。
+        LegacyStore(proj, cache).apply(
+            [
+                {"targetType": "module", "target": "ui", "summary": "前端模块", "capabilities": ["界面"]},
+                {"targetType": "module", "target": "core", "summary": "核心模块", "capabilities": ["执行"]},
+                {"targetType": "relation", "target": "ui->core", "summary": "旧版关系：调 run 与 _hidden"},
+            ],
+            live_files=base_snap.files,
+            live_modules=module_paths_map(base_snap),
+            structural_fp_fn=LegacyStruct(base_snap).fingerprint,
+        )
+        notes = AnnotationStore(proj, cache).load()
+        self.assertFalse(notes["relations"]["ui->core"]["fingerprint"].startswith("rel:"))
+
+        # 对照 3：仅改同模块无关文件 ui/a.py -> 旧关系白话继续沿用（labelStale=False）。
+        (proj / "ui/a.py").write_text("def fa(): return 999\n", encoding="utf-8")
+        snap_unrelated = engine.scan(["ui/a.py"])
+        rel_unrelated = next(
+            r for r in build_graph(base_snap, snap_unrelated, annotations=notes)["overview"]["relations"]
+            if r["from"] == "ui" and r["to"] == "core"
+        )
+        self.assertFalse(rel_unrelated["labelStale"])
+
+        # 案例 1：保留两个 import，将 run() 换为 safe_run() -> 旧关系白话必须标过期（labelStale=True）。
+        (proj / "ui/entry.py").write_text(
+            "from core.engine import run, safe_run, _hidden\n"
+            "def main():\n"
+            "    _hidden()\n"
+            "    return safe_run()\n",
+            encoding="utf-8",
+        )
+        snap_switch = engine.scan(["ui/entry.py"])
+        rel_switch = next(
+            r for r in build_graph(base_snap, snap_switch, annotations=notes)["overview"]["relations"]
+            if r["from"] == "ui" and r["to"] == "core"
+        )
+        self.assertTrue(rel_switch["labelStale"])
+
+        # 案例 2：还原 ui/entry.py，改为修改实际被跨模块调用的内部函数 _hidden 签名 -> 旧关系白话必须标过期（labelStale=True）。
+        (proj / "ui/entry.py").write_text(files["ui/entry.py"], encoding="utf-8")
+        (proj / "core/engine.py").write_text(
+            "def _hidden(extra=None): return 0\n"
+            "def run(): return 10\n"
+            "def safe_run(): return 20\n",
+            encoding="utf-8",
+        )
+        snap_hidden = engine.scan(["ui/entry.py", "core/engine.py"])
+        rel_hidden = next(
+            r for r in build_graph(base_snap, snap_hidden, annotations=notes)["overview"]["relations"]
+            if r["from"] == "ui" and r["to"] == "core"
+        )
+        self.assertTrue(rel_hidden["labelStale"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 # ★ 加了 verify：**能核实，不能改**。
 #   本我（review.py）要看账对不对，就得能自己跑验收 ——
@@ -176,17 +177,44 @@ def _load_json(p: Path) -> tuple[dict, str]:
         return {}, "%s: %s" % (type(e).__name__, e)
 
 
+def _enclosing_git_root(root: Path):
+    """若给定目录是某个 Git 仓库的子目录，返回该仓库根目录；否则返回 None。"""
+    try:
+        cur = Path(root).resolve()
+    except OSError:
+        return None
+    start = cur
+    while True:
+        marker = cur / ".git"
+        try:
+            if marker.exists() and not marker.is_symlink():
+                return cur if cur != start else None
+        except OSError:
+            return None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
 def load_rules(root=None) -> dict:
-    """读两级规则：用户级 + 项目级（deny/allow 取并集，only 项目级优先）。
+    """读用户级 + 项目级规则（Git 子目录自动继承所属仓库根 .harness/policy.json；deny/allow 取并集，only 更具体层优先）。
 
     ★ 为什么不合并 only：only 的语义是"只允许这些"。把两边的 only 并起来，
       等于**放宽**了允许范围 —— 而两层配置里，项目那份才是针对这个项目的。
     """
     user, e1 = _load_json(HOME / RULES_FILE)
-    proj, e2 = (_load_json(Path(root) / RULES_FILE) if root else ({}, ""))
+    sources = [(HOME / RULES_FILE, user, e1, "用户级")]
+    if root:
+        resolved = Path(root).resolve()
+        git_root = _enclosing_git_root(resolved)
+        if git_root is not None and git_root != HOME:
+            repo_d, repo_e = _load_json(git_root / RULES_FILE)
+            sources.append((git_root / RULES_FILE, repo_d, repo_e, "仓库级"))
+        if resolved != HOME:
+            proj, e2 = _load_json(resolved / RULES_FILE)
+            sources.append((resolved / RULES_FILE, proj, e2, "项目级"))
     out = {"deny": [], "allow": [], "only": [], "source": [], "errors": []}
-    for pth, err in ((HOME / RULES_FILE, e1),
-                     ((Path(root) / RULES_FILE) if root else None, e2)):
+    for pth, _, err, _ in sources:
         if err:
             out["errors"].append("%s：%s" % (pth, err))
 
@@ -205,16 +233,39 @@ def load_rules(root=None) -> dict:
         if c.get("only"):
             out["only"] = [str(v).strip() for v in c["only"] if str(v).strip()]
 
-    if user:
-        take(user, "用户级", HOME / RULES_FILE)
-    if proj:
-        take(proj, "项目级", Path(root) / RULES_FILE)
+    for pth, data, _, label in sources:
+        if data:
+            take(data, label, pth)
     return out
+
+
+_DANGER_FORMAT_CMD = re.compile(r"(?i)(?:^|[;&|]\s*)format\s+[a-z]:")
+_DANGER_ASCII_WORD = {
+    "rmtree": re.compile(r"(?i)(?:^|[\s.(])rmtree(?:\s*\(|$|\s)"),
+    "unlink": re.compile(r"(?i)(?:^|[;&|]\s*|\.)unlink(?:\s*\(|\s+[^-])"),
+    "truncate": re.compile(r"(?i)(?:^|[;&|]\s*)truncate\b|\btruncate\s+table\b"),
+}
 
 
 def hits_danger(text: str) -> list[str]:
     t = text or ""
-    return sorted({w for w in DANGER if w in t})
+    hits = set()
+    lower = t.lower()
+    for w in DANGER:
+        if w == "format ":
+            # 只拦 Windows 磁盘格式化（format C:），不误杀 ruff format --check / git log --format %h。
+            if _DANGER_FORMAT_CMD.search(t):
+                hits.add(w)
+        elif w in _DANGER_ASCII_WORD:
+            # 按词法边界匹配，不误杀 pytest -k test_unlink / test_truncate / test_rmtree 等标识符。
+            if _DANGER_ASCII_WORD[w].search(t):
+                hits.add(w)
+        elif w.isascii():
+            if w.lower() in lower:
+                hits.add(w)
+        elif w in t:
+            hits.add(w)
+    return sorted(hits)
 
 
 class Policy:
@@ -326,7 +377,7 @@ class Policy:
             return _argv_of(a.get("cmd"))
         return []
 
-    def check(self, tool: str, args, kind: str = "") -> tuple[bool, str]:
+    def check(self, tool: str, args, kind: str = "", *, skip_danger: bool = False) -> tuple[bool, str]:
         """(放行吗, 拒绝理由)。理由要能让人看懂在拒绝什么。
 
         `kind` 是注册时由工具自己声明的档别（`Tool(kind=...)`）。
@@ -448,6 +499,8 @@ class Policy:
             # allow = **豁免词表**（不是"放宽路径权限"）。
             # 治的是误报：脚本名里带"删除"、命令里带"发布"这种，人确认过就写进 allow。
             if argv2 and any(_hit(x, argv2) for x in (self.rules.get("allow") or [])):
+                return True, ""
+            if skip_danger:
                 return True, ""
             # verify：允许跑（本我要能核实），但危险词表照拦 —— 它读的轨迹
             # 是模型写的，可能被诱导；"能核"不等于"能改世界"。

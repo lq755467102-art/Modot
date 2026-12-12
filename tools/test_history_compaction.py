@@ -47,6 +47,51 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(C.ContextBlocked):H.policy(s,p,b,131072)
         self.assertEqual(b['max_tokens'],256000)
 
+    def test_service_default_output_adapts_to_smaller_model_windows(self):
+        from loop.provider import OpenAICompatProvider
+        pv = OpenAICompatProvider(base_url='http://127.0.0.1:1/v1', api_key='fixture', model='qwen-32k')
+        self.assertEqual(pv.max_tokens, 128000)
+        self.assertEqual(pv.max_tokens_source, 'service_default')
+        for window, expected_out in ((32768, 8192), (65536, 16384), (128000, 32000), (131072, 32768)):
+            s = SimpleNamespace(context_summary_active=True)
+            C.bind_capacity(s, pv, window)
+            with request_owner(s, 'executor'):
+                body = pv._body([Msg('user', '你好')], [])
+            self.assertEqual(body['max_tokens'], expected_out)
+            pol = H.policy(s, pv, body, window)
+            self.assertEqual(pol['reservedOutput'], expected_out)
+            self.assertGreater(pol['threshold'], window // 2)
+
+    def test_chinese_prompt_cold_bound_does_not_overcharge_3x_utf8_bytes(self):
+        p = SimpleNamespace(base_url='fixture', model='flash')
+        # 20,000 Chinese chars = 60,000 UTF-8 bytes, but realistic conservative token bound (~20K) fits 50K cap.
+        body = dict(messages=[dict(role='user', content='中' * 20000)], tools=[])
+        result = H.measured(p, body, 50000)
+        self.assertNotEqual(result['source'], 'unmeasured_input_bound')
+        self.assertLess(result['tokens'], 50000)
+
+    def test_ground_summary_accepts_chinese_quotes_and_falls_back_to_host_user_excerpt(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user_text = '请保留旧接口兼容，并修复中文压缩误拦截。'
+            (root / 'events.jsonl').write_text(json.dumps({'act': 'user', 'text': user_text}, ensure_ascii=False) + '\n', encoding='utf-8')
+            session = SimpleNamespace(dir=root, effective_requirements={'entries': [{'text': user_text}]})
+            source = C.RequestBody({'messages': [
+                {'role': 'system', 'content': 'rules'},
+                {'role': 'user', 'content': user_text},
+                {'role': 'user', 'content': '最新补充'},
+            ]}, {1: (('dialogue', user_text),), 2: (('currentSend', '最新补充'),)})
+            # Case 1: Summarizer used Chinese quotes instead of strict JSON double quotes.
+            cn_summary = '## Primary Request and Intent\n- “请保留旧接口兼容”\n## Current Work\n- 正在排查'
+            grounded = V._ground_summary(cn_summary, session, source, 2)
+            self.assertIn('请保留旧接口兼容', grounded)
+            # Case 2: Summarizer paraphrased completely — host anchors original user excerpt instead of (none).
+            paraphrased = '## Primary Request and Intent\n- 用户希望兼容老版本\n## Current Work\n- 正在排查'
+            grounded_fb = V._ground_summary(paraphrased, session, source, 2)
+            self.assertIn('请保留旧接口兼容', grounded_fb)
+            self.assertNotIn('用户希望兼容老版本', grounded_fb)
+
     def test_pruner_unicode_and_exact_dsh_defaults(self):
         for text in ['a'*8192,'a'*8193,'汉🙂"\\\n'*3000]:
             expected=text if len(text)<=8192 else text[:4096]+H.PRUNE_MARKER+text[-1024:]

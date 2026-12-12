@@ -343,6 +343,33 @@ class DefaultMemory(treefixtures.Trees):
         finally:
             reset_call(token)
 
+    def test_user_requested_promotion_and_natural_conflict_choices_work(self):
+        from loop import memory_learning as L
+        # 1. Explicit user-requested memory proposal succeeds without check/reoccurrence deadlock and adopts cleanly.
+        node = self.collect(title='使用 pnpm', body='这个项目统一使用 pnpm 安装依赖')
+        store = M.node_target(self.a, node['id'])[0]
+        res = M.mutate(self.a, dict(operation='promote', id=node['id'],
+                                    expectedRevision=store.load()['revision'], userRequested=True))
+        self.assertTrue(res['qualification']['eligible'])
+        self.assertTrue(res['proposal']['id'])
+        adopted = self.adopt(res)
+        self.assertTrue(adopted['ok'])
+        self.assertEqual(len(self.view(self.b)['nodes']), 1)
+
+        # 2. Natural conflict answers (ordinal / former-latter / punctuation / substring) unlock pending conflict.
+        nodes = [dict(id='n1', title='使用 pnpm 管理依赖'), dict(id='n2', title='使用 npm 管理依赖')]
+        for reply, expected in (
+            ('1', ['n1']),
+            ('选第一个', ['n1']),
+            ('前者，顺便帮我改代码', ['n1']),
+            ('2', ['n2']),
+            ('用后者。', ['n2']),
+            ('使用 pnpm 管理依赖。', ['n1']),
+            ('按「使用 npm 管理依赖」来吧', ['n2']),
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(L._match_conflict_choice(nodes, reply), expected)
+
 
 if __name__ == '__main__':
     unittest.main()

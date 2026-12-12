@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   mountAtlasViewer, type AtlasGraphPayload, type AtlasSymbolsPayload, type AtlasViewerController,
@@ -7,6 +7,7 @@ import viewerCSS from "../../../atlas-ui/viewer.css?raw";
 import { api } from "./client";
 import type { AtlasSharedOpened, AtlasSharedProject, AtlasSharedProjects, AtlasSharedPruned } from "./generated";
 import { useUiLanguage } from "./UiLanguage";
+import { UiIcon } from "./UiIcon";
 import { readSharedAtlasPage, sharedAtlasPath as library } from "./workroomAtlasData";
 
 function parentFolder(fullPath: string): string {
@@ -14,6 +15,7 @@ function parentFolder(fullPath: string): string {
   return parts.length >= 2 ? parts[parts.length - 2] : "";
 }
 
+// 复用单一 ShadowDOM 画布实例，切换共享项目时直接通过 setGraph 替换图谱，避免整棵视图树销毁重建。
 function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onRefresh: () => void }) {
   const { t, locale } = useUiLanguage();
   const language = useRef({ locale, t });
@@ -33,6 +35,7 @@ function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onR
       css: viewerCSS,
       theme: theme(),
       locale: language.current.locale,
+      hideBrand: true,
       onRefresh: () => refresh.current(),
       loadSymbols: signal => readSharedAtlasPage<AtlasSymbolsPayload>(current.current, "symbols",
         signal ? AbortSignal.any([abort.signal, signal]) : abort.signal),
@@ -55,15 +58,21 @@ function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onR
   useEffect(() => {
     const mounted = viewer.current!;
     const abort = new AbortController();
+    const projectChanged = current.current.id !== project.id;
+    current.current = project;
+    if (projectChanged) {
+      // 切换共享项目时立即收起旧画布，避免加载中或版本冲突（409）时残留上一项目的节点与符号。
+      mounted.setGraph(null);
+    }
     mounted.setBusy(true);
     mounted.setStatus(language.current.t("正在读取图谱…"));
     void readSharedAtlasPage<AtlasGraphPayload>(project, "overview", abort.signal).then(graph => {
       if (abort.signal.aborted) return;
-      current.current = project;
       mounted.setGraph(graph);
       mounted.setStatus("");
     }).catch((error: unknown) => {
       if (abort.signal.aborted) return;
+      mounted.setGraph(null);
       mounted.setStatus(error instanceof Error ? error.message : String(error), "error");
     }).finally(() => {
       if (!abort.signal.aborted) mounted.setBusy(false);
@@ -74,12 +83,17 @@ function SharedCanvas({ project, onRefresh }: { project: AtlasSharedProject; onR
   return <div ref={host} className="workroom-atlas-viewer" data-atlas-shared-preview />;
 }
 
-export function SharedAtlasProjects({ visible, onOpen }: {
-  visible: boolean; onOpen: (target: AtlasSharedOpened) => void;
+export function SharedAtlasProjects({ visible, onOpen, onClose }: {
+  visible: boolean;
+  onOpen: (target: AtlasSharedOpened) => void;
+  onClose?: () => void;
 }) {
   const { t, locale } = useUiLanguage();
   const client = useQueryClient();
+  const pickerRef = useRef<HTMLDetailsElement>(null);
   const [selected, setSelected] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [filterText, setFilterText] = useState("");
   const [opening, setOpening] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [showUnavailable, setShowUnavailable] = useState(false);
@@ -89,15 +103,41 @@ export function SharedAtlasProjects({ visible, onOpen }: {
     queryKey: ["atlas-shared-projects"],
     queryFn: () => api(library),
     enabled: visible,
-    refetchInterval: visible ? 2500 : false,
+    // 放宽共享库后台轮询到 15s，减少无谓磁盘元数据扫描；手动清理/刷新仍会立即重拉。
+    refetchInterval: visible ? 15000 : false,
+    staleTime: 8000,
   });
+
+  useEffect(() => {
+    const onOutside = (event: PointerEvent) => {
+      if (!pickerRef.current?.contains(event.target as Node)) {
+        pickerRef.current?.removeAttribute("open");
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
+  }, []);
+
   const allProjects = query.data?.projects ?? [];
-  const availableProjects = allProjects.filter(item => item.available);
-  const unavailableProjects = allProjects.filter(item => !item.available);
-  const nameCounts = new Map<string, number>();
-  for (const item of allProjects) {
-    nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1);
-  }
+  const nameCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of allProjects) {
+      map.set(item.name, (map.get(item.name) ?? 0) + 1);
+    }
+    return map;
+  }, [allProjects]);
+
+  const keyword = filterText.trim().toLowerCase();
+  const matchesFilter = (item: AtlasSharedProject) => {
+    if (!keyword) return true;
+    return item.name.toLowerCase().includes(keyword)
+      || item.branch.toLowerCase().includes(keyword)
+      || item.path.toLowerCase().includes(keyword);
+  };
+  const availableProjects = allProjects.filter(item => item.available && matchesFilter(item));
+  const unavailableProjects = allProjects.filter(item => !item.available && matchesFilter(item));
+  const totalUnavailableCount = allProjects.filter(item => !item.available).length;
   const project = allProjects.find(item => item.id === selected);
   const time = project && new Date(project.updatedAt);
   const unavailableExpanded = showUnavailable || availableProjects.length === 0;
@@ -112,15 +152,15 @@ export function SharedAtlasProjects({ visible, onOpen }: {
         void client.invalidateQueries({ queryKey: [key] });
       }
       onOpen(result);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setOpening(false);
     }
   }
 
   async function pruneUnavailable() {
-    if (pruning || !unavailableProjects.length) return;
+    if (pruning || !totalUnavailableCount) return;
     setPruning(true);
     setError("");
     setNotice("");
@@ -130,11 +170,19 @@ export function SharedAtlasProjects({ visible, onOpen }: {
       setShowUnavailable(false);
       setNotice(t("已清理 {count} 条失效共享记录。", { count: result.removed }));
       await query.refetch();
-    } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setPruning(false);
     }
+  }
+
+  function pickSharedProject(item: AtlasSharedProject) {
+    setSelected(item.id);
+    setError("");
+    setNotice("");
+    pickerRef.current?.removeAttribute("open");
+    setPickerOpen(false);
   }
 
   const renderChip = (item: AtlasSharedProject) => {
@@ -149,7 +197,7 @@ export function SharedAtlasProjects({ visible, onOpen }: {
         aria-pressed={item.id === selected}
         disabled={opening || pruning}
         title={item.path}
-        onClick={() => { setSelected(item.id); setError(""); setNotice(""); }}
+        onClick={() => pickSharedProject(item)}
       >
         <span className="atlas-shared-chip-name">{item.name}</span>
         {parent && <small className="atlas-shared-chip-parent">{parent}</small>}
@@ -158,11 +206,27 @@ export function SharedAtlasProjects({ visible, onOpen }: {
     );
   };
 
-  return <section className="atlas-shared-library" aria-label={t("共享项目")}>
-    <nav className="workroom-atlas-controls atlas-shared-nav" aria-label={t("共享项目")}>
-      {availableProjects.map(renderChip)}
-      {unavailableProjects.length > 0 && (
-        <div className="atlas-shared-unavailable-actions">
+  const renderProjectDirectory = () => (
+    <>
+      {allProjects.length > 4 && (
+        <div className="atlas-shared-search-row">
+          <input
+            type="search"
+            className="atlas-shared-search"
+            value={filterText}
+            placeholder={t("筛选共享项目、分支或路径…")}
+            onChange={event => setFilterText(event.target.value)}
+          />
+        </div>
+      )}
+      <nav className="atlas-shared-chip-grid" aria-label={t("共享项目")}>
+        {availableProjects.map(renderChip)}
+        {!availableProjects.length && keyword && (
+          <span className="atlas-shared-notice">{t("没有匹配的可用共享项目。")}</span>
+        )}
+      </nav>
+      {totalUnavailableCount > 0 && (
+        <div className="atlas-shared-unavailable-bar">
           {availableProjects.length > 0 && (
             <button
               type="button"
@@ -172,7 +236,7 @@ export function SharedAtlasProjects({ visible, onOpen }: {
               disabled={opening || pruning}
               onClick={() => setShowUnavailable(open => !open)}
             >
-              {t("已移动或失效目录 ({count})", { count: unavailableProjects.length })}
+              {t("已移动或失效目录 ({count})", { count: totalUnavailableCount })}
             </button>
           )}
           <button
@@ -186,27 +250,74 @@ export function SharedAtlasProjects({ visible, onOpen }: {
           </button>
         </div>
       )}
-    </nav>
-    {unavailableProjects.length > 0 && unavailableExpanded && (
-      <div className="workroom-atlas-controls atlas-shared-unavailable-list" aria-label={t("已移动或失效目录")}>
-        {unavailableProjects.map(renderChip)}
+      {unavailableProjects.length > 0 && unavailableExpanded && (
+        <div className="atlas-shared-chip-grid atlas-shared-unavailable-list" aria-label={t("已移动或失效目录")}>
+          {unavailableProjects.map(renderChip)}
+        </div>
+      )}
+    </>
+  );
+
+  return <section className="atlas-shared-library" aria-label={t("共享项目")}>
+    <header className="atlas-shared-bar">
+      {onClose && (
+        <button type="button" className="atlas-shared-back-btn" data-atlas-shared-projects aria-pressed="true"
+          onClick={onClose}>
+          ← {t("返回图谱")}
+        </button>
+      )}
+      <details
+        ref={pickerRef}
+        className="atlas-shared-picker"
+        onToggle={event => setPickerOpen(event.currentTarget.open)}
+      >
+        <summary className="atlas-shared-picker-trigger" title={project?.path || t("选择共享项目")}>
+          <UiIcon name="folder-open" size="sm" />
+          <strong>{project ? project.name : t("共享项目 ({count})", { count: allProjects.length })}</strong>
+          {project?.branch && <span className="atlas-shared-picker-branch">{project.branch}</span>}
+          <span className="atlas-shared-picker-caret" aria-hidden="true">▾</span>
+        </summary>
+        {pickerOpen && (
+          <div className="atlas-shared-picker-popover">
+            {renderProjectDirectory()}
+          </div>
+        )}
+      </details>
+      {project && (
+        <div className="atlas-shared-bar-meta">
+          <code className="atlas-shared-bar-path" data-atlas-shared-path title={project.path}>{project.path}</code>
+          <span className="atlas-shared-bar-time" title={query.data?.cachePath}>
+            {project.host}{time && " · " + time.toLocaleString(locale)}
+          </span>
+          {project.available
+            ? <button type="button" className="atlas-shared-open-btn" data-atlas-open-shared-project disabled={opening}
+                onClick={() => void openProject(project)}>{t("在 Modot 打开")}</button>
+            : <span className="atlas-shared-moved-tag">{t("原目录已移动")}</span>}
+        </div>
+      )}
+      {!project && totalUnavailableCount > 0 && (
+        <button type="button" className="atlas-shared-prune" data-atlas-shared-prune disabled={opening || pruning}
+          onClick={() => void pruneUnavailable()}>
+          {pruning ? t("清理中…") : t("清理失效记录 ({count})", { count: totalUnavailableCount })}
+        </button>
+      )}
+    </header>
+    {notice && <p role="status" className="atlas-shared-banner">{notice}</p>}
+    {(error || query.error) && <p role="alert" className="atlas-shared-banner is-error">{error || query.error?.message}</p>}
+    {project ? (
+      <SharedCanvas project={project} onRefresh={() => void query.refetch()} />
+    ) : (
+      <div className="atlas-shared-empty-stage">
+        <div className="atlas-empty-card atlas-shared-landing-card">
+          <div className="atlas-shared-landing-head">
+            <h2>{t("共享项目图谱库")}</h2>
+            <p>{t("点选任意本地共享图谱即可秒开预览，选中后顶部自动收拢为单行释放全部画布空间。")}</p>
+          </div>
+          {query.isPending && <p role="status">{t("正在读取共享项目…")}</p>}
+          {query.isSuccess && !allProjects.length && <p>{t("共享目录里还没有图谱。")}</p>}
+          {query.isSuccess && allProjects.length > 0 && renderProjectDirectory()}
+        </div>
       </div>
     )}
-    {query.isPending && <p role="status">{t("正在读取共享项目…")}</p>}
-    {notice && <p role="status" className="atlas-shared-notice">{notice}</p>}
-    {(error || query.error) && <p role="alert">{error || query.error?.message}</p>}
-    {query.isSuccess && !allProjects.length && <p>{t("共享目录里还没有图谱。")}</p>}
-    {!project && query.isSuccess && allProjects.length > 0 && <p>{t("选择一个共享项目预览图谱。")}</p>}
-    {project && <>
-      <div className="workroom-atlas-controls atlas-shared-location">
-        <code data-atlas-shared-path title={project.path}>{project.path}</code>
-        <span title={query.data?.cachePath}>{project.host}{time && " · " + time.toLocaleString(locale)}</span>
-        {project.available
-          ? <button type="button" data-atlas-open-shared-project disabled={opening}
-              onClick={() => void openProject(project)}>{t("在 Modot 打开")}</button>
-          : <span>{t("原目录已移动")}</span>}
-      </div>
-      <SharedCanvas key={project.id} project={project} onRefresh={() => void query.refetch()} />
-    </>}
   </section>;
 }

@@ -24,11 +24,12 @@ from functools import partial
 import datetime as dt
 import hashlib
 import json
+import re
 import time
 import uuid
 from pathlib import Path
 
-from .provider import Msg, Interrupted, assistant_tool_calls
+from .provider import Msg, Interrupted, ProviderError, assistant_tool_calls
 from . import compact as CP
 from . import context as CTX
 from . import hooks as _HOOKS
@@ -61,21 +62,50 @@ def tool_prelude(text, calls):
     return "接下来会" + ("、".join(operations) or f"执行这批工具操作（{len(calls)} 项）") + "。"
 
 
-def _record_tool_prelude(reply, turn, *, audit_enabled, record):
+def _record_tool_prelude(reply, turn, *, audit_enabled, record, continuing=False):
     """Record public text before a batch and suppress generated text on status-only polls."""
     only_status = all(
         call["name"] == "read_check_output"
         or (call["name"] == "project_process" and (call.get("args") or {}).get("action") != "stop")
         for call in reply.tool_calls
     )
-    if (reply.text or "").strip() or audit_enabled and not only_status:
-        text = tool_prelude(reply.text, reply.tool_calls)
+    # 续写中的正文会在完整答复中出现，工具卡只展示操作本身。
+    prelude = "" if continuing else (reply.text or "").strip()
+    if prelude or audit_enabled and not only_status:
+        text = tool_prelude(prelude, reply.tool_calls)
         # 事件保留原始长度，便于区分模型输出与展示截断。
         record(
             "say", role="executor", turn=turn, text=text[:20000], toolPrelude=True,
-            toolPreludeFallback=not bool((reply.text or "").strip()),
+            toolPreludeFallback=not bool(prelude),
             truncated=len(text) > 20000, full_len=len(text),
         )
+
+
+_LIST_ITEM = re.compile(r"^ {0,3}(\d+[.)、])(?=\s|$)")
+
+
+def _continuation_prompt(prefix: str) -> str:
+    prompt = '上一段回复因达到单次输出长度上限而截断。请紧接刚才未完之处继续输出剩余内容，不要重复前文。'
+    item = _LIST_ITEM.match(prefix.rsplit('\n', 1)[-1])
+    if item:
+        prompt += f'末行从编号 {item[1]} 开始。请从这个编号开始完整重写末行，保留已有文字，再继续后面的内容。'
+    else:
+        prompt += '新内容会直接拼在上一段末尾，请先补完截断的那一行，再按原格式换行。'
+    return prompt + '如果中途调用工具，拿到结果后继续接着正文写。'
+
+
+def _stitch_continuation(prefix: str, text: str) -> str:
+    """只消除断点处逐字重复的编号行前缀。若模型已换项，保留原文并分行。"""
+    last = prefix.rsplit("\n", 1)[-1]
+    item = _LIST_ITEM.match(last)
+    if item:
+        if text.startswith(last):
+            text = text[len(last):]
+        elif last == item[0] and text.startswith(last[-1] + " "):
+            text = text[1:]
+        elif (following := _LIST_ITEM.match(text)) and following[1] != item[1]:
+            text = '\n' + text
+    return prefix + text
 
 
 def verification_boundary(calls):
@@ -696,6 +726,30 @@ def run(task: str, provider, registry, verify, *,
     from . import project_delivery, project_task_view
     project_owner = Path(session.dir).name if executor_only and execution_core and not role_coordinator and session else None
     hold_text = False
+    tool_text_retries = 0
+    length_continued = False
+    continuation: tuple[Msg, Msg] | None = None
+    continuation_tools: list[Msg] = []
+
+    def _join_continuation(tail):
+        """只撤掉本轮临时放入的首段和续写提示，保留夹在中间的工具调用和回执。"""
+        nonlocal continuation
+        if continuation is None:
+            return tail
+        first, prompt = continuation
+        continuation = None
+        msgs[:] = [m for m in msgs if m is not first and m is not prompt]
+        # DeepSeek 可以在同一条回复中先续写再调用工具。直到工具结果返回
+        # 才把这些正文移入最终答复，保留调用 ID、推理字段和成对的工具结果。
+        body = first.content
+        for message in continuation_tools:
+            body = _stitch_continuation(body, message.content)
+            message.content = ''
+        if continuation_tools and tail and not body.endswith('\n') and not tail.startswith('\n'):
+            body += '\n\n'
+        continuation_tools.clear()
+        return _stitch_continuation(body, tail)
+
     recovered_transport = None
     downloads = project_delivery.DownloadReceipts()
     buffered_final = False
@@ -715,12 +769,19 @@ def run(task: str, provider, registry, verify, *,
         if saved.get('run_id') == _run_id and saved.get('status') in {'success', 'paused', 'budget', 'needs_human', 'error'}:
             return _finish(saved['status'], saved.get('turns', 0), actions, saved.get('final', ''),
                            saved.get('verify'), trace_path, trace, why=saved.get('why') or '')
-    resumed_drafts = (project_task_view.resume(execution_core.root, project_owner, _run_id,
-                      getattr(session, 'task_input', None), should_stop) if project_owner else [])
-    if resumed_drafts:
-        from .working_context import append_update
+    selection = getattr(session, 'task_selection', None)
 
-        append_update(msgs, 'project-drafts', json.dumps(resumed_drafts, ensure_ascii=False))
+    def resume_drafts():
+        if not project_owner:
+            return []
+        rows = project_task_view.resume(execution_core.root, project_owner, _run_id,
+                                        getattr(session, 'task_input', None), should_stop)
+        if rows:
+            from .working_context import append_update
+            append_update(msgs, 'project-drafts', json.dumps(rows, ensure_ascii=False))
+        return rows
+
+    resumed_drafts = [] if selection else resume_drafts()
 
     def _settle_and_publish_reply(st, turns, why, settlement):
         """Settle project changes before publishing the final answer."""
@@ -767,7 +828,8 @@ def run(task: str, provider, registry, verify, *,
             if recovered_answer is None:
                 final, extra = project_delivery.close_answer(provider, task, final, writeback_rows, receipt,
                     can_request=st == 'success' and turns < _limit,
-                    stop=lambda: stop_model() or bool(should_stop and should_stop()), review=review, record=rec, turn=turns)
+                    stop=lambda: stop_model() or bool(should_stop and should_stop()), review=review, record=rec, turn=turns,
+                    preserve_draft=length_continued)
                 turns += extra
             else:
                 final, turns = recovered_answer['text'], recovered_answer.get('turn', turns)
@@ -1493,6 +1555,8 @@ def run(task: str, provider, registry, verify, *,
             attached_images=attached_images, submission_attachments=submission_attachments,
             origins=origins,
         )
+        if selection:
+            _call_msgs = selection.project(_call_msgs, origins)
         # ★ 发送前把"这一份到底是哪些东西组成的"记下来（2026-10-27 用户要的
         #   上下文面板）。为什么在这里量而不是面板打开时现算：现算就是第二套口径
         #   —— 注入了没有、工具死了几个、MCP 连上没有，都要重新判断一遍，
@@ -1502,9 +1566,11 @@ def run(task: str, provider, registry, verify, *,
         _schemas = registry.schemas()
         if review and review.active:
             _schemas = review.schemas(_schemas)
+        if selection:
+            _schemas = selection.tool_schemas(_schemas)
         try:
             # Context size follows the actual dialogue and tool schemas.
-            CTX.write(getattr(session, "dir", None), _call_msgs if attached_images else msgs, _schemas,
+            CTX.write(getattr(session, "dir", None), _call_msgs if attached_images or selection else msgs, _schemas,
                       cap_tokens=(ctx_limit or compact_at or 0), turn=turn)
         except Exception:
             # 面板没数据是可以接受的；让这一轮任务因此失败不行。
@@ -1523,10 +1589,16 @@ def run(task: str, provider, registry, verify, *,
         #   原路是 505 条验收踩着的那条。
         with review.model_call() if review and review.active else nullcontext():
             if on_delta is not None and getattr(provider, "supports_stream", False):
+                forward = public_stream.add if public_stream else forward_delta
+                if selection:
+                    from .task_selection import HeaderStream
+                    stream = HeaderStream(forward)
+                    forward = stream.add
                 reply = provider.chat_stream(
-                    _call_msgs, _schemas, should_stop=stop_model,
-                    on_delta=public_stream.add if public_stream else forward_delta,
+                    _call_msgs, _schemas, should_stop=stop_model, on_delta=forward,
                 )
+                if selection:
+                    stream.flush()
             else:
                 reply = provider.chat(_call_msgs, _schemas, should_stop=stop_model)
         return reply
@@ -1620,6 +1692,18 @@ def run(task: str, provider, registry, verify, *,
             return provider.chat(call_msgs, schemas), None, False
         except ReviewLimit as error:
             return None, finish_review(turn, str(error)), False
+        except ProviderError as error:
+            # 模型偶发把工具调用漏写成纯文本标记（如 DeepSeek DSML）时，给最多 2 次纠偏自愈机会，不直接炸停整轮。
+            nonlocal tool_text_retries
+            if (error.kind == "tool_text" and not (review and review.active)
+                    and tool_text_retries < 2 and turn < _limit):
+                tool_text_retries += 1
+                rec("tool_text_retry", turn=turn, attempt=tool_text_retries, reason=str(error))
+                msgs.append(Msg("user",
+                    "上一次回复把工具调用写成了纯文本标记，未实际执行工具。"
+                    "请直接通过结构化工具调用协议调用工具，或直接用普通文本回复用户。"))
+                return None, None, True
+            raise
         except Interrupted:
             # 这次调用的钱已经花掉了（请求发出去过），但人不用再等。
             # 记账上没有 usage（没读到响应），所以不要假装这一轮零成本。
@@ -1739,8 +1823,11 @@ def run(task: str, provider, registry, verify, *,
             #   和注册处分处两地，加工具的人只要不改它就会漏。
             #   现在单一真源是 `Tool(kind=...)`，漏声明的后果是
             #   "这个工具用不了"（当场能看见），不是"悄悄绕过"。
-            _ok, _why = _pol.check(_j["name"], _j["args"],
-                                   kind=getattr(_j["tool"], "kind", ""))
+            if execution_core is not None and _j["name"] == "open_workroom_file":
+                _ok, _why = True, ""
+            else:
+                _ok, _why = _pol.check(_j["name"], _j["args"],
+                                       kind=getattr(_j["tool"], "kind", ""))
             if not _ok:
                 _out = {"ok": False, "denied": True,
                         "error": "被权限策略拒绝：%s" % _why,
@@ -2064,13 +2151,36 @@ def run(task: str, provider, registry, verify, *,
                 return outcome
             if advance_after_handoff:
                 continue
+            deciding = selection is not None
+            if deciding:
+                task = selection.accept(session, reply, execution_core)
+                selection = None
             _record_model_reply(reply, _call_msgs, public_stream, turn, origins)
+            if deciding:
+                resumed_drafts = resume_drafts()
+                if session.task_input['kind'] != 'new':
+                    from .entry_material import resume_requirements
+                    from .working_context import append_update
+                    resume_requirements(session, session.task_input, '', None, msgs)
+                    append_update(msgs, 'selected-task', task, prefix='本轮已选任务的用户要求。')
 
             if runtime_completion and getattr(reply, 'finish_reason', '') in {'length', 'max_tokens'}:
                 if review and review.active:
                     return finish_review(turn, 'model_output_limit')
-                final = reply.text or ''
-                if not hold_text:
+                # B13/G1：较长纯文本回答（无论是否有暂存改动 hold_text）触及单次输出上限且无残缺工具调用时，
+                # 均允许自动续写 1 次，并累计前段文本，避免续写后丢前段或暂存态直接丢正文。
+                if (not reply.wants_tool and not (reply.tool_calls or [])
+                        and len((reply.text or '').strip()) >= 120
+                        and not length_continued and turn < _limit):
+                    length_continued = True
+                    continuation = (Msg('assistant', content=reply.text), Msg('user', _continuation_prompt(reply.text)))
+                    msgs.extend(continuation)
+                    rec('model_output_continued', role='executor', turn=turn, chars=len(reply.text))
+                    continue
+                final = _join_continuation(reply.text or '')
+                if hold_text:
+                    buffered_final = True
+                else:
                     msgs.append(Msg('assistant', content=final))
                 rec('model_output_truncated', role='executor', text=final[:20000],
                     discardedToolCalls=len(reply.tool_calls or []))
@@ -2078,7 +2188,8 @@ def run(task: str, provider, registry, verify, *,
 
             # ── 要调工具 ──────────────────────────────
             if reply.wants_tool:
-                _record_tool_prelude(reply, turn, audit_enabled=audit_enabled, record=rec)
+                _record_tool_prelude(reply, turn, audit_enabled=audit_enabled, record=rec,
+                                     continuing=continuation is not None)
                 # ★★ 一条回复只能对应**一个** assistant 消息（带全部 tool_calls）。
                 #    之前写成"先追加文字、再追加工具调用" ⇒ 连着两个 assistant，
                 #    第一个没带 reasoning_content ⇒ DeepSeek 400：
@@ -2087,8 +2198,11 @@ def run(task: str, provider, registry, verify, *,
                 # ★ 转换抽到 provider 里了（2026-10-29）：`plan.py` 自己拼过一遍，
                 #   漏了 `type: "function"` 和 `function` 那层包装 ⇒ 422
                 #   「messages[2]: missing field 'type'」。那个报错指不到真正的原因。
-                msgs.append(Msg("assistant", content=reply.text, reasoning=reply.reasoning,
-                                tool_calls=assistant_tool_calls(reply.tool_calls, turn)))
+                tool_message = Msg("assistant", content=reply.text, reasoning=reply.reasoning,
+                                   tool_calls=assistant_tool_calls(reply.tool_calls, turn))
+                msgs.append(tool_message)
+                if continuation is not None and tool_message.content:
+                    continuation_tools.append(tool_message)
 
                 _call_actions = {id(call): uuid.uuid4().hex for call in reply.tool_calls}
                 _soft_denied = {}
@@ -2152,6 +2266,8 @@ def run(task: str, provider, registry, verify, *,
                 continue
 
             # ── 模型说"做完了" ⇒ **不许信** ─────────────────
+            if continuation is not None:
+                reply.text = _join_continuation(reply.text or '')
             if not (reply.text or "").strip():
                 # ★★ 空回复不是"做完了"（2026-10-27 故障注入逮到，之前一直判 success）：
                 #   有工具、还有轮次，模型既没调工具也没写字 —— 判成功的话，界面上是
@@ -2191,6 +2307,10 @@ def run(task: str, provider, registry, verify, *,
         # 循环自然走完 ⇒ 预算用完
         if review and review.active:
             return finish_review(turn, 'run_budget')
+        if continuation is not None:
+            # 若最后一轮用在了工具上，仍要发表截断前的正文。
+            final = _join_continuation('')
+            buffered_final = True
         return _done(status, _limit if max_turns > 0 else 0,
                      why="轮数用满 %d 轮（max_turns=%d）" % (_limit, max_turns))
 

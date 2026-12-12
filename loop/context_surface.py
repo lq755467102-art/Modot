@@ -55,6 +55,7 @@ class ContextSurface:
         from .context_manager import RequestBody
         parts = {i: row[1] for i, row in enumerate(self.rows)}
         body = RequestBody(dict(self.source, messages=[row[0] for row in self.rows]), parts)
+        body.output_from_default = getattr(self.source, "output_from_default", False)
         body.source_positions = {i: row[2] for i, row in enumerate(self.rows) if row[2] is not None}
         # Local provenance is not serialized by json.dumps(RequestBody).
         body.context_surface = dict(scope=self.scope, nodes=tuple(

@@ -132,6 +132,40 @@ def _unmeasured_bytes(messages, tools):
     return cost + sum(len(_json(tool).encode('utf8')) + 16 for tool in tools)
 
 
+def _cold_token_bound(messages, tools):
+    """Conservative cold token upper bound that does not charge 3 tokens per CJK character.
+
+    ASCII text still charges 1 unit per byte (matching conservative byte-tokenizer bounds),
+    while multi-byte UTF-8 text (CJK/emoji) charges 1 unit per Unicode character (~1x-1.5x
+    real BPE tokens) instead of 3-4 UTF-8 bytes per character.
+    """
+    from . import video_inputs
+
+    cost = 0
+    for message in messages:
+        envelope = dict(message)
+        content = message.get('content')
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get('type') == 'image_url':
+                    cost += message_tokens({'content': [part]})
+                    parts.append({'type': 'image_url'})
+                elif (video := video_inputs.marker(part)) is not None:
+                    cost += video_inputs.estimated_tokens(video)
+                    parts.append({"type": "modot_video"})
+                else:
+                    parts.append(part)
+            envelope['content'] = parts
+        for field in ('content', 'reasoning_content'):
+            text = envelope.get(field)
+            if isinstance(text, str):
+                cost += len(text)
+                envelope[field] = ''
+        cost += len(_json(envelope)) + 16
+    return cost + sum(len(_json(tool)) + 16 for tool in tools)
+
+
 def _checkpoint_anchor(provider):
     """Recover a known wire count on a cold start, with no additional model request."""
     from .context_inspection import active_request
@@ -250,14 +284,14 @@ def measured(provider, body, capacity=0):
             estimate = base + sum(current['nodes'][count:]) + sum(text_tokens(_json(t))+4 for t in tools)
             source = 'provider_usage_plus_dsh_growth'
     if capacity:
-        bound = base + _unmeasured_bytes(tail,tools) + 32
+        bound = base + _cold_token_bound(tail,tools) + 32
         if bound >= capacity and not base and tail and tail[0].get('role')=='system':
             overhead = dialogue_meter.get('overhead')
             if (isinstance(overhead,dict) and type(overhead.get('tokens')) is int and overhead['tokens']>0
                     and overhead.get('system')==identity[1][0] and isinstance(overhead.get('tools'),list)
                     and overhead.get('header')==_input_header(body,include_tools=False)):
                 new_schemas = _unseen(tools,overhead['tools'])
-                bound = min(bound,overhead['tokens'] + _unmeasured_bytes(tail[1:],new_schemas) + 32)
+                bound = min(bound,overhead['tokens'] + _cold_token_bound(tail[1:],new_schemas) + 32)
         if bound >= capacity and not base:
             archive = _saved_input_anchor(provider) or _checkpoint_anchor(provider)
             if archive:
@@ -265,7 +299,7 @@ def measured(provider, body, capacity=0):
                 if header == _input_header(body,include_tools=False):
                     # The entire old prompt is charged, including removed rows.
                     # Only identical rows/tools receive credit, once per occurrence.
-                    remaining = _unmeasured_bytes(_unseen(tail,messages),_unseen(tools,schemas))
+                    remaining = _cold_token_bound(_unseen(tail,messages),_unseen(tools,schemas))
                     bound = min(bound,actual+remaining+32)
         if bound >= capacity:
             return dict(tokens=max(bound,estimate),source='unmeasured_input_bound',exact=False)
@@ -284,8 +318,11 @@ def policy(session, provider, body, capacity):
     message_budget = capacity
     headroom = None
     if window:
-        # The advertised window is independent from the input cap. No hidden
-        # output reduction or invalid-policy fallback at this seam.
+        # 仅当输出预留来自 Modot 默认服务值（非单轮显式 max_tokens 覆盖）时才按窗口 1/4 自适应，
+        # 保持发包体、input_budget 与历史压缩策略三阶段口径完全一致。
+        if (type(output) is int and output > 0
+                and getattr(body, 'output_from_default', False)):
+            output = min(output, max(1024, window // 4))
         if type(output) is not int or output < 0 or window - output <= 0:
             raise ContextBlocked('context_blocked: 模型窗口、输出预留与 DSH headroom 配置无有效输入预算')
         # DSH's absolute reserve suits large windows. Scale it to the usable
