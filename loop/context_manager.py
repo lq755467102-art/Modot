@@ -504,6 +504,38 @@ def native_receipts(session, body, *, reuse=True):
     return current_receipts(session, body, reuse=reuse)
 
 
+_ROTATION = "pending-rotation.json"
+
+
+def _finish_rotation(directory, obsolete):
+    # 最后才移除轮换记录，中途退出后可以按同一份清单接着清理。
+    for path in obsolete:
+        path.unlink(missing_ok=True)
+    (directory / _ROTATION).unlink()
+
+
+def _recover_rotation(directory):
+    """在 prepare.lock 内续完被强退打断的轮换。生效依据仍是原有摘要或运行指针。"""
+    pending = directory / _ROTATION
+    if not pending.is_file():
+        return
+    from .context_view import SUMMARY_FILENAME
+    plan = json.loads(read_text(pending))
+    name = plan["pointer"]
+    if name == SUMMARY_FILENAME:
+        pointer, key = directory.parent / SUMMARY_FILENAME, "checkpointId"
+    elif re.fullmatch(r"p-[0-9a-f]{24}-latest\.json", name):
+        pointer, key = directory / name, "id"
+    else:
+        raise ValueError("unknown checkpoint pointer")
+    published = pointer.is_file() and json.loads(read_text(pointer)).get(key) == plan["id"]
+    # 未切换时只撤掉本次候选。切换后只完成原来的淘汰计划，不再选一次最旧记录。
+    remove = set(plan["evict"]) if published else {"cp-" + plan["id"] + ".json"}
+    obsolete = [p for pattern in ("cp-*.json", "p-*-latest.json")
+                for p in directory.glob(pattern) if p.name in remove]
+    _finish_rotation(directory, obsolete)
+
+
 def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools=6):
     """Prepare one actual model request across all managed roles and modes.
 
@@ -712,6 +744,7 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         if size > MAX_CHECKPOINT_BYTES:
             raise ContextBlocked("context_blocked: 原始上下文超过检查点保留容量，未替换旧检查点")
         with FileLock(directory / "prepare.lock"):
+            _recover_rotation(directory)
             if should_stop and should_stop():
                 raise Interrupted("用户请求停止，未切换上下文")
             records = list(directory.glob("cp-*.json"))
@@ -768,6 +801,21 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
                 if projected_count >= 256 or size + projected_bytes > MAX_STORED_BYTES:
                     raise ContextBlocked("context_blocked: 检查点存储已满，未删除活跃检查点")
             new_cp_path = directory / ("cp-" + ident + ".json")
+            if record.get('workSummary'):
+                from .context_view import summary_path
+                pointer = summary_path(session)
+                next_state = record['workSummary']
+            else:
+                owner_key = fingerprint(dict(runId=run, role=role, modelVersion=model))[:24]
+                pointer = directory / ("p-" + owner_key + "-latest.json")
+                next_state = dict(id=ident, candidateVersion=record["candidateVersion"],
+                                  runId=run, role=role, modelVersion=model)
+            # 只在原有保留边界上记轮换，正常压缩不增加写盘步骤。
+            rotating = bool(planned_evictions) or len(records) + 1 >= 256
+            if rotating:
+                obsolete = [p for old in planned_evictions for p in (old, *stale_pointers_by_cp.get(old.name, ()))]
+                atomic_json(directory / _ROTATION, dict(id=ident, pointer=pointer.name,
+                                                        evict=[p.name for p in obsolete]))
             verified_cp = False
             try:
                 atomic_json(new_cp_path, record)
@@ -781,38 +829,22 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
                 verified_cp = True
                 if should_stop and should_stop():
                     raise Interrupted("用户请求停止，保留原上下文且未发送")
-                if record.get('workSummary'):
-                    from .context_view import summary_path
-                    # Native resume reads this file. Publish its summary and commit
-                    # identity in ONE atomic replacement, not two independent files.
-                    atomic_json(summary_path(session),record['workSummary'])
-                else:
-                    # Legacy role/model pointers keep their existing format.
-                    owner_key=fingerprint(dict(runId=run,role=role,modelVersion=model))[:24]
-                    atomic_json(directory / ("p-"+owner_key+"-latest.json"),
-                                dict(id=ident, candidateVersion=record["candidateVersion"],runId=run,role=role,modelVersion=model))
+                atomic_json(pointer, next_state)
             except BaseException as exc:
-                # 校验失败、用户取消（Interrupted）或保留未提交候选会触及/超过 256 份或字节上限时，
-                # 立即清理未提交的新候选文件，避免占满配额导致检查点列表报 context_capacity。
-                if (not verified_cp or isinstance(exc, Interrupted)
-                        or planned_evictions or len(records) + 1 >= 256
-                        or size + total_bytes > MAX_STORED_BYTES):
+                if rotating:
+                    _recover_rotation(directory)
+                elif not verified_cp or isinstance(exc, Interrupted):
                     try:
                         new_cp_path.unlink(missing_ok=True)
                     except OSError:
                         pass
                 raise
-            # 只有新检查点与新指针都提交成功后，才清理被替代的旧检查点及其过期旧运行指针。
-            for old_path in planned_evictions:
+            if rotating:
                 try:
-                    old_path.unlink(missing_ok=True)
+                    _finish_rotation(directory, obsolete)
                 except OSError:
+                    # 指针已经生效。文件正被占用时保留轮换记录，交给下次读取或压缩续完。
                     pass
-                for dead_ptr in stale_pointers_by_cp.get(old_path.name, ()):
-                    try:
-                        dead_ptr.unlink(missing_ok=True)
-                    except OSError:
-                        pass
         if working_view and handoff['strategy']=='tool-result-prune':
             session._context_prune_version = fingerprint(body)
         session.emit("context_compaction", role=role, state="completed", checkpointId=ident,
@@ -858,6 +890,10 @@ def checkpoint_page(directory, offset=0):
     if not root.resolve().is_relative_to(Path(directory).resolve()):
         raise W.Problem("path_escape", "上下文检查点目录已变化", 403)
     files = list(root.glob("cp-*.json"))
+    if len(files) > 256 or (root / _ROTATION).is_file():
+        with FileLock(root / "prepare.lock"):
+            _recover_rotation(root)
+            files = list(root.glob("cp-*.json"))
     if len(files) > 256:
         raise W.Problem("context_capacity", "上下文检查点超过保留边界，未假装列出全部")
     files.sort(key=lambda p:p.stat().st_mtime_ns, reverse=True)

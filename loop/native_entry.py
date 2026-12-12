@@ -21,16 +21,6 @@ def draft_registry(root):
     return registry
 
 
-def report_review_skipped(session):
-    # Preserve the run event used by existing standalone reports.
-    try:
-        session.emit("benni", ok=False, skipped=True, skipKind="role_not_requested",
-                     reason="本轮档位未启用测试者")
-    except Exception:
-        pass
-    print("测试者：本轮档位未启用")
-
-
 # `bin/run-task.py` 用 `work_root` 传入本次运行目录，并标明会话执行、委派、约定起草或独立 CLI 的场景。
 # 这里衔接默认 L0 主循环。会话运行按场景装配执行核心或起草说明，独立 CLI 沿用启动方配置。
 class NativeEntry:

@@ -33,10 +33,7 @@
 # 主要引用方包括 `tools.py` 和 `evidence_redaction.py`。
 from __future__ import annotations
 
-import ast
-import io
 import re
-import tokenize
 
 MARK = "«凭据已遮:%s»"
 MARK_HEAD = "«凭据已遮"
@@ -178,68 +175,6 @@ def redact_source(text: str) -> str:
         return (MARK % "source") + "\n" * text.count("\n")
     pattern = re.compile("|".join(re.escape(v) for v in sorted(values, key=lambda v: (-len(v), v))))
     return pattern.sub(lambda m: (MARK % "source") + "\n" * m[0].count("\n"), text)
-
-
-def candidate_python(text: str) -> str | None:
-    """Keep importable Python without putting matched credentials in the copy."""
-    bom = text.startswith("\ufeff")
-    source = text.removeprefix("\ufeff")
-    hits = _spans(source)
-    if not hits:
-        return text
-    try:
-        tree = ast.parse(source)
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (IndentationError, SyntaxError, tokenize.TokenError):
-        return None
-    lines = source.split("\n")
-    starts = [0]
-    for line in lines:
-        starts.append(starts[-1] + len(line) + 1)
-    def offset(point):
-        return starts[point[0] - 1] + point[1]
-
-    def ast_offset(line, byte):
-        return starts[line - 1] + len(lines[line - 1].encode("utf8")[:byte].decode("utf8"))
-
-    nodes = list(ast.walk(tree))
-    names = {node.name for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-    names.update(node.asname or node.name.split(".")[0] for node in nodes if isinstance(node, ast.alias))
-    names.update(node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
-    names.update(node.arg for node in nodes if isinstance(node, ast.arg))
-    references = {(ast_offset(node.lineno, node.col_offset), ast_offset(node.end_lineno, node.end_col_offset))
-                  for node in nodes if isinstance(node, ast.Attribute)
-                  or (isinstance(node, ast.Name) and node.id in names)}
-    literals = [(offset(t.start), offset(t.end)) for t in tokens if t.type == tokenize.STRING]
-    values = set()
-    for a, b, kind in hits:
-        if kind == _CONFIG_KIND and (a, b) in references:
-            continue
-        if not any(start < a and b < end for start, end in literals):
-            return None
-        values.add(source[a:b])
-        if len(values) > 128:
-            return None
-    replacements = []
-    for value in values:
-        for match in re.finditer(re.escape(value), source):
-            a, b = match.span()
-            if not any(start < a and b < end for start, end in literals):
-                return None
-            replacements.append((a, b))
-    spans = []
-    for a, b in sorted(replacements):
-        if spans and a < spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], b))
-        else:
-            spans.append((a, b))
-    for a, b in reversed(spans):
-        source = source[:a] + "placeholder-harness-redacted" + source[b:]
-    try:
-        compile(source, "<candidate>", "exec")
-    except (SyntaxError, ValueError):
-        return None
-    return ("\ufeff" if bom else "") + source
 
 
 def summary(hits: list[dict]) -> str:

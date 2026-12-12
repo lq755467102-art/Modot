@@ -76,7 +76,7 @@ obj('IntegrationPage','plans hasMore nextBefore',plans=array(ref('IntegrationSum
 obj('IntegrationFilePage','planId planHash path view text next totalChars notice',planId=S,planHash=S,path=S,view=S,text=S,next={'type':['number','null']},totalChars=N,notice=S)
 obj('ExecutionRun','state',state=S,runId=S,config=ref('ExecutionConfig'),usedCalls=N,byRole={'type':'object','additionalProperties':N},reviewerReserve=N,exhaustedRole=S,reason=S,charterEffective=S,entry=S,delegationVersion=S)
 obj('ExecutionRoute','id name planner reviewer mechanism',id=S,name=S,planner={'type':'boolean'},reviewer={'type':'boolean'},mechanism=S)
-obj('ExecutionView','next current routes permissions budgetNotice migration',next=ref('ExecutionConfig'),current={'anyOf':[ref('ExecutionRun'),{'type':'null'}]},routes=array(ref('ExecutionRoute')),permissions=array({'type':'object'}),nextReviewerReserve=N,budgetNotice=S,migration=S)
+obj('ExecutionView','next current routes permissions budgetNotice migration',next=ref('ExecutionConfig'),current={'anyOf':[ref('ExecutionRun'),{'type':'null'}]},routes=array(ref('ExecutionRoute')),permissions=array({'type':'object'}),budgetNotice=S,migration=S)
 obj('DelegationCriterion','id text kind',id=S,text=S,kind={'enum':['manual','agent_check','code_check','artifact_contains']},resourceId=S,argv=array(S),contains=S)
 obj('DelegationSpec','goal boundaries criteria maxRounds modelCalls',goal=S,boundaries=S,criteria=array(ref('DelegationCriterion')),maxRounds=N,modelCalls=N)
 obj('DelegationVersion','id spec actor at',id=S,spec=ref('DelegationSpec'),actor=S,at=N)
@@ -926,12 +926,21 @@ obj("NativeAtlasSearchResult", "results totalMatched",
 obj("NativeAtlasBaseline", "ok revision baselineId title fileCount",
     ok={"const": True}, revision=ref("NativeAtlasSha256"), baselineId=S, title=S,
     fileCount={"type": "integer", "minimum": 0}, request_id=S)
+obj("AtlasSidecarStep", "kind round text at", kind=S, text=S, path=S,
+    round={"type": "integer", "minimum": 0}, at={"type": "integer"}, line={"type": "integer"})
+obj("AtlasSidecarQuestion", "id path question answer state model message revision at",
+    id=S, path=S, question=S, answer=S, model=S, message=S, revision=S, fileChanged=B, at={"type": "integer"},
+    state={"enum": ["running", "ready", "error", "cancelled"]})
+obj("AtlasSidecarUpdate", "model steps state message at", model=S, steps=array(ref("AtlasSidecarStep")),
+    state=S, message=S, at={"type": "integer"})
+obj("AtlasSidecarDetails", "model steps questions", model=S, previous=array(ref("AtlasSidecarUpdate")),
+    steps=array(ref("AtlasSidecarStep")), questions=array(ref("AtlasSidecarQuestion")))
 obj("NativeAtlasSidecarStatus", "state mode revision updatedAt generation message",
     state={"enum": ["idle", "queued", "running", "ready", "error", "unavailable"]},
     mode={"enum": ["cold", "incremental", "targeted", None]},
     revision={"anyOf": [ref("NativeAtlasSha256"), {"type": "null"}]},
     updatedAt={"type": ["integer", "null"], "minimum": 0}, generation={"type": "integer", "minimum": 0},
-    message=S, partial=B, request_id=S)
+    message=S, partial=B, request_id=S, details=ref("AtlasSidecarDetails"))
 obj("NativeAtlasSidecarActivity", "active count state message",
     active=B, count={"type": "integer", "minimum": 0},
     state={"enum": ["idle", "queued", "running"]}, message=S)
@@ -945,5 +954,6 @@ obj("AtlasSharedPruned", "removed remaining",
     removed={"type": "integer", "minimum": 0}, remaining={"type": "integer", "minimum": 0}, request_id=S)
 for _name in ("NativeAtlasPage", "NativeAtlasSource", "NativeAtlasCheckReceipt", "NativeAtlasCheckReceipts",
               "NativeAtlasSearchItem", "NativeAtlasSearchResult", "NativeAtlasBaseline", "NativeAtlasSidecarStatus",
-              "NativeAtlasSidecarActivity", "AtlasSharedPruned"):
+              "NativeAtlasSidecarActivity", "AtlasSharedPruned", "AtlasSidecarStep", "AtlasSidecarQuestion",
+              "AtlasSidecarDetails", "AtlasSidecarUpdate"):
     SCHEMA["$defs"][_name]["additionalProperties"] = False

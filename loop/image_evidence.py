@@ -24,7 +24,7 @@ FORMATS = {".png": ("PNG", "image/png"), ".jpg": ("JPEG", "image/jpeg"),
 SUPPORTED_MIMES = frozenset(mime for _, mime in FORMATS.values())
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
-TOOLS = {"read_project_resource", "inspect_code", "read_image", "read_artifact"}
+TOOLS = {"read_project_resource", "inspect_code", "read_image", "read_artifact", "desktop_observe"}
 _streamed_slots = threading.BoundedSemaphore(2)
 # 预览与缩略图进程内有界 LRU 缓存（最多 64 项、仅缓存 <= 2 MiB 结果），避免反复拉起解码/沙箱进程
 _preview_cache_lock = threading.Lock()
@@ -348,6 +348,9 @@ def authorize(ident, metadata):
     from . import projects, subtasks
 
     source = metadata.get("source") or {}
+    if source.get("kind") == "desktop-capture":
+        # 桌面/内置浏览器单窗抓图属于本会话工具瞬时采样证据，按会话归属留痕，不绑定项目磁盘文件。
+        return
     rid = source.get("resourceId")
     resource = next((item for item in projects.scope(ident)["resources"] if item["id"] == rid), None)
     if resource is None and rid:

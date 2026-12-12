@@ -21,9 +21,13 @@ const q = JSON.stringify;
 if (process.type === "browser") {
   installGuard(process.env.MODOT_ATLAS_GUARD);
   require("../desktop/main.js");
-} else {
+} else if (require.main === module) {
   run().catch(error => { console.error(error.stack); process.exitCode = 1; });
 }
+
+// The sidecar suite uses the same hidden desktop, navigation and isolation
+// as the full workroom test, without having to start a main chat turn.
+module.exports = { run };
 
 function installGuard(file) {
   const Module = require("node:module");
@@ -166,7 +170,7 @@ function setupFiles(out, git) {
   return {roots, target};
 }
 
-async function run() {
+async function run({ makeProvider = localProvider, exercise } = {}) {
   const python = process.env.HARNESS_PYTHON;
   const git = process.env.HARNESS_GIT;
   assert.ok(python && git, "Set HARNESS_PYTHON and HARNESS_GIT to the existing bundled runtimes");
@@ -177,7 +181,7 @@ async function run() {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "modot-atlas-projects-"));
   report.fixture = fixture;
   const {roots, target} = setupFiles(fixture, git);
-  const provider = localProvider(python);
+  const provider = makeProvider(python);
   await new Promise(resolve => provider.server.listen(0, "127.0.0.1", resolve));
   const driver = new Driver({
     exe: process.env.MODOT_ATLAS_ELECTRON || require(path.join(source, "desktop", "node_modules", "electron")),
@@ -193,6 +197,10 @@ async function run() {
       HARNESS_SANDBOX_PYTHON_ROOT:process.env.HARNESS_SANDBOX_PYTHON_ROOT || path.dirname(python),
       HARNESS_BASE_URL:"http://127.0.0.1:" + provider.server.address().port + "/v1",
       HARNESS_MODEL:provider.model, HARNESS_API_KEY:"fixture", HARNESS_MAXTOK:"1024",
+      ...(provider.atlasModel && {
+        HARNESS_ATLAS_BASE_URL:"http://127.0.0.1:" + provider.server.address().port + "/v1",
+        HARNESS_ATLAS_MODEL:provider.atlasModel, HARNESS_ATLAS_API_KEY:"fixture",
+      }),
       PYTHONUTF8:"1", PYTHONDONTWRITEBYTECODE:"1",
     },
   });
@@ -294,6 +302,13 @@ async function run() {
     await driver.page.call("Emulation.setFocusEmulationEnabled", {enabled:true});
     await driver.page.call("Emulation.setDeviceMetricsOverride", {width:1440,height:950,deviceScaleFactor:1,mobile:false});
     await js("window.workbench.displayLanguage('zh-CN')");
+    if (exercise) {
+      await exercise({driver, api, js, node, click, check, capture, expect, visible, seed, showChat,
+        showAtlas, searchSymbol, graphOverview, provider, fixture, roots, git, out});
+      assert.deepEqual(provider.problems, []);
+      report.passed = true;
+      return;
+    }
     const [a, b, c] = await Promise.all(["a", "b", "c"].map(seed));
     provider.setResource(a.resource.id);
     await driver.page.call("Page.reload");

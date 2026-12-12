@@ -2331,16 +2331,32 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             auth = native_atlas.authority(question["id"], b.get("resourceId"), b.get("scopeRevision"))
             return 200, atlas_annotations.pin_baseline(auth, b.get("title"))
         if parts[3:] == ["atlas-preview", "sidecar"] and method in ("GET", "POST"):
-            from . import atlas_sidecar, native_atlas, native_atlas_preview
+            from . import atlas_aside, atlas_sidecar, native_atlas, native_atlas_preview
 
             params = native_atlas_preview._query_args(q) if method == "GET" else b
-            allowed = {"resourceId", "scopeRevision"} | ({"action", "target", "_request_id"} if method == "POST" else set())
+            allowed = {"resourceId", "scopeRevision"}
+            if method == "GET":
+                allowed.add("details")
+            elif isinstance(params, dict):
+                allowed.update(("action", "_request_id"))
+                if params.get("action") == "ask":
+                    allowed.update(("path", "question", "revision"))
+                elif params.get("action") == "cancelQuestion":
+                    allowed.add("id")
+                elif params.get("action") == "annotate":
+                    allowed.add("target")
             if not isinstance(params, dict) or set(params) - allowed:
                 raise Problem("atlas_arguments", "图谱副核心请求包含未知字段")
             auth = native_atlas.authority(question["id"], params.get("resourceId"), params.get("scopeRevision"))
             if method == "GET":
-                return 200, atlas_sidecar.status(auth)
+                return 200, atlas_sidecar.status(auth, details=params.get("details") == "1")
             action = params.get("action")
+            if action == "ask":
+                atlas_aside.ask(auth, params.get("path"), params.get("question"), params.get("revision"))
+                return 200, atlas_sidecar.status(auth, details=True)
+            if action == "cancelQuestion":
+                atlas_aside.cancel(auth, params.get("id"))
+                return 200, atlas_sidecar.status(auth, details=True)
             if action == "annotate":
                 try:
                     return 200, atlas_sidecar.maybe_schedule(auth, mode="targeted", target=params.get("target"), force=True)
@@ -3567,6 +3583,10 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         from . import github_workroom
 
         return github_workroom.route(method, parts[1:], q, b)
+    if action == "desktop":
+        from . import desktop_tools
+
+        return desktop_tools.route(method, parts[1:], q, b)
     if action == "projects":
         from . import projects
 

@@ -1,6 +1,6 @@
 """Bounded artifacts exchanged with an isolated project check."""
 
-# 主要引用方包括 `code_service.py` 和 `role_coordination.py`。
+# 主要引用方包括 `code_service.py`。
 
 import re
 import stat

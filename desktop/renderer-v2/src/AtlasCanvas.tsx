@@ -5,6 +5,8 @@ import {
 } from "../../../atlas-ui/viewer.js";
 import viewerCSS from "../../../atlas-ui/viewer.css?raw";
 import { api, APIError } from "./client";
+import { AtlasSidecar } from "./AtlasSidecar";
+import { UiIcon } from "./UiIcon";
 import type { AtlasSharedProject, NativeAtlasCheckReceipt, NativeAtlasCheckReceipts, NativeAtlasSearchResult, NativeAtlasSource } from "./generated";
 import { useUiLanguage } from "./UiLanguage";
 import type { WorkroomFileTarget } from "./WorkroomChangeLink";
@@ -172,6 +174,11 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const [editingSummary, setEditingSummary] = useState(false);
   const [summarySaved, setSummarySaved] = useState(false);
   const [showChecks, setShowChecks] = useState(false);
+  const [showSidecar, setShowSidecar] = useState(false);
+  const [fileSelection, setFileSelection] = useState({ ownerKey, path: "" });
+  const [sidecarIssue, setSidecarIssue] = useState("");
+  const sidecarOpen = showSidecar && scope === "working";
+  const sidecarToggle = useRef<HTMLButtonElement>(null);
   const [runChoice, setRunChoice] = useState("");
   const [inspectorOffset, setInspectorOffset] = useState({ right: 0, bottom: 0 });
   const [dockClearance, setDockClearance] = useState(0);
@@ -179,10 +186,11 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const queryClient = useQueryClient();
   const sidecar = useQuery({
     queryKey: ["atlas-sidecar", ownerKey],
-    queryFn: () => readAtlasSidecar(owner),
+    queryFn: () => readAtlasSidecar(owner, sidecarOpen),
     refetchInterval: query => {
       const state = query.state.data?.state;
-      return state === "queued" || state === "running" ? 650 : false;
+      return state === "queued" || state === "running" ||
+        query.state.data?.details?.questions.some(q => q.state === "running") ? 650 : false;
     },
     retry: false,
   });
@@ -195,7 +203,8 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     if (previous?.state !== result.state) {
       window.dispatchEvent(new Event(ATLAS_SIDECAR_CHANGED_EVENT));
     }
-    if (result.state === "ready" && previous?.ownerKey === ownerKey && previous.updatedAt !== result.updatedAt) {
+    if ((result.state === "ready" || result.partial) &&
+        previous?.ownerKey === ownerKey && previous.updatedAt !== result.updatedAt) {
       setRefresh(value => value + 1);
     }
   }, [ownerKey, sidecar.data]);
@@ -204,6 +213,8 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     const node = host.current;
     if (!node) return;
     const mounted = new AbortController();
+    setFiles([]);
+    setSidecarIssue("");
     const owner = { conversationId, resourceId, scopeRevision };
     const root = node.shadowRoot ?? node.attachShadow({ mode: "open" });
 
@@ -226,6 +237,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     const instance = mountAtlasViewer({
       root, css: viewerCSS, theme: appTheme(), locale: language.current.locale,
       hideBrand: true,
+      onSelectFile: path => setFileSelection({ ownerKey, path }),
       onLayoutChange: layout => {
         setInspectorOffset(old => {
           const right = layout.inspectorOpen && layout.dock === "right" ? layout.width : 0;
@@ -254,15 +266,19 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
         }
       },
       onAnnotate: async target => {
+        setShowSidecar(true);
+        setSidecarIssue("");
         try {
           const result = await updateAtlasSidecar(owner, { action: "annotate", target });
           if (mounted.signal.aborted) return { ok: false };
-          queryClient.setQueryData(["atlas-sidecar", ownerKey], result);
+          void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
           return result.state === "error" || result.state === "unavailable"
             ? { ok: false, error: result.message }
             : { ok: true };
         } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          const message = error instanceof Error ? error.message : String(error);
+          if (!mounted.signal.aborted) setSidecarIssue(message);
+          return { ok: false, error: message };
         }
       },
       loadSymbols: signal => sharedProject.current
@@ -304,9 +320,13 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     viewer.current?.setLocale?.(locale, { fromHost: true });
   }, [locale]);
 
+  // 旁问的文件变化标记来自新图的文件指纹。等读图完成后再取详情，避免沿用刷新前的判断。
+  const sidecarRevision = sidecarOpen ? graphBinding?.revision : fileRevision;
   useEffect(() => {
-    void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
-  }, [fileRevision, ownerKey, queryClient]);
+    if (sidecarRevision !== undefined) {
+      void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
+    }
+  }, [sidecarRevision, ownerKey, queryClient, sidecarOpen]);
 
   useEffect(() => {
     const instance = viewer.current;
@@ -366,7 +386,6 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     onFocusApplied?.(focusRequest.serial);
   }, [graphBinding, focusRequest, onFocusApplied]);
 
-  const [sidecarIssue, setSidecarIssue] = useState("");
   const sidecarRunning = sidecar.data?.state === "queued" || sidecar.data?.state === "running";
   const sidecarLabels = {
     idle: "",
@@ -376,11 +395,14 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     error: sidecar.data?.message || t("图谱副核心未能完成解读"),
     unavailable: sidecar.data?.message || t("没有可用的图谱模型连接"),
   };
-  const sidecarStatusText = sidecarIssue || (sidecar.data ? sidecarLabels[sidecar.data.state] : "");
+  const sidecarStatusText = sidecarIssue || sidecar.error?.message || (sidecar.data ? sidecarLabels[sidecar.data.state] : "");
   async function changeSidecar(action: "refresh" | "cancel") {
+    if (action === "refresh") setShowSidecar(true);
     setSidecarIssue("");
     try {
-      queryClient.setQueryData(["atlas-sidecar", ownerKey], await updateAtlasSidecar(owner, { action }));
+      // 更新接口只回摘要，避免用它覆盖旁问中仍在显示的步骤和提问。
+      await updateAtlasSidecar(owner, { action });
+      void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
     } catch (reason) {
       setSidecarIssue(reason instanceof Error ? reason.message : String(reason));
     }
@@ -390,34 +412,41 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     selectedRun
     || (scope === "working" && graphBinding)
     || summarySaved
-    || sidecarIssue
+    || sidecarStatusText
     || (sidecar.data && sidecar.data.state !== "idle"),
   );
   // 动态量测底部悬浮工具坞高度，经 CSS 变量透传进 ShadowDOM，确保浮层详情面板绝不遮挡工具坞按钮。
   useLayoutEffect(() => {
     const node = dockRef.current;
-    if (!hasFloatingControls || !node) {
+    const stage = node?.parentElement;
+    if (!hasFloatingControls || !node || !stage) {
       setDockClearance(0);
       return;
     }
     const sync = () => {
-      const height = Math.ceil(node.getBoundingClientRect().height);
-      const next = height > 0 ? height + 26 : 64;
+      const { height, width } = node.getBoundingClientRect();
+      // 两侧留给缩放和图层按钮。长错误提示或收窄画布时把工具坞上移一行。
+      const room = (stage.clientWidth - inspectorOffset.right - width) / 2;
+      const lift = room < 170 ? 44 : 0;
+      node.style.setProperty("--atlas-dock-lift", lift + "px");
+      const next = height > 0 ? Math.ceil(height) + 26 + lift : 64;
       setDockClearance(old => (old === next ? old : next));
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(sync);
     observer.observe(node);
+    observer.observe(stage);
     return () => observer.disconnect();
-  }, [hasFloatingControls]);
+  }, [hasFloatingControls, inspectorOffset.right]);
   const stageStyle = {
     "--atlas-inspector-right": `${inspectorOffset.right}px`,
     "--atlas-inspector-bottom": `${inspectorOffset.bottom}px`,
     "--av-float-bottom-inset": `${dockClearance}px`,
   } as CSSProperties;
 
-  return <div className="atlas-canvas-stage" style={stageStyle}>
+  return <div className="atlas-split">
+  <div className="atlas-canvas-stage" style={stageStyle}>
     <div className="workroom-atlas-viewer" data-modot-atlas-preview ref={host} />
     {scope === "working" && editingSummary && (
       <div className="atlas-floating-popover" role="region" aria-label={t("编辑白话")}>
@@ -448,6 +477,9 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
     )}
     {hasFloatingControls && (
       <div ref={dockRef} className="workroom-atlas-controls atlas-floating-dock" data-atlas-floating-dock>
+        {scope === "working" && <button type="button" data-atlas-sidecar-open ref={sidecarToggle}
+          aria-expanded={sidecarOpen} title={t("图谱副核心")}
+          onClick={() => setShowSidecar(value => !value)}><UiIcon name="sparkles" size="sm" />{t("旁问")}</button>}
         {selectedRun && <button type="button" data-atlas-preview-checks aria-expanded={showChecks}
           onClick={() => { setShowChecks(value => !value); setEditingSummary(false); }}>{t("检查回执")}</button>}
         {scope === "working" && !!graphBinding && files.length > 0 && <button type="button" data-atlas-edit-summary aria-expanded={editingSummary}
@@ -455,13 +487,27 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
         {summarySaved && <span className="atlas-floating-saved" role="status">{t("白话已保存")}</span>}
         {scope === "working" && !!graphBinding && <button type="button" data-atlas-sidecar-action={sidecarRunning ? "cancel" : "refresh"}
           onClick={() => void changeSidecar(sidecarRunning ? "cancel" : "refresh")}>{t(sidecarRunning ? "停止解读" : "更新白话")}</button>}
-        {(sidecarIssue || (sidecar.data && sidecar.data.state !== "idle")) &&
-          <span className="workroom-atlas-sidecar-status" data-atlas-sidecar-state={sidecarIssue ? "error" : sidecar.data?.state}
-            title={sidecarStatusText} role="status">
+        {scope === "working" && sidecarStatusText &&
+          <button type="button" className="workroom-atlas-sidecar-status"
+            data-atlas-sidecar-state={sidecarIssue || sidecar.error ? "error" : sidecar.data?.state}
+            title={sidecarStatusText} onClick={() => setShowSidecar(true)}>
             {sidecarRunning && !sidecarIssue && <span className="workroom-atlas-sidecar-spinner" aria-hidden="true" />}
             <span className="workroom-atlas-sidecar-text">{sidecarStatusText}</span>
-          </span>}
+          </button>}
       </div>
     )}
+  </div>
+  <AtlasSidecar key={ownerKey} owner={owner} open={sidecarOpen} status={sidecar.data}
+    issue={sidecarIssue || sidecar.error?.message} files={files}
+    revision={graphBinding?.scope === "working" ? graphBinding.revision : undefined}
+    path={fileSelection.ownerKey === ownerKey ? fileSelection.path : ""}
+    onSelect={path => setFileSelection({ ownerKey, path })}
+    onLocate={path => viewer.current?.focusFile(path)}
+    onUpdate={changeSidecar}
+    onStatus={result => {
+      queryClient.setQueryData(["atlas-sidecar", ownerKey], result);
+      void queryClient.invalidateQueries({ queryKey: ["atlas-sidecar", ownerKey] });
+    }}
+    onClose={() => { setShowSidecar(false); sidecarToggle.current?.focus(); }} />
   </div>;
 }

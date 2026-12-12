@@ -360,6 +360,7 @@ export interface AtlasViewerOptions {
   loadDiff?: (path: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   loadSymbolDiff?: (symbolId: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   onSelectScope?: (scope: string) => void | Promise<void>;
+  onSelectFile?: (path: string) => void;
   onPinBaseline?: (title?: string) => void | Promise<void>;
   onRefresh?: () => void | Promise<void>;
   onAnnotate?: (target: AtlasAnnotationTarget) => Promise<{ ok: boolean; error?: string }>;

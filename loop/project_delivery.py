@@ -4,6 +4,7 @@ import re
 from contextlib import nullcontext
 from pathlib import PureWindowsPath
 
+from . import review_notes
 from .context_inspection import writeback_request
 from .provider import Msg
 
@@ -337,7 +338,9 @@ def answer_text(rows, reply=None, advice=None):
     summary = facts(rows)
     if not reply or reply.wants_tool:
         return summary
-    text = (reply.text or '').strip()
+    # 写回后的模型调用不经过主循环。追加回执前先分离尾部审查备注。
+    public, _ = review_notes.split(reply.text)
+    text = public.strip()
     # 某个目录写回成功不能替其他目录背书。混合结果由下方逐目录回执说明。
     if advice is None and any(r['state'] == 'unchanged' for r in rows):
         text = _sanitize_unchanged_reply(text)

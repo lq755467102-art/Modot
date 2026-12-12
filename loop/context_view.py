@@ -282,8 +282,11 @@ def scope_key(session):
     return _scopes(session)[0]
 
 
+SUMMARY_FILENAME = 'context-work-summary.json'
+
+
 def summary_path(session):
-    return Path(session.dir) / 'context-work-summary.json'
+    return Path(session.dir) / SUMMARY_FILENAME
 
 
 def _state(session):

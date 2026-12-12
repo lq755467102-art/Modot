@@ -304,6 +304,8 @@ class ExecutorCore:
                      required=["path"], additionalProperties=False),
                 open_workroom_file,
                 zone="offflow", kind="read" if self.github.captured.get("status") == "ready" else "meta"))
+            from . import desktop_tools
+            desktop_tools.install(self.session, self.root, registry, self.stop)
         if self.github.captured.get("status") == "ready" and thread:
             registry.add(Tool("read_current_github_pr",
                 "读取发送消息时所选 GitHub PR 的编号、提交、真实检查状态和可用摘要。"
@@ -349,6 +351,11 @@ class ExecutorCore:
             application_hint = ('applications=完全访问下启动本地预览，查看或停止已有实例；'
                                 if 'start_application' in applications else
                                 'applications=查看或停止已有本地预览，受限档无法启动；')
+        desktop = advertised & {'desktop_list_targets', 'desktop_observe', 'desktop_act', 'desktop_wait', 'desktop_request_input'}
+        desktop_hint = ''
+        if desktop:
+            groups['desktop'] = desktop
+            desktop_hint = 'desktop=桌面应用与内置浏览器观测/操控（UIA/CDP/单窗抓图/真键鼠接管与等待）；'
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
             'read_check_output','edit_project_file','write_project_file','run_project_check','stop_project_check',
@@ -449,6 +456,19 @@ class ExecutorCore:
                     availableResources=available_resources,
                     notice='定义将在下次请求提供；派发 create_subtask 时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。',
                 )
+            if group == 'desktop':
+                from . import desktop_backend as _DB
+                backends = [
+                    dict(name=b.name, isolatedInput=bool(b.isolated_input))
+                    for b in _DB.all_backends() if b.available()
+                ]
+                return dict(
+                    ok=True,
+                    group=group,
+                    tools=names,
+                    backends=backends,
+                    notice='定义将在下次请求提供；请先调用 desktop_list_targets 确认目标，内置浏览器独立键鼠后台执行不抢输入，主桌面真实键鼠将按授权流程向用户申请。',
+                )
             return dict(ok=True, group=group, tools=names,
                 notice='定义将在下次请求提供；实际调用仍核对当前授权。')
 
@@ -463,7 +483,7 @@ class ExecutorCore:
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
-            f'debug=Python调试；{application_hint}{subtasks_hint}memory=记忆采集/升格；'
+            f'debug=Python调试；{application_hint}{desktop_hint}{subtasks_hint}memory=记忆采集/升格；'
             f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
@@ -514,6 +534,15 @@ class ExecutorCore:
                 '调研/梳理类优先用 kind="report"（只读轻量、无需 expected_revision，resource_ids 填可用资源 ID 或 []）；'
                 '独立代码修改用 kind="code"（传可写代码资源 ID 与 inspect_code(".") 的 projectRevision）。'
                 '派发后可继续独立工作，或用 inspect_subtasks(wait_ms=30000) 等待结果；简单的单文件读写或一两步查询直接自己完成，避免无谓拆派。'
+            )
+        if 'desktop_list_targets' in getattr(self, 'budget_groups', {}).get('desktop', ()):
+            text += (
+                '\n需要查看、点击、测试或操作 Windows 桌面应用、自建程序、游戏画面或 Modot 内置浏览器网页时，'
+                '先调 use_tool_group(group="desktop") 加载桌面操控工具（不要声称无法操作桌面）：'
+                '先用 desktop_list_targets 定位目标（同名多窗先确认），标准界面优先 desktop_observe(capture="none") 读控件树，'
+                '自绘画布/图标/纯视觉任务按需传 capture="region" 或 "window"；内置浏览器自带独立键鼠直接后台执行，'
+                '主桌面真实键鼠通过 desktop_act 坐标/键鼠原语走权限申请；管理员窗口用 desktop_request_input(mode="elevated_uac") 经用户确认临时提权；'
+                '外部应用写盘须传 may_write_disk=true 与 save_destination 且不得宣称可由 Modot 回滚；耗时导出或需用户手动步骤使用 desktop_wait(await_result=true) 或 desktop_request_input(mode="human_step")。'
             )
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
@@ -824,16 +853,17 @@ class ExecutorCore:
 
     def awaited_background(self, messages):
         """Deliver terminal results once and report which dependencies still run."""
-        from . import check_sessions, project_processes, projects
+        from . import check_sessions, desktop_tools, project_processes, projects
         from .tool_results import check_receipt, terminal_check_version
         from .working_context import fold_state_updates
 
         ident, task = self.session.dir.name, self.task.get('id')
         operations = check_sessions.awaited(ident, task) if task else []
-        if not operations:
+        desktop_pending, desktop_facts = desktop_tools.awaited_desktop_operations(self.session.dir, task, messages)
+        if not operations and not desktop_pending and not desktop_facts:
             return [], False
-        scope = projects.scope(ident)
-        workspaces = W.registry()['workspaces']
+        scope = projects.scope(ident) if operations else {'resources': []}
+        workspaces = W.registry()['workspaces'] if operations else {}
         captured = {r['id']: r.get('path') for r in (scope.get('lastRun') or {}).get('resources', [])}
         allowed = {r['id']: r['path'] for r in scope['resources'] if r['kind'] == 'code'
                    and r['permission'] == 'read' and captured.get(r['id']) == r['path']
@@ -855,7 +885,7 @@ class ExecutorCore:
             if isinstance(oid, str) and oid in by_id and not check_sessions.pending(value):
                 observed[oid] = value
 
-        pending, facts = [], {}
+        pending, facts = list(desktop_pending), dict(desktop_facts)
         for op in operations:
             oid, rid = op['id'], op['resourceId']
             workspace = workspaces.get(op.get('workspaceId'))
@@ -916,7 +946,7 @@ class ExecutorCore:
             resource['pending']=remaining
             if resource.get('status')=='incomplete' and not remaining and not resource.get('checks'):
                 resource['status']='unverified'
-        facts = dict(runtimeCompletion=True, nativeExecutor=True, backgroundReviewer=False, state=status,
+        facts = dict(nativeExecutor=True, state=status,
             executorChecks=facts_checks,
             executorAcceptance=(verify or {}).get('acceptance') or {},
             executorOutcome=dict(status=status, why=why))

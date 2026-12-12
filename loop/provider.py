@@ -527,9 +527,9 @@ class StreamAcc:
                 self._calls.append(slot)
                 self._calls_by_index[index] = slot
                 return slot
-            # 若同索引最新槽位（如并行插进来的完整调用 B）已形成完整 JSON，
-            # 而当前分片没有 id 也没有函数名，仅当该索引下恰有唯一一个未闭合槽位时归还；多于一个时不可区分，明确报错。
-            if not fn_name and self._complete_json_object(current["args"]):
+            # 没有 ID 和函数名的续片只能归给同索引下唯一未闭合的调用。
+            # 最新调用也未闭合时，直接拼给它可能让两份合法参数互换。
+            if not fn_name and len(self._calls) > len(self._calls_by_index):
                 incomplete = [
                     c for c in self._calls
                     if c["index"] == index and not self._complete_json_object(c["args"])

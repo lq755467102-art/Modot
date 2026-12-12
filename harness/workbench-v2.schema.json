@@ -1821,9 +1821,6 @@
             "type": "object"
           }
         },
-        "nextReviewerReserve": {
-          "type": "number"
-        },
         "budgetNotice": {
           "type": "string"
         },
@@ -7877,6 +7874,152 @@
       },
       "additionalProperties": false
     },
+    "AtlasSidecarStep": {
+      "type": "object",
+      "required": [
+        "kind",
+        "round",
+        "text",
+        "at"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "at": {
+          "type": "integer"
+        },
+        "line": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AtlasSidecarQuestion": {
+      "type": "object",
+      "required": [
+        "id",
+        "path",
+        "question",
+        "answer",
+        "state",
+        "model",
+        "message",
+        "revision",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "fileChanged": {
+          "type": "boolean"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "ready",
+            "error",
+            "cancelled"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "AtlasSidecarUpdate": {
+      "type": "object",
+      "required": [
+        "model",
+        "steps",
+        "state",
+        "message",
+        "at"
+      ],
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AtlasSidecarStep"
+          }
+        },
+        "state": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AtlasSidecarDetails": {
+      "type": "object",
+      "required": [
+        "model",
+        "steps",
+        "questions"
+      ],
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "previous": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AtlasSidecarUpdate"
+          }
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AtlasSidecarStep"
+          }
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AtlasSidecarQuestion"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "NativeAtlasSidecarStatus": {
       "type": "object",
       "required": [
@@ -7935,6 +8078,9 @@
         },
         "request_id": {
           "type": "string"
+        },
+        "details": {
+          "$ref": "#/$defs/AtlasSidecarDetails"
         }
       },
       "additionalProperties": false

@@ -1608,9 +1608,6 @@ def _cmd_run_owned(a, d, job) -> int:
            #   于是 l1 档名义上有测试者、实际一个都没跑，汇总里只显示"没给判断"。
            #   这不是静默失败，但它长得太像"这一轮没什么好说的"。
            "--trace", str(rnd / "trace.jsonl")]
-    # 档位 → 开关。l0 不跑收尾复核（那是测试者的活，省掉它就是省一整段）。
-    if (job.get("crew") or "l2") in {"l0", "l1"}:
-        cmd.append("--no-benni")
     if job.get("policy"):
         cmd += ["--policy", str(job["policy"])]
     if job.get("cwd"):

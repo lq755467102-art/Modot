@@ -33,7 +33,6 @@ from loop import (
     project_delivery as PD,
     projects as PROJ,
     review_notes as RN,
-    scoped_roles as SR,
     task_input as TI,
     workbench as W,
 )
@@ -41,7 +40,7 @@ from loop.task_selection import TaskSelection
 from loop.context_inspection import active_request
 from loop.filelock import atomic_json
 from loop.native_entry import NativeEntry
-from loop.provider import Interrupted, MockProvider, Msg, OpenAICompatProvider, ProviderError, Reply, StreamAcc
+from loop.provider import Interrupted, MockProvider, Msg, OpenAICompatProvider, ProviderError, StreamAcc
 from loop.session import Session
 from loop.tools import default_registry, reset_call, set_call
 from tools import test_agent_code
@@ -936,57 +935,27 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
             self.assertEqual(ctrl_after_1["target_pid"], 51001)
             self.assertEqual(ctrl_after_1["target_run_id"], "r-1")
 
-    # ── G3 · 未闭合代码围栏中的内部验收结论不进实时流，闭合围栏示例保留 ──
-    def test_g03_reviewer_stream_unclosed_fence_hides_verdict_and_closed_fence_keeps_example(self):
+    # G3 · 保留代码围栏内的审查标注示例，实际标注留给回执。
+    def test_g03_review_notes_keep_closed_fence_example_in_stream_and_final(self):
         emitted = []
-        stream = RN.PublicStream(
-            lambda kind, text: emitted.append((kind, text)),
-            private_start=(SR.REVIEW_VERDICT_START,),
-        )
-        verdict_tag = f"{SR.REVIEW_VERDICT_START}pass</harness-review-verdict>"
-        unclosed_report = (
-            "独立复核结论：全部检查通过。\n"
-            "审查代码示例：\n"
-            "```python\n"
-            "def add(a, b):\n"
-            "    return a + b\n"
-            f"{verdict_tag}"
-        )
-        for i in range(0, len(unclosed_report), 7):
-            stream.add("text", unclosed_report[i:i + 7])
-        stream.flush()
-        live_text = "".join(t for k, t in emitted if k == "text")
-        self.assertIn("def add(a, b):", live_text)
-        self.assertNotIn(SR.REVIEW_VERDICT_START, live_text)
-        self.assertNotIn("</harness-review-verdict>", live_text)
-
-        public_final, verdict, reason = SR.final_review(Reply(text=unclosed_report, finish_reason="stop"))
-        self.assertEqual(reason, "")
-        self.assertEqual(verdict, "pass")
-        self.assertIn("def add(a, b):", public_final)
-        self.assertNotIn(SR.REVIEW_VERDICT_START, public_final)
-
-        # 对照：闭合围栏里的字面 <harness-review-notes> 示例仍逐段公开显示
-        emitted2 = []
-        stream2 = RN.PublicStream(
-            lambda kind, text: emitted2.append((kind, text)),
-            private_start=(SR.REVIEW_VERDICT_START,),
-        )
-        closed_example = (
-            "独立复核结论：格式参考如下。\n"
+        stream = RN.PublicStream(lambda kind, text: emitted.append((kind, text)))
+        example = (
+            "格式参考如下。\n"
             "```xml\n"
+            "<harness-review-verdict>issues</harness-review-verdict>\n"
             '<harness-review-notes>[{"text":"示例","actions":["a1"]}]</harness-review-notes>\n'
             "```\n"
-            "正文继续。\n"
-            f"{verdict_tag}"
+            "正文继续。"
         )
-        for i in range(0, len(closed_example), 6):
-            stream2.add("text", closed_example[i:i + 6])
-        stream2.flush()
-        live2 = "".join(t for k, t in emitted2 if k == "text")
-        self.assertIn("<harness-review-notes>", live2)
-        self.assertIn("正文继续。", live2)
-        self.assertNotIn(SR.REVIEW_VERDICT_START, live2)
+        answer = example + '\n<harness-review-notes>[{"text":"实际标注","actions":["a2"]}]</harness-review-notes>'
+        for i in range(0, len(answer), 6):
+            stream.add("text", answer[i:i + 6])
+        self.assertIn("正文继续。", "".join(t for k, t in emitted if k == "text"))
+        stream.flush()
+        self.assertEqual("".join(t for k, t in emitted if k == "text").rstrip(), example)
+        public, notes = RN.split(answer)
+        self.assertEqual(public, example)
+        self.assertEqual(notes, [{"text": "实际标注", "actions": ["a2"]}])
 
     # ── B1 补充对照 · 首段无 ID + B 同索引带 ID 完整到达 + A 尾段后带 ID ──
     def test_b01_extra_sse_idless_head_interleaved_with_id_b_then_late_id_a(self):

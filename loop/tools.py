@@ -418,6 +418,20 @@ def describe(name: str, args: dict) -> str:
         return "运行终端命令"
     if name == "open_workroom_file":
         return "在工作间打开 " + leaf(a.get("path"))
+    if name == "desktop_list_targets":
+        return "查看桌面窗口与内置浏览器标签" + ("：" + str(a["query"])[:30] if a.get("query") else "")
+    if name == "desktop_observe":
+        cap = a.get("capture") or "none"
+        cap_txt = "（含单窗画面）" if cap == "window" else ("（含局部截图）" if cap == "region" else "")
+        return "观测目标界面" + cap_txt
+    if name == "desktop_act":
+        if a.get("highlight_label"):
+            return str(a["highlight_label"])[:60]
+        return "操作界面：" + str(a.get("action") or "批量键鼠步骤")[:32]
+    if name == "desktop_wait":
+        return "等待桌面状态：" + str(a.get("until") or "")[:32]
+    if name == "desktop_request_input":
+        return "申请管理员提权助手" if a.get("mode") == "elevated_uac" else "等待用户接手当前步骤"
     if name == "read_current_github_pr":
         return "核对当前 PR 的检查"
     if name == "navigate_github_pr":
@@ -430,10 +444,6 @@ def describe(name: str, args: dict) -> str:
     if name == "search_project_code":
         return "搜索项目代码"
     descriptions = {
-        "authorize_reviewer_repair": "委派范围内修复", "revoke_reviewer_repair": "撤销修复授权",
-        "read_repair_assignment": "核对修复任务与合并回传", "run_repair_check": "检查修复副本",
-        "publish_repair_patch": "提交修复补丁", "read_assistant_patch": "查看助手补丁",
-        "apply_assistant_patch": "合并助手补丁", "record_assistant_patch_decision": "回传补丁处理结果",
         "create_subtask": "派发隔离子任务", "inspect_subtasks": "核对子任务进展",
         "read_project_activity": "查看项目动态",
         "cancel_subtask": "请求停止子任务", "read_correction_evidence": "读取纠正意见的历史证据",

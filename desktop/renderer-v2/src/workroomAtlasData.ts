@@ -88,12 +88,15 @@ export function readAtlasSidecarActivity() {
   return api<NativeAtlasSidecarActivity>("/api/v2/atlas/sidecar/activity");
 }
 
-export function readAtlasSidecar(owner: AtlasOwner) {
-  return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar?" + atlasQuery(owner, {}));
+export function readAtlasSidecar(owner: AtlasOwner, details = false) {
+  return api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar?" +
+    atlasQuery(owner, details ? { details: "1" } : {}));
 }
 
 export async function updateAtlasSidecar(owner: AtlasOwner,
-  action: { action: "refresh" | "cancel" } | { action: "annotate"; target: AtlasAnnotationTarget }) {
+  action: { action: "refresh" | "cancel" } | { action: "annotate"; target: AtlasAnnotationTarget }
+    | { action: "ask"; path: string; question: string; revision: string }
+    | { action: "cancelQuestion"; id: string }) {
   const result = await api<NativeAtlasSidecarStatus>(atlasThreadPath(owner.conversationId) + "/atlas-preview/sidecar", {
     resourceId: owner.resourceId, scopeRevision: owner.scopeRevision, ...action,
   }, true);

@@ -129,6 +129,7 @@ export function groupConversationSteps(items: ConversationItem[], foldGeneratedN
 
 function activityKind(tool: string): UiMessage {
   if (tool === "download_project_file") return "文件下载";
+  if (/^desktop_/.test(tool)) return "桌面与浏览器";
   if (/^(read_|inspect_|search_|list_)/.test(tool)) return "读取与搜索";
   if (/^(edit_|write_|create_project_file|delete_project_file|restore_|apply_patch)/.test(tool)) return "文件改动";
   if (/^run_|^stop_project_check$|^project_process$/.test(tool)) return "运行与检查";
@@ -224,6 +225,11 @@ const actionLabels: Record<string,string> = {
   write_project_file: "修改项目文件",
   edit_project_file: "局部编辑项目文件",
   undo_own_project_write: "撤销本轮自己的写入",
+  desktop_list_targets: "列举桌面与浏览器目标",
+  desktop_observe: "观测窗口或页面状态",
+  desktop_act: "执行桌面或页面操作",
+  desktop_wait: "等待桌面操作完成",
+  desktop_request_input: "请求人工接手或提权",
 };
 export function toolTitle(tool: string | null | undefined) {
   return tool && Object.hasOwn(actionLabels,tool) ? actionLabels[tool] : "工具操作";

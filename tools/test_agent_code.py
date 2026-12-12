@@ -101,36 +101,34 @@ raise RuntimeError(result)
                                               environment="runtime-a", scope_reason=reason.upper()))
 
     def test_scoped_search_and_paged_line_reads_do_not_prepare_history(self):
-        from loop import change_history, code_service as C, scoped_roles
+        from loop import change_history, code_service as C
         from loop.tools import reset_call, set_call
 
         root = self.setup_code()
         original = b"# line one\r\n" + b"filler\r\n" * 900 + b"needle = 42\r\nlast = 0\r\n"
         (root / "calc.py").write_bytes(original)
         resource = self.r["id"]
-        for role in ("planner", "executor", "reviewer"):
-            with self.subTest(role=role):
-                registry = default_registry(self.execution_root) if role == "executor" else scoped_roles.registry(self.execution_root, role=role)
-                self.assertTrue(registry.get("search_project_code").readonly)
-                self.assertTrue(registry.get("inspect_code").readonly)
-                token = set_call(dict(sessionId=self.t["id"], runId="a" * 32, actionId="b" * 32, role=role))
-                try:
-                    with patch.object(change_history, "prepare", side_effect=AssertionError("read cannot snapshot")):
-                        result = C.invoke(self.execution_root, "search", resource, query="needle")
-                        self.assertEqual(result["matches"], [dict(path="calc.py", line=902, text="needle = 42")])
-                        line = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py", line=902, line_count=1)
-                        self.assertEqual((line["text"], line["startLine"], line["revision"]), ("needle = 42\r\n", 902, W.digest(original)))
-                        first = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py")
-                        if first['nextOffset'] is None:
-                            self.assertEqual(first['text'],original.decode('utf8'))
-                        else:
-                            second = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py", offset=first["nextOffset"])
-                            self.assertEqual(first["text"] + second["text"], original.decode("utf8"))
-                            self.assertIsNone(second["nextOffset"])
-                        outside = C.invoke(self.execution_root, "search", resource, query="needle", relative_path="../")
-                        self.assertFalse(outside["ok"])
-                finally:
-                    reset_call(token)
+        registry = default_registry(self.execution_root)
+        self.assertTrue(registry.get("search_project_code").readonly)
+        self.assertTrue(registry.get("inspect_code").readonly)
+        token = set_call(dict(sessionId=self.t["id"], runId="a" * 32, actionId="b" * 32, role="executor"))
+        try:
+            with patch.object(change_history, "prepare", side_effect=AssertionError("read cannot snapshot")):
+                result = C.invoke(self.execution_root, "search", resource, query="needle")
+                self.assertEqual(result["matches"], [dict(path="calc.py", line=902, text="needle = 42")])
+                line = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py", line=902, line_count=1)
+                self.assertEqual((line["text"], line["startLine"], line["revision"]), ("needle = 42\r\n", 902, W.digest(original)))
+                first = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py")
+                if first['nextOffset'] is None:
+                    self.assertEqual(first['text'],original.decode('utf8'))
+                else:
+                    second = C.invoke(self.execution_root, "inspect", resource, relative_path="calc.py", offset=first["nextOffset"])
+                    self.assertEqual(first["text"] + second["text"], original.decode("utf8"))
+                    self.assertIsNone(second["nextOffset"])
+                outside = C.invoke(self.execution_root, "search", resource, query="needle", relative_path="../")
+                self.assertFalse(outside["ok"])
+        finally:
+            reset_call(token)
 
     def test_deadline_during_history_preparation_prevents_command_launch(self):
         from loop import change_history, code_service as C

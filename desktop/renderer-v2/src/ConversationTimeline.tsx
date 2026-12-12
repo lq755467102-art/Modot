@@ -26,6 +26,7 @@ import {QueuedFollowups} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
 import {AgentWaitingPresence, deriveWaitingState} from "./AgentWaitingPresence";
+import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
 function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
@@ -358,12 +359,13 @@ function UserMessageBody({
   );
 }
 
-export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
+export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
   events: EventRow[];
   nativeRuns: ReadonlySet<string>;
   importRecovery?: {runId: string; actionId: string; panel: ReactNode};
   onEvidence: (actionId: string | null, runId?: string) => void;
   onDiscuss: (text: string) => void;
+  onSendReply?: (text: string) => void;
   onForkAt?: (offset: number) => void;
   forkBusy?: boolean;
   active?: boolean;
@@ -754,9 +756,33 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
     return run&&conversationId&&onReview?<RunChangeCard key={run} conversationId={conversationId} runId={run} status={outcomes.get(run)!}
       accessVersion={scope.error?undefined:scope.data?.revision} onReview={onReview}/>:null;
   }
+  const desktopTitlesByTarget = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of events) {
+      const meta = e.desktopMeta as { targetId?: string; title?: string; ambiguousTargets?: { targetId?: string; title?: string }[] } | undefined;
+      if (meta?.targetId && meta.title) map.set(meta.targetId, meta.title);
+      for (const t of meta?.ambiguousTargets ?? []) {
+        if (t?.targetId && t.title) map.set(t.targetId, t.title);
+      }
+    }
+    return map;
+  }, [events]);
   function renderGroup(group: StepGroup, detailsVisible = true, withCard = true) {
     const first = group.items[0];
     const card=withCard?renderCard(group):null;
+    if (isPureDesktopBatch(group.items)) {
+      return <Fragment key={group.id}>
+        <DesktopReceiptCard
+          items={group.items}
+          conversationId={conversationId}
+          active={!!active && first.event.run_id === runId}
+          targetTitles={desktopTitlesByTarget}
+          onEvidence={onEvidence}
+          onSendReply={onSendReply}
+        />
+        {card}
+      </Fragment>;
+    }
     if (!group.batch) return <Fragment key={first.id}>{renderItem(first,detailsVisible)}{card}</Fragment>;
     const calls=group.items.filter(item=>item.kind==="activity");
     if (calls.length<=1) return <Fragment key={group.id}>{renderItem(calls[0]??first,detailsVisible)}{card}</Fragment>;
@@ -811,7 +837,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       const blocks: {steps:StepGroup[]; following?:StepGroup}[] = [];
       let steps: StepGroup[] = [];
       for (const group of groups) {
-        const canFold = group.items.every(item =>
+        const canFold = !hasInteractiveDesktopCard(group.items) && group.items.every(item =>
           (item.kind==="activity" || item.event.toolPreludeFallback===true ||
             hasCompleteRun && item.event.toolPrelude===true) &&
           item.event.state!=="waiting_approval" &&

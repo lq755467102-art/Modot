@@ -36,24 +36,8 @@ def saved_config(thread):
     return validate(dict(previous, crew="l0", purpose="execute", delegationId=None, subtaskId=None))
 
 
-# 按执行模式定义返回声明的角色组合，执行者始终存在。
-def roles_for_crew(crew):
-    if crew not in ("l0", "l4"):
-        raise W.Problem("invalid_execution", "未知执行方式")
-    return dict(planner=crew == "l4", executor=True, reviewer=crew == "l4")
-
-
 class BudgetExhausted(RuntimeError):
     pass
-
-
-# 预算为复核角色保留的份额取决于角色是否启用以及本轮调用总量。
-def reviewer_reserve(config):
-    roles = roles_for_crew(config["crew"])
-    if not roles["reviewer"]:
-        return 0
-    calls = config["modelCalls"]
-    return max(0, min(6, calls // 2, calls - 1 - int(roles["planner"])))
 
 
 # 创建未单独设置时使用的默认 L0 配置。零预算项沿运行默认解释。
@@ -375,7 +359,7 @@ def begin(session, config, root, *, entry=None):
         return None
     config = validate(config)
     from . import context_inspection
-    context_inspection.begin(session, root, roles_for_crew(config['crew']))
+    context_inspection.begin(session, root)
     delegation_version = None
     if config.get("delegationId"):
         from . import delegations
@@ -387,7 +371,6 @@ def begin(session, config, root, *, entry=None):
         contextPreferences=getattr(session,"context_preferences",{}),
         usedCalls=0,
         byRole={},
-        reviewerReserve=reviewer_reserve(config),
         state="available",
         at=time.time(),
         policy="resource_capabilities",
@@ -428,9 +411,7 @@ def consume(session, role):
     if parent:
         B.consume(parent[0], role, parent[1])
     if not parent:
-        row = B.consume(target, role,
-                        review_unit=role == "reviewer" and getattr(session, "review_unit", False),
-                        defect_retest=role == "reviewer" and getattr(session, "defect_retest", False))
+        row = B.consume(target, role)
         session.emit(
             "model_call_budget",
             role=role,
@@ -495,18 +476,6 @@ class BudgetProvider:
             return reply
 
 
-# 优先使用本轮冻结的角色模型，缺失时从当前角色配置构造。
-def role_provider(session, role):
-    from .provider import OpenAICompatProvider
-    frozen=getattr(session,"context_role_providers",{})
-    if role in frozen:
-        value=frozen[role]
-        if isinstance(value,Exception):
-            raise value
-        return value
-    return OpenAICompatProvider(profile="HARNESS_PLAN" if role=="planner" else "HARNESS_REVIEW")
-
-
 # 只有持有会话预算时才包装模型，保留普通独立调用入口。
 def provider(wrapped, session, role):
     return (
@@ -555,7 +524,6 @@ def view(ident, sv):
         next=config,
         current=current,
         routes=ROUTES,
-        nextReviewerReserve=0,
         permissions=projects.scope(ident)["resources"],
         budgetNotice="预算按逻辑请求次数计算，接口重试或备用模型可能另计费用。下轮设置只作用于新运行，持续委托使用已确认的额度。",
         migration="新的普通任务使用默认 L0。执行方式不会扩大资料授权。",

@@ -109,9 +109,7 @@ class EvidenceQuestionTests(ConversationFixture, unittest.TestCase):
         )
         self.assertTrue(evidence_questions.restrict_runner(root, args))
         self.assertFalse(args.plan_first or args.live or args.draft_contract)
-        self.assertTrue(
-            args.no_benni and args.no_contract
-        )
+        self.assertTrue(args.no_contract)
         self.assertEqual(args.policy, "readonly")
         W.change_registry(
             lambda data: data["workspaces"][record["workspaceId"]].update(

@@ -1,6 +1,6 @@
 """User requirements, explicit task bindings and scoped public dialogue."""
 
-# 主要引用方包括 `executor_workflow.py` 和 `executor_core.py`。
+# 主要引用方包括 `executor_core.py`。
 
 import hashlib
 import json

@@ -753,8 +753,21 @@ def rule_review(action):
             if hit:
                 return dict(decision="deny", reason=f"触及安全底线（{hit.get('why', '受保护路径')}），拒绝执行")
     # 2. 低风险只读与标签页查看类动作：毫秒级放行
-    if kind in {"open-local-file", "local-read", "local-search"}:
+    if kind in {"open-local-file", "local-read", "local-search", "desktop-read"}:
         return dict(decision="allow", reason="规则引擎：非底线只读查看直接放行")
+    # 2b. 桌面与内置浏览器双线规则（不新增第 4 档权限）：
+    #     - 独立键鼠通道（内置浏览器 CDP / 隔离桌面后端）与非侵入 UIA 常规交互直接放行；
+    #     - 占用主桌面真实键鼠、按需 UAC 提权与外部原位写盘统一交由用户确认（支持本会话持续允许）。
+    if kind == "desktop-act":
+        if action.get("mayWriteDisk"):
+            return dict(decision="human", reason="外部应用写盘操作需要用户确认（支持本会话允许）")
+        if action.get("isolatedInput"):
+            return dict(decision="allow", reason="规则引擎：独立键鼠通道（不抢主桌面）直接放行")
+        return dict(decision="allow", reason="规则引擎：非侵入语义控件操作直接放行")
+    if kind == "desktop-host-input":
+        return dict(decision="human", reason="需要接管主桌面真实鼠标键盘，请确认（可选择本会话持续允许，随时动鼠标或按 Esc 收回）")
+    if kind in {"desktop-elevated-uac", "desktop-inplace-save"}:
+        return dict(decision="human", reason="涉及管理员提权或外部应用直接覆盖原件，请人工确认")
     # 3. 宿主终端命令分类判定
     if kind == "host-shell":
         argv = action.get("argv")
