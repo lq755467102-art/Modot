@@ -427,6 +427,8 @@ def settle(session, run, status, *, downloads=None):
     for key,v in selected:
         with gates[key], v.lock:
             outcome = dict(resourceId=key[2], revision=v.revision())
+            if len(selected) > 1:
+                outcome['rootName'] = v.project.name
             try:
                 background = v.record.get('backgroundShells', {})
                 if background:
@@ -450,6 +452,8 @@ def settle(session, run, status, *, downloads=None):
                 if paths and status != 'success':
                     # The run's stop flag may already be set. Parking never writes
                     # to the checkout and does not require a live execution grant.
+                    if len(selected) > 1 and len(paths) == 1:
+                        outcome['touchedPath'] = paths[0]
                     outcome.update(state='retained', draftId=v.marker.stem,
                                    reason=('等待用户回答，改动已保留为草稿' if status == 'needs_human'
                                            else '本轮未正常收尾，改动已保留为草稿'))
@@ -469,7 +473,11 @@ def settle(session, run, status, *, downloads=None):
                 v.guard()
                 readable.add(key[2])
                 if not paths:
-                    if status == 'success' or (downloads and key[2] in downloads.received):
+                    if len(selected) > 1 and len(v.entries) == 1:
+                        # 只用来说明哪个文件已还原，不能计入净改动路径。
+                        outcome['touchedPath'] = next(iter(v.entries.values()))['name']
+                    # 续写被截断只影响回答的完成状态，已相互抵消的编辑仍应有回执。
+                    if status in {'success', 'budget'} or (downloads and key[2] in downloads.received):
                         outcome.update(state='unchanged', paths=[], reason='暂存最终没有内容差异')
                         if v.latest_test:
                             outcome['test'] = v.latest_test

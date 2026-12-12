@@ -659,6 +659,8 @@ export function mountAtlasViewer(options) {
     onToggleDisplayMode,
     onDispatchAgent,
     onLocaleChange,
+    hideBrand,
+    onLayoutChange,
   } = options || {};
   if (!root) throw new Error("mountAtlasViewer requires a root element or ShadowRoot.");
 
@@ -668,6 +670,11 @@ export function mountAtlasViewer(options) {
   let currentLocale = normalizeAtlasLocale(locale || doc.defaultView?.navigator?.language || "zh");
   let userPinnedLocale = false;
   const bi = (zh, en) => (currentLocale === "en" ? en : zh);
+  function relationLabel(rel, compact = false) {
+    if (!rel?.label) return "";
+    const text = rel.labelStale ? bi("待更新", "Stale") + " · " + rel.label : rel.label;
+    return compact && text.length > 16 ? text.slice(0, 15) + "…" : text;
+  }
   const langTargetPhrase = () => (currentLocale === "en" ? "in English" : "in my conversation language");
 
   clearNode(root);
@@ -734,7 +741,10 @@ export function mountAtlasViewer(options) {
   // ---------------- Shell DOM ----------------
   let currentTheme = theme === "light" ? "light" : "dark";
   let userPinnedTheme = false;
-  const shell = h(doc, "div", { class: "av-shell", dataset: { theme: currentTheme, locale: currentLocale } });
+  const shell = h(doc, "div", {
+    class: "av-shell",
+    dataset: { theme: currentTheme, locale: currentLocale, ...(hideBrand ? { hideBrand: "1" } : {}) },
+  });
   if (!root.host && doc.documentElement?.dataset) {
     doc.documentElement.dataset.atlasTheme = currentTheme;
     doc.documentElement.dataset.atlasLocale = currentLocale;
@@ -854,6 +864,136 @@ export function mountAtlasViewer(options) {
   const stage = h(doc, "main", { class: "av-stage" });
   const inspector = h(doc, "aside", { class: "av-inspector", dataset: { atlasInspector: "1" } });
   const body = h(doc, "div", { class: "av-body" }, stage, inspector);
+
+  // ---------------- 可拖拽 / 可切换停靠方向的详情面板布局状态 ----------------
+  const LAYOUT_STORAGE_KEY = "modot_atlas_inspector_layout_v1";
+  const layoutState = {
+    pinnedDock: null, // null（按窗口宽度自动切换） | "right" | "bottom" | "float"
+    rightWidth: 390,
+    bottomHeight: 280,
+  };
+  try {
+    const rawLayout = doc.defaultView?.localStorage?.getItem(LAYOUT_STORAGE_KEY);
+    if (rawLayout) {
+      const parsed = JSON.parse(rawLayout);
+      if (parsed && typeof parsed === "object") {
+        if (parsed.pinnedDock === "right" || parsed.pinnedDock === "bottom" || parsed.pinnedDock === "float") {
+          layoutState.pinnedDock = parsed.pinnedDock;
+        }
+        if (typeof parsed.rightWidth === "number" && Number.isFinite(parsed.rightWidth)) {
+          layoutState.rightWidth = Math.round(clamp(parsed.rightWidth, 260, 860));
+        }
+        if (typeof parsed.bottomHeight === "number" && Number.isFinite(parsed.bottomHeight)) {
+          layoutState.bottomHeight = Math.round(clamp(parsed.bottomHeight, 170, 640));
+        }
+      }
+    }
+  } catch { /* ignore storage errors in restricted hosts */ }
+
+  function saveLayoutState() {
+    try {
+      doc.defaultView?.localStorage?.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layoutState));
+    } catch { /* ignore */ }
+  }
+
+  function effectiveDock() {
+    if (layoutState.pinnedDock) return layoutState.pinnedDock;
+    const width = body.clientWidth || shell.clientWidth || 1200;
+    if (width < 640) return "float";
+    if (width < 980) return "bottom";
+    return "right";
+  }
+
+  let lastNotifiedLayout = "";
+  function syncInspectorLayout() {
+    const dock = effectiveDock();
+    const open = inspector.classList.contains("is-open");
+    body.dataset.inspectorDock = dock;
+    inspector.dataset.dock = dock;
+    const bodyW = body.clientWidth || shell.clientWidth || 1200;
+    const bodyH = body.clientHeight || shell.clientHeight || 720;
+    const clampedW = Math.round(clamp(layoutState.rightWidth, 260, Math.max(280, Math.floor(bodyW * 0.68))));
+    const clampedH = Math.round(clamp(layoutState.bottomHeight, 170, Math.max(180, Math.floor(bodyH * 0.68))));
+    if (inspector.style?.setProperty) {
+      inspector.style.setProperty("--av-ins-width", `${clampedW}px`);
+      inspector.style.setProperty("--av-ins-height", `${clampedH}px`);
+    } else if (inspector.style) {
+      inspector.style["--av-ins-width"] = `${clampedW}px`;
+      inspector.style["--av-ins-height"] = `${clampedH}px`;
+    }
+    if (typeof onLayoutChange === "function") {
+      const width = open && dock === "right" ? clampedW : 0;
+      const height = open && dock === "bottom" ? clampedH : 0;
+      const sig = `${open}:${dock}:${width}:${height}`;
+      if (sig !== lastNotifiedLayout) {
+        lastNotifiedLayout = sig;
+        onLayoutChange({ inspectorOpen: open, dock, width, height });
+      }
+    }
+  }
+
+  let dragResizeCleanup = null;
+  function createInspectorResizer() {
+    const handle = h(doc, "div", {
+      class: "av-ins-resizer",
+      title: bi("拖拽调整详情面板尺寸，双击恢复默认", "Drag to resize inspector, double-click to reset"),
+      dataset: { atlasInspectorResizer: "1" },
+    });
+    handle.addEventListener("dblclick", ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (effectiveDock() === "bottom") layoutState.bottomHeight = 280;
+      else layoutState.rightWidth = 390;
+      saveLayoutState();
+      syncInspectorLayout();
+    });
+    handle.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const dock = effectiveDock();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startW = inspector.getBoundingClientRect?.().width || layoutState.rightWidth;
+      const startH = inspector.getBoundingClientRect?.().height || layoutState.bottomHeight;
+      handle.classList.add("is-dragging");
+      const onMove = moveEv => {
+        const bodyW = body.clientWidth || shell.clientWidth || 1200;
+        const bodyH = body.clientHeight || shell.clientHeight || 720;
+        if (dock === "bottom") {
+          const nextH = clamp(startH + (startY - moveEv.clientY), 170, Math.max(180, Math.floor(bodyH * 0.68)));
+          layoutState.bottomHeight = Math.round(nextH);
+        } else {
+          const nextW = clamp(startW + (startX - moveEv.clientX), 260, Math.max(280, Math.floor(bodyW * 0.68)));
+          layoutState.rightWidth = Math.round(nextW);
+        }
+        syncInspectorLayout();
+      };
+      const stop = () => {
+        handle.classList.remove("is-dragging");
+        doc.removeEventListener("pointermove", onMove);
+        doc.removeEventListener("pointerup", stop);
+        doc.removeEventListener("pointercancel", stop);
+        dragResizeCleanup = null;
+        saveLayoutState();
+      };
+      if (dragResizeCleanup) dragResizeCleanup();
+      dragResizeCleanup = stop;
+      doc.addEventListener("pointermove", onMove);
+      doc.addEventListener("pointerup", stop);
+      doc.addEventListener("pointercancel", stop);
+    });
+    return handle;
+  }
+
+  let bodyResizeObserver = null;
+  if (typeof ResizeObserver === "function") {
+    bodyResizeObserver = new ResizeObserver(() => {
+      if (!destroyed) syncInspectorLayout();
+    });
+    bodyResizeObserver.observe(body);
+  }
+  syncInspectorLayout();
 
   // Unified AI Annotate Dispatch / Copy Modal (supports 4D/3D/2D/1D dimension & single-node enrichment)
   const modalBackdrop = h(doc, "div", {
@@ -2683,7 +2823,7 @@ export function mountAtlasViewer(options) {
       const showPill = rel.primary || rel.protocol || prodRels.length <= 8;
       let pillText = "";
       if (showPill) {
-        if (rel.label) pillText = rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label;
+        if (rel.label) pillText = relationLabel(rel, true);
         else if (rel.protocol) pillText = bi("协议桥接", "Protocol bridge");
         else pillText = rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : bi(`${rel.imports} 导入`, `${rel.imports} imports`);
       }
@@ -2698,7 +2838,7 @@ export function mountAtlasViewer(options) {
         marker: rel.protocol ? "url(#arr-proto)" : "url(#arr-def)",
         litMarker: rel.protocol ? "url(#arr-proto)" : rel.change === "added" ? "url(#arr-add)" : rel.change === "modified" ? "url(#arr-mod)" : "url(#arr-lit)",
         label: pillText,
-        labelTitle: rel.label || pillText,
+        labelTitle: relationLabel(rel) || pillText,
         labelX: lblPos.x,
         labelY: lblPos.y,
         isProto: Boolean(rel.protocol),
@@ -2990,7 +3130,7 @@ export function mountAtlasViewer(options) {
       if (keepVisible) ambient3dVisible += 1;
       const geom = routeSchematicEdge(a, b, counters, { corridorTop: bizTopY - 10, corridorBottom: bizTopY + bizAreaH + 8 });
       const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.15, max: 3.6 });
-      const label = rel.label ? (rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label) : (bizRels.length <= 6 && rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : "");
+      const label = relationLabel(rel, true) || (bizRels.length <= 6 && rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : "");
       const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, label, labelObstacles, placedLabels3d);
       board.addWire({
         d: geom.d,
@@ -3000,7 +3140,7 @@ export function mountAtlasViewer(options) {
         cls: [sw.tier, rel.change === "added" ? "is-added" : rel.change === "modified" ? "is-modified" : ""].filter(Boolean).join(" "),
         strokeWidth: sw.width,
         label,
-        labelTitle: rel.label || label,
+        labelTitle: relationLabel(rel) || label,
         labelX: lblPos.x,
         labelY: lblPos.y,
         ambientHidden: !keepVisible,
@@ -3032,7 +3172,7 @@ export function mountAtlasViewer(options) {
         ly = hb.y - 18;
       }
       const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.1, max: 2.6 });
-      const lblPos = placeEdgeLabel(lx, ly, rel.label || "", labelObstacles, placedLabels3d);
+      const lblPos = placeEdgeLabel(lx, ly, relationLabel(rel), labelObstacles, placedLabels3d);
       board.addWire({
         d,
         from: rel.from,
@@ -3042,7 +3182,7 @@ export function mountAtlasViewer(options) {
         strokeWidth: sw.width,
         marker: "url(#arr-hub)",
         litMarker: "url(#arr-lit)",
-        label: rel.label || "",
+        label: relationLabel(rel),
         labelX: lblPos.x,
         labelY: lblPos.y,
         onClick: () => {
@@ -3098,7 +3238,7 @@ export function mountAtlasViewer(options) {
             testFlag ? h(doc, "span", { class: "av-search-tag", text: bi("测试", "Test") }) : null,
             rel.protocol ? h(doc, "span", { class: "av-badge-proto", text: bi("协议", "Proto") }) : null,
           ),
-          h(doc, "div", { class: "av-portal-sub", text: rel.label || (rel.protocol ? bi("跨语言协议桥接", "Cross-language protocol bridge") : bi(`${rel.calls} 调用 · ${rel.imports} 导入`, `${rel.calls} calls · ${rel.imports} imports`)) }),
+          h(doc, "div", { class: "av-portal-sub", text: relationLabel(rel) || (rel.protocol ? bi("跨语言协议桥接", "Cross-language protocol bridge") : bi(`${rel.calls} 调用 · ${rel.imports} 导入`, `${rel.calls} calls · ${rel.imports} imports`)) }),
           h(doc, "div", { class: "av-portal-foot" },
             h(doc, "span", { text: bi("外部功能板块", "External module") }),
             h(doc, "button", {
@@ -3120,7 +3260,7 @@ export function mountAtlasViewer(options) {
         // Glowing Wall Port Terminal right ON the 4D container wall!
         const wallPort = h(doc, "div", {
           class: `av-wall-port${rel.protocol ? " is-proto" : ""}`,
-          title: `${isLeft ? `${peerMod?.name || peer} → ${mod?.name || mid}` : `${mod?.name || mid} → ${peerMod?.name || peer}`}${rel.label ? `：${rel.label}` : ""}`,
+          title: `${isLeft ? `${peerMod?.name || peer} → ${mod?.name || mid}` : `${mod?.name || mid} → ${peerMod?.name || peer}`}${rel.label ? `：${relationLabel(rel)}` : ""}`,
           dataset: { atlasWallPort: `${side}:${peer}` },
           onMouseEnter: () => board.applyHighlight(portalId),
           onMouseLeave: () => board.applyHighlight(null),
@@ -4579,11 +4719,13 @@ export function mountAtlasViewer(options) {
     if (!sel || !ov()) {
       inspector.classList.remove("is-open");
       lastInspectorPannedKey = "";
+      syncInspectorLayout();
       if (wasOpen && activeBoardSyncInspector) activeBoardSyncInspector(true, false, null);
       return;
     }
     if (sel.kind === "symbol" && symbolsById.has(sel.id)) sel.data = symbolsById.get(sel.id);
     inspector.classList.add("is-open");
+    syncInspectorLayout();
     const selKey = `${boardCam.key}|${sel.kind}|${sel.id}`;
     if (activeBoardSyncInspector && (!wasOpen || selKey !== lastInspectorPannedKey)) {
       lastInspectorPannedKey = selKey;
@@ -4594,21 +4736,44 @@ export function mountAtlasViewer(options) {
     const headKicker = h(doc, "div", { class: "av-ins-kicker" });
     const headTitle = h(doc, "div", { class: "av-ins-title" });
     const insBody = h(doc, "div", { class: "av-ins-body" });
+    const currentDock = effectiveDock();
+    const dockButtons = [
+      ["right", bi("右侧", "Right"), bi("停靠右侧分栏", "Dock inspector right")],
+      ["bottom", bi("底部", "Bottom"), bi("停靠底部抽屉（窄窗推荐）", "Dock inspector bottom")],
+      ["float", bi("浮层", "Float"), bi("浮动覆盖在画布右侧", "Float inspector over canvas")],
+    ].map(([mode, label, titleText]) => h(doc, "button", {
+      type: "button",
+      class: `av-ins-dock-btn${currentDock === mode ? " is-active" : ""}`,
+      text: label,
+      title: titleText,
+      "aria-pressed": currentDock === mode ? "true" : "false",
+      dataset: { atlasInspectorDock: mode },
+      onClick: () => {
+        layoutState.pinnedDock = mode;
+        saveLayoutState();
+        syncInspectorLayout();
+        renderInspector();
+      },
+    }));
 
     inspector.append(
+      createInspectorResizer(),
       h(doc, "div", { class: "av-ins-head" },
         h(doc, "div", { class: "av-ins-title-wrap" }, headKicker, headTitle),
-        h(doc, "button", {
-          type: "button",
-          class: "av-ins-close",
-          text: "×",
-          title: bi("关闭详情面板", "Close Inspector"),
-          onClick: () => {
-            state.selected = null;
-            if (activeBoardResetHighlight) activeBoardResetHighlight();
-            renderInspector();
-          },
-        }),
+        h(doc, "div", { class: "av-ins-head-controls" },
+          h(doc, "div", { class: "av-ins-dock-group", role: "group", "aria-label": bi("详情栏布局", "Inspector layout") }, ...dockButtons),
+          h(doc, "button", {
+            type: "button",
+            class: "av-ins-close",
+            text: "×",
+            title: bi("关闭详情面板", "Close Inspector"),
+            onClick: () => {
+              state.selected = null;
+              if (activeBoardResetHighlight) activeBoardResetHighlight();
+              renderInspector();
+            },
+          }),
+        ),
       ),
       insBody,
     );
@@ -4865,7 +5030,7 @@ export function mountAtlasViewer(options) {
               h(doc, "span", { text: x.dir === "in" ? bi(`◀ 来自外部板块：${peer?.name || x.moduleId}`, `◀ From external: ${peer?.name || x.moduleId}`) : bi(`▶ 指向外部板块：${peer?.name || x.moduleId}`, `▶ To external: ${peer?.name || x.moduleId}`) }),
               h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi(`${x.calls || 0}调用·${x.imports || 0}导入`, `${x.calls || 0}c·${x.imports || 0}i`) }),
             ),
-            parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: parentRel.label }) : null,
+            parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: relationLabel(parentRel) }) : null,
             x.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: x.samples.slice(0, 2).join("  |  ") }) : null,
           ));
         }
@@ -4940,6 +5105,7 @@ export function mountAtlasViewer(options) {
 
       insBody.append(h(doc, "div", { class: "av-ins-section" },
         h(doc, "div", { class: "av-ins-sec-title", text: bi("协作语义（A 靠 B 干什么）", "Semantics (A relies on B to…)") }),
+        edge.label && edge.labelStale ? renderSourceBadge(doc, "ai", true, currentLocale) : null,
         h(doc, "div", { class: "av-rel-label", text: edge.label || bi("（尚未补充 AI 语义标注，以下为实测底层调用）", "(Not yet annotated — measured static edges shown below)") }),
         h(doc, "div", {
           style: "font-size:12px;color:var(--text-muted);",
@@ -5157,7 +5323,14 @@ export function mountAtlasViewer(options) {
   }
 
   function renderHeader() {
-    if (!payload) return;
+    if (!payload) {
+      titleEl.textContent = bi("Atlas 图谱", "Modot Atlas");
+      flowCountEl.textContent = "";
+      flowCountEl.style.display = "none";
+      scopeDot.className = "av-dot av-dot-local";
+      scopeText.textContent = bi("工作区", "Workspace");
+      return;
+    }
     titleEl.textContent = payload.projectName || bi("Atlas 图谱", "Modot Atlas");
     const impact = ov()?.impact || { scale: "local", changedFileCount: 0 };
     const changed = impact.changedFileCount || 0;
@@ -5224,6 +5397,7 @@ export function mountAtlasViewer(options) {
     if (!payload) {
       renderProgressIntoStage();
       inspector.classList.remove("is-open");
+      syncInspectorLayout();
       return;
     }
     if (state.mode === "flow") renderFlowView();
@@ -5334,6 +5508,14 @@ export function mountAtlasViewer(options) {
     if (notice) setStatus(notice);
 
     if (!payload) {
+      state.selected = null;
+      state.searchOpen = false;
+      state.scopeOpen = false;
+      state.searchQuery = "";
+      searchInput.value = "";
+      clearNode(inspector);
+      clearNode(searchList);
+      clearNode(scopePopover);
       renderAll();
       return;
     }
@@ -5540,6 +5722,8 @@ export function mountAtlasViewer(options) {
   function destroy() {
     destroyed = true;
     abortLoads();
+    if (dragResizeCleanup) { dragResizeCleanup(); dragResizeCleanup = null; }
+    if (bodyResizeObserver) { bodyResizeObserver.disconnect(); bodyResizeObserver = null; }
     if (activeBoardCleanup) { activeBoardCleanup(); activeBoardCleanup = null; }
     if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
     if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);

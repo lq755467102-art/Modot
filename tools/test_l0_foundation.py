@@ -9,6 +9,7 @@ from loop.tools import Registry
 from loop import context_manager as CM, executor_core as EC
 from loop import execution_policy as E
 from loop import task_input
+from loop.task_selection import TaskSelection
 from tools import test_context_modes as modes
 from tools.test_conversations import ConversationFixture
 
@@ -175,18 +176,36 @@ class L0WorkTests(ConversationFixture, unittest.TestCase):
                 'confirmed using original input','investigating')['issue_id']
 
     def test_explicit_continuation_after_normal_end_keeps_task_and_new_instructions(self):
-        checkpoint=dict(status='success',run_id='old',taskInput=dict(id='task',revision=1))
-        kind=task_input.classify('继续：核对新增材料，保留原数值类型要求',checkpoint)
-        self.assertEqual(kind,'amend')
-        binding=task_input.bind(checkpoint['taskInput'],kind,'new',checkpoint)
+        checkpoint=dict(status='success',run_id='old',taskInput=dict(id='task',revision=1),
+                        effectiveRequirements=dict(taskId='task',revision=1,entries=[dict(kind='goal',text='核对数值类型')]))
+        text='继续：核对新增材料，保留原数值类型要求'
+        self.assertEqual(task_input.classify(text,checkpoint),'select')
+        binding,material=TaskSelection(checkpoint).resolve('amend:1','new',text)
         self.assertEqual(binding['id'],'task')
         self.assertEqual(binding['revision'],2)
-        self.assertEqual(task_input.classify('继续',checkpoint),'resume')
+        self.assertEqual(material['entries'][-1],dict(kind='amend',text=text))
+        self.assertEqual(task_input.classify('继续',checkpoint),'select')
+        resumed,original=TaskSelection(checkpoint).resolve('resume:1','resume-run','继续')
+        self.assertEqual((resumed['id'],resumed['revision']),('task',1))
+        self.assertEqual(original['entries'],checkpoint['effectiveRequirements']['entries'])
 
     def test_explicit_new_task_and_pending_answer_still_take_precedence(self):
-        checkpoint=dict(status='needs_human',run_id='old',waitQuestion=True)
-        self.assertEqual(task_input.classify('新任务：继续阅读另一个项目',checkpoint),'new')
-        self.assertEqual(task_input.classify('12\n补充：保留注释',checkpoint),'answer_amend')
+        checkpoint=dict(status='needs_human',run_id='old',waitQuestion='使用哪个版本？',
+                        taskInput=dict(id='existing',revision=1),
+                        effectiveRequirements=dict(taskId='existing',revision=1,entries=[dict(kind='goal',text='调整版本')]))
+        topic='新任务：继续阅读另一个项目'
+        answer='12\n补充：保留注释'
+        self.assertEqual(task_input.classify(topic,checkpoint),'select')
+        self.assertEqual(task_input.classify(answer,checkpoint),'select')
+        fresh,material=TaskSelection(checkpoint).resolve('new','other',topic)
+        self.assertEqual(fresh['id'],'other')
+        self.assertEqual(material['entries'],[dict(kind='goal',text=topic)])
+        bound,effective=TaskSelection(checkpoint).resolve('answer:1','reply',answer)
+        self.assertEqual((bound['id'],bound['questionRunId']),('existing','old'))
+        self.assertEqual(effective['entries'][-1]['text'],answer)
+        self.assertEqual(effective['entries'][-1]['question'],checkpoint['waitQuestion'])
+        explicit=task_input.bind(checkpoint['taskInput'],'answer_amend','reply',checkpoint)
+        self.assertEqual((explicit['id'],explicit['revision'],explicit['questionRunId']),('existing',2,'old'))
 
     def test_error_header_and_exception_are_recorded_without_problem_jobs(self):
         self.observe('failed','failed',errors=dict(keyErrors=[dict(text='ERROR: test_x'),dict(text='AttributeError: x')]))

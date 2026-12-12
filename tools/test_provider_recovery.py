@@ -243,4 +243,66 @@ class RecoveryTests(unittest.TestCase):
         provider.reasoning_effort = ""
         self.assertNotIn("thinkingMode", model_request_parameters(provider._body(history, [])))
 
+    def test_parallel_tool_calls_sharing_zero_index_with_distinct_ids_do_not_corrupt(self):
+        # Gemini's OpenAI-compatible SSE stream emits index=0 on every parallel tool call
+        # while differentiating each call by id (and may attach extra_content thought signatures).
+        frames = [
+            {"choices": [{"delta": {"content": "我先查看上下文和代码。"}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_a", "type": "function",
+                "extra_content": {"google": {"thought_signature": "sig-a"}},
+                "function": {"name": "search_conversation_history", "arguments": "{\"kind\":"}
+            }]}}]},
+            # Follow-up chunk for call_a without id must append to call_a, not open a new slot.
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "\"dialogue\"}"}
+            }]}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_b", "type": "function",
+                "function": {"name": "read_task_requirements", "arguments": "{}"}
+            }]}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_c", "type": "function",
+                "function": {"name": "inspect_project_work", "arguments": "{}"}
+            }]}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_d", "type": "function",
+                "function": {"name": "read_project_resource", "arguments": "{\"resource_id\":\"r1\"}"}
+            }]}, "finish_reason": "stop"}]},
+        ]
+        stream = b"".join(
+            b"data: " + json.dumps(frame, ensure_ascii=False).encode("utf-8") + b"\n\n"
+            for frame in frames
+        ) + b"data: [DONE]\n\n"
+        pv, seen = self.fixture([(200, stream)])
+        reply = pv.chat_stream([Msg("user", "继续排查")], [])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(reply.text, "我先查看上下文和代码。")
+        self.assertEqual([c["id"] for c in reply.tool_calls], ["call_a", "call_b", "call_c", "call_d"])
+        self.assertEqual(
+            [c["name"] for c in reply.tool_calls],
+            ["search_conversation_history", "read_task_requirements", "inspect_project_work", "read_project_resource"],
+        )
+        self.assertEqual(reply.tool_calls[0]["args"], {"kind": "dialogue"})
+        self.assertEqual(reply.tool_calls[0]["extra_content"], {"google": {"thought_signature": "sig-a"}})
+        self.assertEqual(reply.tool_calls[3]["args"], {"resource_id": "r1"})
+        self.assertTrue(all("_bad_args" not in c for c in reply.tool_calls))
+
+    def test_same_id_repeated_across_chunks_merges_into_single_call(self):
+        from loop.provider import StreamAcc
+
+        acc = StreamAcc()
+        acc.feed({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": "{\"path\":"}}
+        ]}}]})
+        acc.feed({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "function": {"arguments": "\"a.py\"}"}}
+        ]}, "finish_reason": "tool_calls"}]})
+        reply = acc.reply()
+        self.assertEqual(len(reply.tool_calls), 1)
+        self.assertEqual(reply.tool_calls[0]["id"], "call_1")
+        self.assertEqual(reply.tool_calls[0]["name"], "read_file")
+        self.assertEqual(reply.tool_calls[0]["args"], {"path": "a.py"})
+
+
 if __name__=='__main__': unittest.main()

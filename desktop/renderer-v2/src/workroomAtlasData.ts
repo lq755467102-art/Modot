@@ -4,7 +4,16 @@ import type { AtlasSharedProject, EventRow, EvidenceAction, NativeAtlasBaseline,
 import type { AtlasAnnotationTarget } from "../../../atlas-ui/viewer.js";
 
 export type AtlasOwner = { conversationId: string; resourceId: string; scopeRevision: string };
-export type AtlasOpenTarget = AtlasOwner & { path?: string };
+export type AtlasOpenTarget = {
+  conversationId?: string;
+  projectId?: string;
+  resourceId: string;
+  originResourceId?: string;
+  scopeRevision?: string;
+  checkoutPath?: string;
+  checkout?: "local" | "worktree";
+  path?: string;
+};
 export type AtlasFocusRequest = AtlasOpenTarget & { serial: number };
 export type AtlasActivity = {
   owner: string;
@@ -73,6 +82,7 @@ export function pinAtlasBaseline(owner: AtlasOwner, title?: string) {
 }
 
 export const ATLAS_SIDECAR_CHANGED_EVENT = "modot-atlas-sidecar-changed";
+export const ATLAS_WORKROOM_SAVED_EVENT = "modot-atlas-workroom-saved";
 
 export function readAtlasSidecarActivity() {
   return api<NativeAtlasSidecarActivity>("/api/v2/atlas/sidecar/activity");
@@ -113,7 +123,29 @@ export async function readAtlasPages<T>(partPath: (query: Record<string, string>
 
 export const sharedAtlasPath = "/api/v2/atlas/shared-projects";
 
-export function readSharedAtlasPage<T>(project: AtlasSharedProject, section: "overview" | "symbols", signal: AbortSignal) {
+// 最近预览过的共享图谱总览短期驻留内存（按 id+revision 精确绑定），反复切换共享项目可 0ms 秒开。
+const _sharedOverviewCache = new Map<string, unknown>();
+const _MAX_SHARED_OVERVIEW_CACHE = 4;
+
+export async function readSharedAtlasPage<T>(project: AtlasSharedProject, section: "overview" | "symbols", signal: AbortSignal): Promise<T> {
+  if (section === "overview") {
+    const cacheKey = `${project.id}:${project.revision}`;
+    const hit = _sharedOverviewCache.get(cacheKey);
+    if (hit !== undefined) {
+      _sharedOverviewCache.delete(cacheKey);
+      _sharedOverviewCache.set(cacheKey, hit);
+      return hit as T;
+    }
+    const loaded = await readAtlasPages<T>(cursor => sharedAtlasPath + "/" + project.id + "?" +
+      new URLSearchParams({ section, revision: project.revision, ...cursor }), signal);
+    _sharedOverviewCache.set(cacheKey, loaded);
+    while (_sharedOverviewCache.size > _MAX_SHARED_OVERVIEW_CACHE) {
+      const oldest = _sharedOverviewCache.keys().next().value;
+      if (oldest === undefined) break;
+      _sharedOverviewCache.delete(oldest);
+    }
+    return loaded;
+  }
   return readAtlasPages<T>(cursor => sharedAtlasPath + "/" + project.id + "?" +
     new URLSearchParams({ section, revision: project.revision, ...cursor }), signal);
 }

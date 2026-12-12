@@ -263,7 +263,7 @@ def automatic_result(ident, proof, target, sv):
     if fact["evidenceRevision"] != proof["evidenceRevision"]:
         raise W.Problem("evidence_changed", "检查动作的原始记录已变化", 409)
     meta = fact.get("output") or {}
-    if meta.get("state") != "retained" or meta.get("bytes", 0) > 65536:
+    if meta.get("state") != "retained":
         return "unknown"
     page = evidence.output(ident, fact["id"], 0, sv)
     if page["evidenceRevision"] != proof["evidenceRevision"]:

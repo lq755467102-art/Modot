@@ -115,6 +115,45 @@ def _recorded_user_quotes(session, quotes):
     return quotes.keys() - pending
 
 
+def _extract_quote_candidate(line):
+    stripped = line.rstrip('\r\n')
+    bullet = re.fullmatch(r' {0,3}[-*]\s+(.+?)\s*', stripped)
+    if not bullet:
+        return None
+    raw = bullet[1].strip()
+    if raw.startswith('"') and raw.endswith('"'):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, str) else None
+        except ValueError:
+            pass
+    # Accept Chinese/single/backtick quote wrappers as well as plain verbatim excerpts,
+    # still strictly verified against the actual recorded user text below.
+    for left, right in (('“', '”'), ('「', '」'), ('『', '』'), ("'", "'"), ('`', '`')):
+        if raw.startswith(left) and raw.endswith(right) and len(raw) > len(left) + len(right):
+            raw = raw[len(left):-len(right)].strip()
+            break
+    return raw if raw and raw != '(none)' else None
+
+
+def _host_fallback_user_excerpts(session, original):
+    """Deterministically anchor real user excerpts when the summarizer paraphrased."""
+    picked = []
+    indices = [0] + ([len(original) - 1] if len(original) > 1 else [])
+    for idx in indices:
+        text = original[idx].strip()
+        if not text:
+            continue
+        snippet = text[:240].strip() if len(text) > 240 else text
+        if snippet and snippet not in picked:
+            picked.append(snippet)
+    if not picked:
+        return []
+    matches = {snippet: (idx, 0) for idx, snippet in enumerate(picked)}
+    verified = _recorded_user_quotes(session, matches)
+    return sorted(verified, key=matches.get)
+
+
 def _ground_summary(text, session, source, cutoff):
     work, lines = _separate_sections(text, {
         _LEGACY_INTENT_HEADING.casefold(), H.HEADINGS[0].casefold(), _VERIFIED_USER_HEADING.casefold(),
@@ -122,21 +161,18 @@ def _ground_summary(text, session, source, cutoff):
     original = list(_historical_user_text(source, cutoff))
     matches = {}
     for line in lines:
-        bullet = re.fullmatch(r' {0,3}[-*]\s+(".*")\s*', line.rstrip('\r\n'))
-        if not bullet:
+        quote = _extract_quote_candidate(line)
+        if not quote or not quote.strip() or quote in matches:
             continue
-        try:
-            quote = json.loads(bullet[1])
-        except ValueError:
-            continue
-        if quote.strip() and quote not in matches:
-            for index, message in enumerate(original):
-                offset = message.find(quote)
-                if offset >= 0:
-                    matches[quote] = (index, offset)
-                    break
-    verified_quotes = _recorded_user_quotes(session, matches)
-    quotes = ['- ' + json.dumps(quote, ensure_ascii=False) for quote in sorted(verified_quotes, key=matches.get)]
+        for index, message in enumerate(original):
+            offset = message.find(quote)
+            if offset >= 0:
+                matches[quote] = (index, offset)
+                break
+    verified_quotes = sorted(_recorded_user_quotes(session, matches), key=matches.get)
+    if not verified_quotes and original:
+        verified_quotes = _host_fallback_user_excerpts(session, original)
+    quotes = ['- ' + json.dumps(quote, ensure_ascii=False) for quote in verified_quotes]
     if not work and not quotes:
         return ''
     verified = '\n'.join(['## ' + _VERIFIED_USER_HEADING,
@@ -186,11 +222,60 @@ def _scopes(session):
         live = projects.scope(Path(session.dir).name)
     except W.Problem:
         return None, None, None
-    grants = sorted((r['id'],r.get('path'),r.get('permission'),r.get('write'),r.get('execute'))
-                    for r in live['resources'])
+    # 仅按可读资料（id, path）定界，避免用户把权限从 ask 升到 full（仅放宽 write/execute）时作废工作摘要与压缩检查点。
+    grants = sorted((r['id'], r.get('path'))
+                    for r in live['resources'] if r.get('permission') == 'read')
     captured = getattr(session,'context_scope',{}) or {}
     history = fingerprint([Path(session.dir).name, live.get('projectId'), grants, captured.get('plugins',[])])
     return fingerprint([getattr(session,'task_input',{}).get('id'), grants]), history, grants
+
+
+def _legacy_scopes(session):
+    """兼容 1.0.0 旧版摘要/检查点：按原 (id, path, permission, write, execute) 五元组计算范围指纹。"""
+    from . import projects, workbench as W
+    try:
+        live = projects.scope(Path(session.dir).name)
+    except W.Problem:
+        return None, None, None
+    grants = sorted((r['id'], r.get('path'), r.get('permission'), bool(r.get('write')), bool(r.get('execute')))
+                    for r in live['resources'])
+    captured = getattr(session, 'context_scope', {}) or {}
+    history = fingerprint([Path(session.dir).name, live.get('projectId'), grants, captured.get('plugins', [])])
+    return fingerprint([getattr(session, 'task_input', {}).get('id'), grants]), history, grants
+
+
+def _legacy_record_compatible(session, row, live_read_grants, *, for_history=False):
+    """核验 1.0.0 升级后但已扩权（如 write/execute 放开）的旧摘要：须从不可变检查点核实可读资料集合未缩小。"""
+    record = committed_record(session, row.get('checkpointId'))
+    if record.get('role') != 'executor' or record.get('workSummary') != row:
+        return False
+    old_scope = record.get('resourceScope') or {}
+    old_resources = old_scope.get('resources')
+    if not isinstance(old_resources, list):
+        return False
+    old_legacy_grants = sorted(
+        (r['id'], r.get('path'), r.get('permission'), bool(r.get('write')), bool(r.get('execute')))
+        for r in old_resources if isinstance(r, dict) and 'id' in r
+    )
+    old_read_grants = sorted(
+        (r['id'], r.get('path'))
+        for r in old_resources if isinstance(r, dict) and 'id' in r and r.get('permission') == 'read'
+    )
+    if old_read_grants != live_read_grants:
+        return False
+    current = getattr(session, 'context_scope', {}) or {}
+    if for_history:
+        if (old_scope.get('projectId') != current.get('projectId')
+                or old_scope.get('plugins', []) != current.get('plugins', [])):
+            return False
+        if 'historyScope' in row:
+            expected_hist = fingerprint([
+                Path(session.dir).name, old_scope.get('projectId'), old_legacy_grants, old_scope.get('plugins', []),
+            ])
+            return row['historyScope'] == expected_hist
+        return fingerprint([record.get('runId'), old_legacy_grants]) == row.get('scope')
+    task_id = getattr(session, 'task_input', {}).get('id')
+    return fingerprint([task_id, old_legacy_grants]) == row.get('scope')
 
 
 def scope_key(session):
@@ -205,7 +290,18 @@ def _state(session):
     """Only a committed, role-local view belonging to the live task can apply."""
     try:
         row = json.loads(read_text(summary_path(session)))
-        if row.get('scope') is not None and row['scope'] == scope_key(session):
+        saved = row.get('scope')
+        if saved is None:
+            return {}
+        new_scope, _, read_grants = _scopes(session)
+        if new_scope is None:
+            return {}
+        if saved == new_scope:
+            return row
+        legacy_scope, _, _ = _legacy_scopes(session)
+        if legacy_scope is not None and saved == legacy_scope:
+            return row
+        if _legacy_record_compatible(session, row, read_grants, for_history=False):
             return row
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -234,7 +330,12 @@ def _same_history_scope(session, row, history_scope, grants):
     if row.get('summaryFormat') != H.FORMAT or not row.get('archive') or history_scope is None:
         return False
     if 'historyScope' in row:
-        return row['historyScope'] == history_scope
+        if row['historyScope'] == history_scope:
+            return True
+        _, legacy_history, _ = _legacy_scopes(session)
+        if legacy_history is not None and row['historyScope'] == legacy_history:
+            return True
+        return _legacy_record_compatible(session, row, grants, for_history=True)
     # Previously committed checkpoints bind resources to the original task ID.
     key = (fingerprint(row),history_scope)
     if getattr(session,'_verified_history_scope',None) == key:
@@ -243,11 +344,19 @@ def _same_history_scope(session, row, history_scope, grants):
     old = record.get('resourceScope',{})
     current = getattr(session,'context_scope',{}) or {}
     if (record.get('role') != 'executor' or record.get('workSummary') != row
-            or old.get('projectId') != current.get('projectId') or old.get('plugins',[]) != current.get('plugins',[])
-            or fingerprint([record.get('runId'),grants]) != row.get('scope')):
+            or old.get('projectId') != current.get('projectId') or old.get('plugins',[]) != current.get('plugins',[])):
         return False
-    session._verified_history_scope = key
-    return True
+    if fingerprint([record.get('runId'), grants]) == row.get('scope'):
+        session._verified_history_scope = key
+        return True
+    _, _, legacy_grants = _legacy_scopes(session)
+    if legacy_grants is not None and fingerprint([record.get('runId'), legacy_grants]) == row.get('scope'):
+        session._verified_history_scope = key
+        return True
+    if _legacy_record_compatible(session, row, grants, for_history=True):
+        session._verified_history_scope = key
+        return True
+    return False
 
 
 def checkpoint(session, source):
@@ -371,7 +480,26 @@ def project(session, role, body, *, work_summary=None):
         return (('contextView',fragment.name),('runtimeUpdate',message['content'].split('\n',2)[2]))
     surface.insert(insert, [(fragment.name, message, annotations(fragment,message))
         for fragment,message in zip(stable,rendered)])
-    if exchange := getattr(session, 'previous_public_exchange', None):
+    if dialogue := getattr(session, 'recent_public_dialogue', None):
+        from . import projects, task_input, workbench
+        try:
+            live = projects.history_read_resources(session.dir.name)
+            live_bindings = projects.read_bindings(live.values())
+            rendered_dialogue = task_input.render_recent_dialogue(dialogue, live_bindings)
+        except (OSError, ValueError, workbench.Problem):
+            rendered_dialogue = None
+        if rendered_dialogue:
+            name = 'recent-public-dialogue'
+            text = ('[model-context:' + name + ']\n'
+                    '同一会话的近期公开对话（已剥离旧工具原始输出），仅供理解上下文延续与指代。'
+                    '请以最新一条用户消息为当前唯一主任务：若最新消息延续前文，直接承接；'
+                    '若与前文话题无关，直接忽略前文作答。历史陈述不代表当前事实或授权。\n'
+                    + rendered_dialogue)
+            before_user = next((i for i, row in enumerate(surface.rows) if row[0].get('role') == 'user'),
+                               len(surface.rows))
+            surface.insert(before_user, [(name, dict(role='user', content=text),
+                                          (('contextView', name), ('dialogue', text)))])
+    elif exchange := getattr(session, 'previous_public_exchange', None):
         from . import projects, workbench
         text, previous = exchange
         try:

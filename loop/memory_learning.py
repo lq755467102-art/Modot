@@ -2,6 +2,7 @@
 
 # 主要引用方包括 `tools.py` 和 `projects.py`。
 
+import re
 import time
 from . import memory_service as M, workbench as W
 from .memory_tree import digest, error, text
@@ -10,7 +11,9 @@ POLICY = dict(version=2, closeMargin=5, independentOccurrences=2)
 
 
 # 升格依据限定在当前节点版本的合格佐证；实际采用、反例与单纯带入分别处理。
-def eligible(node, target_scope=None):
+# 若 `user_requested=True`（用户在对话中明确要求保存项目规则或长期习惯），放开自动学习的前置检查/复发门槛，
+# 仍走人工采纳确认，不再把对话驱动的记忆提案锁死。
+def eligible(node, target_scope=None, *, user_requested=False):
     evidence = [
         e
         for e in node.get("evidence", [])
@@ -22,32 +25,36 @@ def eligible(node, target_scope=None):
     independent = {(e.get('conversationId'), e.get('logicalTaskId')) for e in uses}
     projects = {e.get('projectId') for e in uses if e.get('projectId')}
     reasons = []
-    if node['tree'] != 'facts' and not (node.get('scope') == 'project' and target_scope == 'habit'):
-        reasons.append('仅会话采集或项目条目可升格')
     if node["state"] != "active":
         reasons.append("节点已关闭或退役")
-    if target_scope == 'project' and len(independent) < POLICY['independentOccurrences']:
-        reasons.append('缺少两个独立任务的实际使用依据；同任务的带入/检查/重试不算复发')
-    if target_scope == 'habit' and len(projects) < 2:
-        reasons.append('缺少第二项目中独立适用的实际使用与检查依据')
-    if target_scope == 'habit' and node.get('branches'):
-        reasons.append('原条目仍限定分支，未自动扩大为跨项目习惯；需用户先核对适用范围')
-    if (target_scope == 'habit' or node.get('entryType') == 'rule') and not any(
-            e['kind'] == 'challenge' and e.get('outcome') == 'not_found' for e in evidence):
-        reasons.append('尚未记录具体反例尝试；没有反例记录不等于已经审查')
-    if not any(e["kind"] == "human-confirmed" for e in evidence):
-        reasons.append("泛化适用性尚未得到用户确认")
     if any(
         e["kind"] == "counterexample" and not e.get("resolvedAt")
         for e in node.get("evidence", [])
     ):
         reasons.append("存在未解决反例")
+    if not user_requested:
+        if node['tree'] != 'facts' and not (node.get('scope') == 'project' and target_scope == 'habit'):
+            reasons.append('仅会话采集或项目条目可升格')
+        if target_scope == 'project' and len(independent) < POLICY['independentOccurrences']:
+            reasons.append('缺少两个独立任务的实际使用依据；同任务的带入/检查/重试不算复发')
+        if target_scope == 'habit' and len(projects) < 2:
+            reasons.append('缺少第二项目中独立适用的实际使用与检查依据')
+        if target_scope == 'habit' and node.get('branches'):
+            reasons.append('原条目仍限定分支，未自动扩大为跨项目习惯；需用户先核对适用范围')
+        if (target_scope == 'habit' or node.get('entryType') == 'rule') and not any(
+                e['kind'] == 'challenge' and e.get('outcome') == 'not_found' for e in evidence):
+            reasons.append('尚未记录具体反例尝试；没有反例记录不等于已经审查')
+        if not any(e["kind"] == "human-confirmed" for e in evidence):
+            reasons.append("泛化适用性尚未得到用户确认")
     return dict(
         eligible=not reasons,
         reasons=reasons,
         policy=POLICY,
         scope=target_scope,
-        notice="资格仅用于候选筛选，不等于自动批准；带入不证明采用，检查不证明与记忆的语义关联或任务验收。人工确认与反例仍须核对。",
+        userRequested=bool(user_requested),
+        notice=("用户明确要求提出升格候选，仍须人工点击采纳后生效。"
+                if user_requested else
+                "资格仅用于候选筛选，不等于自动批准；带入不证明采用，检查不证明与记忆的语义关联或任务验收。人工确认与反例仍须核对。"),
     )
 
 
@@ -355,7 +362,7 @@ def _adopt_from_row(proposal, row, t, pid):
         not node
         or not M.permitted(node, t, pid)
         or node["version"] != source["factVersion"]
-        or not qualification(node, source['targetScope'])["eligible"]
+        or not qualification(node, source['targetScope'], user_requested=bool(source.get('userRequested')))["eligible"]
         or evidence_version(node) != source["evidenceVersion"]
     ):
         error("候选依据已变化，请重新评估", "memory_stale", 409)
@@ -373,6 +380,8 @@ def _adopt_from_row(proposal, row, t, pid):
                 for e in node['evidence'] if e.get('factVersion') == node['version'] and e['kind'] != 'injected'],
             created=time.time(), updated=time.time()))
     else:
+        if node.get('scope') == 'project':
+            error("该条记忆已经位于当前项目作用域，无需重复升格", "memory_stale", 409)
         destination = M.target(ident, scope='project')[0]
         dest_row = destination.load()
         key = 'derived:' + node['id']
@@ -406,7 +415,7 @@ def evidence_version(node):
     return digest([e for e in node.get('evidence', []) if e['kind'] != 'injected'])
 
 
-def qualification(node, scope):
+def qualification(node, scope, *, user_requested=False):
     """Recheck operation/source grants at submission and human adoption."""
     from copy import deepcopy
     fresh = deepcopy(node)
@@ -422,7 +431,7 @@ def qualification(node, scope):
                 continue
         current.append(e)
     fresh['evidence'] = current
-    return eligible(fresh, target_scope=scope)
+    return eligible(fresh, target_scope=scope, user_requested=user_requested)
 
 
 # 从持久待回应状态核对原候选与决定上下文。
@@ -459,6 +468,98 @@ def pending_guard(ident):
     return None
 
 
+def _strip_choice_wrapper(raw):
+    value = str(raw or "").strip().strip("。.,!！?？;；")
+    for left, right in (("「", "」"), ("“", "”"), ('"', '"'), ("'", "'"), ("《", "》")):
+        if value.startswith(left) and value.endswith(right) and len(value) > len(left) + len(right):
+            value = value[len(left):-len(right)].strip()
+    return value
+
+
+_CONFLICT_NEGATION = re.compile(
+    r"(?:不想|不要|不用|别用|不选|没(?:有)?选(?:择|用)?|不使用|不用这个|拒绝|放弃|不是|并非|排除|避免"
+    r"|没决定|还没决定|未决定|不确定|暂不|先不|先别|再想想|再看看|待定|都不|全不|算了"
+    r"|\b(?:don'?t|do\s+not|didn'?t\s+(?:choose|pick|select)|not\s+(?:sure|decided|using|use|choosing)|avoid|reject|neither|none|undecided|later|skip)\b)",
+    re.I,
+)
+_CONFLICT_TAIL_REJECTION = re.compile(
+    r"(?:没决定|还没决定|未决定|不确定|暂不(?:选|用|确认)|先不(?:选|用)|先别(?:选|用)|再想想|再看看|待定|不选(?:这个|它|那个)|不要(?:这个|它|那个)|不用(?:这个|它|那个)|算了)",
+    re.I,
+)
+_CONFLICT_QUESTION = re.compile(
+    r"(?:^(?:为什么|为啥|为何|是不是|是否|能否|能不能|可以吗|好不好|哪个|哪一个|怎么|咋)"
+    r"|^(?:what|why|should|which|is\s+it|can\s+you|could\s+you)\b"
+    r"|(?:吗|呢)\s*[。!！?？]*$"
+    r"|(?:能|可以|能否|可否).{0,16}(?:解释|说明|说说|讲讲|吗|呢))",
+    re.I,
+)
+
+
+def _match_conflict_choice(nodes, answer):
+    """Match exact title, punctuation-tolerant title, unambiguous ordinal, or affirmative title substring."""
+    raw = str(answer or "").strip()
+    if not raw or not nodes:
+        return []
+    # B7：先拦问句（含末尾问号、中文“为什么/怎么/吗/呢”等），避免去标点后把“使用 pnpm？”误当成精确确认。
+    if raw.endswith(("?", "？")) or _CONFLICT_QUESTION.search(raw):
+        return []
+    # 1. Exact or punctuation/quote-trimmed title match
+    cleaned = _strip_choice_wrapper(raw)
+    exact = [n["id"] for n in nodes if n["title"].strip() == raw or _strip_choice_wrapper(n["title"]) == cleaned]
+    if exact:
+        return exact
+    # 将首分句与后续附加指令拆开：允许“我选第一个，先不要跑测试。”中后续运行限制含“不要”，
+    # 但首分句本身含否定/犹豫，或后续分句反悔/未决定时，一律拒收。
+    parts = [p.strip() for p in re.split(r"[,，;；。]", cleaned, maxsplit=1)]
+    head_clause = parts[0] if parts else cleaned
+    tail_clause = parts[1] if len(parts) > 1 else ""
+    if _CONFLICT_NEGATION.search(head_clause) or _CONFLICT_TAIL_REJECTION.search(tail_clause):
+        return []
+    # 2. Explicit ordinal/index choice:
+    #    - 裸序号（如 "1"、"第一个"、"选项A"、"前者"）须占满整句或紧接对应选项标题；
+    #    - 带明确选择动词（如 "我选第一个，先不要跑测试"、"选1，顺便跑测试"、"用后者，继续"）允许附带后续说明。
+    idx = None
+    m_verb_num = re.match(
+        r"^(?:我\s*)?(?:选(?:择|用)?|用|按|采纳)\s*(?:第\s*)?(?:选项|方案)?\s*([1-9]|[一二三四五]|[a-eA-E])(?:\s*[个项条])?(?:\s*[,，。.\s:：]|$)",
+        cleaned,
+    )
+    m_bare_num = re.match(
+        r"^(?:第\s*)?(?:选项|方案)?\s*([1-9]|[一二三四五]|[a-eA-E])(?:\s*[个项条])?(?:\s*[.、)）:：]\s*(.*))?$",
+        cleaned,
+    )
+    if m_verb_num:
+        token = m_verb_num.group(1).lower()
+        mapping = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+        num = mapping.get(token) or (int(token) if token.isdigit() else None)
+        if num and 1 <= num <= len(nodes):
+            idx = num - 1
+    elif m_bare_num:
+        token = m_bare_num.group(1).lower()
+        rest = (m_bare_num.group(2) or "").strip()
+        mapping = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+        num = mapping.get(token) or (int(token) if token.isdigit() else None)
+        if num and 1 <= num <= len(nodes):
+            target_title = _strip_choice_wrapper(nodes[num - 1]["title"])
+            if not rest or _strip_choice_wrapper(rest) == target_title or (len(target_title) >= 2 and target_title in rest):
+                idx = num - 1
+    elif re.match(r"^(?:我\s*)?(?:选(?:择|用)?|用|按|采纳)?\s*(?:前者|前面那个|前一个)(?:\s*[,，。.\s]|$)", cleaned):
+        idx = 0
+    elif len(nodes) >= 2 and re.match(
+        r"^(?:我\s*)?(?:选(?:择|用)?|用|按|采纳)?\s*(?:后者|后面那个|后一个)(?:\s*[,，。.\s]|$)", cleaned
+    ):
+        idx = 1
+    if idx is not None:
+        return [nodes[idx]["id"]]
+    # 3. Unambiguous single title contained in affirmative natural reply (e.g. "使用 pnpm 管理依赖，顺便跑测试")
+    # 整句（不仅首句）若含否定/犹豫词则不走宽松标题子串命中，防止把否定句误判成确认。
+    if _CONFLICT_NEGATION.search(raw):
+        return []
+    contained = [n["id"] for n in nodes if len(n["title"].strip()) >= 2 and n["title"].strip() in raw]
+    if len(contained) == 1:
+        return contained
+    return []
+
+
 # 把人工答复关联到原待回应记录后再允许后续动作。
 def answer_pending(ident, answer, *, conflict_id=None):
     from .memory_providers import default_active
@@ -477,8 +578,8 @@ def answer_pending(ident, answer, *, conflict_id=None):
             choices = available_choices(ident)
         if not current_conflict(conflict, choices):
             continue
-        matches.extend((conflict["id"], node["id"]) for node in conflict["nodes"]
-                       if node["title"] == answer.strip())
+        for node_id in _match_conflict_choice(conflict["nodes"], answer):
+            matches.append((conflict["id"], node_id))
     if len(matches) == 1:
         conflict, selected = matches[0]
         mutate(ident, store, row["revision"], "human",
@@ -486,7 +587,7 @@ def answer_pending(ident, answer, *, conflict_id=None):
 
 
 # 候选携带当前记忆库 revision 和源节点版本。
-# 仅按会话到项目、项目到习惯逐级升格；已采纳的同一源版本直接返回原采纳记录。
+# 仅按会话到项目、项目到习惯逐级升格（若用户对话明确要求 `userRequested=True`，允许直接发起项目或习惯候选并仍由人工采纳）。
 def propose(ident, store, expected, actor, body):
     row = store.load()
     if row["revision"] != expected:
@@ -498,14 +599,19 @@ def propose(ident, store, expected, actor, body):
         error("习惯候选由父会话复核事实证据", "memory_denied", 403)
     if not pid or not node or not M.permitted(node, thread, pid):
         error("候选需要可读的工作区事实", "memory_denied", 403)
+    user_requested = bool(body.get("userRequested"))
     target_scope = body.get('targetScope') or ('project' if node.get('scope') == 'session' else 'habit')
-    if target_scope not in {'project', 'habit'} or (target_scope == 'project') != (node.get('scope') == 'session'):
+    if target_scope not in {'project', 'habit'}:
+        error('升格目标仅支持 project 或 habit')
+    if node.get('scope') == target_scope:
+        error('该条记忆已经位于项目记忆作用域，无需重复升格到同一项目；如需跨项目复用请升格为 habit')
+    if not user_requested and (target_scope == 'project') != (node.get('scope') == 'session'):
         error('升格按会话到项目、项目到习惯进行')
     adopted = node.get('adoptions', {}).get(target_scope)
     if adopted and adopted['sourceVersion'] == node['version']:
         return dict(id=node['id'], promoted=True, adoption=adopted, revision=row['revision'],
             notice='此版本已经采纳；原来源、权重和采用记录保留')
-    qualified = qualification(node, target_scope)
+    qualified = qualification(node, target_scope, user_requested=user_requested)
     if not qualified["eligible"]:
         return dict(
             id=node["id"],
@@ -524,6 +630,7 @@ def propose(ident, store, expected, actor, body):
         evidenceVersion=evidence_version(node),
         targetScope=target_scope,
         resourceIds=list(thread.get("resourceIds", [])),
+        **({"userRequested": True} if user_requested else {}),
     )
     proposal = P.enqueue_memory(
         W.home(),

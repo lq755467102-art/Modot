@@ -294,6 +294,7 @@
     "loop/subtask_status.py",
     "loop/subtasks.py",
     "loop/task_input.py",
+    "loop/task_selection.py",
     "loop/test_workroom.py",
     "loop/testing_vsix.py",
     "loop/tool_markup.py",

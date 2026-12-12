@@ -17,6 +17,7 @@ from .engine import ATLAS_GRAPH_VERSION, cache_directory
 
 
 _PACKAGE = "shared-graph-v1.jsonl"
+_OVERVIEW_PACKAGE = "shared-overview-v1.json"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UNSPECIFIED = object()
 
@@ -158,6 +159,76 @@ class SharedProjects:
         except (OSError, ValueError):
             return None
 
+    @staticmethod
+    def _write_overview_locked(directory: Path, entry: dict, payload: dict) -> None:
+        """原子写出仅含 overview 的快读侧文件（不含大体积 symbols），与主包共享同一 revision。"""
+        overview_path = directory / _OVERVIEW_PACKAGE
+        try:
+            info = overview_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if is_link(info):
+                return
+        light_graph = {
+            "version": payload["version"],
+            "scope": payload.get("scope") or {},
+            "overview": payload["overview"],
+        }
+        for field in ("hasGit", "gitChangeCount"):
+            if field in payload:
+                light_graph[field] = payload[field]
+        light_doc = _encode({"project": {k: entry[k] for k in ("id", "path", "name", "branch", "host", "updatedAt", "revision")}, "graph": light_graph})
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8", delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(light_doc)
+            temporary.replace(overview_path)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _read_overview_path(self, path: Path, project_id: str) -> dict | None:
+        """优先读取轻量 shared-overview-v1.json（跳过 20MB 级符号解析）；缺失或版本落后时回退主包并顺手补建。"""
+        try:
+            with path.open(encoding="utf-8") as handle:
+                header = handle.readline()
+            entry = _project_entry(header, project_id)
+            if entry is None:
+                return None
+            overview_path = path.parent / _OVERVIEW_PACKAGE
+            try:
+                info = overview_path.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None and not is_link(info):
+                try:
+                    cached = json.loads(overview_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(cached, dict)
+                        and isinstance(cached.get("project"), dict)
+                        and cached["project"].get("revision") == entry["revision"]
+                        and isinstance(cached.get("graph"), dict)
+                        and cached["graph"].get("version") == ATLAS_GRAPH_VERSION
+                        and isinstance(cached["graph"].get("overview"), dict)
+                    ):
+                        return {"project": entry, "graph": cached["graph"]}
+                except (OSError, ValueError):
+                    pass
+            # 旧版主包还没有侧文件时回退读一次全包，并在返回前顺手生成侧文件让后续秒开。
+            full = self._read_path(path, project_id, with_graph=True)
+            if not full:
+                return None
+            graph = full["graph"]
+            self._write_overview_locked(path.parent, full["project"], graph)
+            light = {k: v for k, v in graph.items() if k != "symbols"}
+            return {"project": full["project"], "graph": light}
+        except (OSError, ValueError):
+            return None
+
     def list_projects(self) -> list[dict]:
         entries = (
             self.metadata(path.parent.name)
@@ -182,6 +253,10 @@ class SharedProjects:
                     path.unlink()
                 except OSError:
                     continue
+                try:
+                    (path.parent / _OVERVIEW_PACKAGE).unlink(missing_ok=True)
+                except OSError:
+                    pass
                 removed += 1
         return {"removed": removed, "remaining": len(self.list_projects())}
 
@@ -190,6 +265,14 @@ class SharedProjects:
 
     def read(self, project_id: str) -> dict | None:
         return self._load(project_id, with_graph=True)
+
+    def read_overview(self, project_id: str) -> dict | None:
+        """只读图谱总览部分（不加载 symbols），用于共享项目列表点击与热启动秒开。"""
+        path = self._path(project_id)
+        if path is None:
+            return None
+        with read_lock(path.parent / "shared-graph.lock"):
+            return self._read_overview_path(path, project_id)
 
     def publish(
         self, root, graph: dict, *, host: str, branch: str = "", annotation_signature=_UNSPECIFIED,
@@ -228,6 +311,8 @@ class SharedProjects:
                     return None
             if self._path(project_id) is not None:
                 if (current := self._read_path(path, project_id)) and current["revision"] == revision:
+                    if not (directory / _OVERVIEW_PACKAGE).exists():
+                        self._write_overview_locked(directory, current, payload)
                     return current
             elif path.exists() or path.is_symlink():
                 raise BoundaryError("The shared Atlas graph cannot be a linked file.")
@@ -246,6 +331,7 @@ class SharedProjects:
                     temporary = Path(handle.name)
                     handle.write(_encode(entry) + "\n" + content + "\n")
                 temporary.replace(path)
+                self._write_overview_locked(directory, entry, payload)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)

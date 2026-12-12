@@ -188,3 +188,35 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
         self.assertEqual(observed, [(session, 'project-writeback'), (session, 'executor')])
         self.assertEqual([c.args[1] for c in budget.call_args_list], ['executor', 'executor'])
         self.assertEqual([c.args[1] for c in memory.call_args_list], ['project-writeback', 'executor'])
+
+    def test_unchanged_rows_and_length_truncated_closing_reply_do_not_destroy_answer(self):
+        from loop import project_delivery
+        unchanged = [dict(resourceId='r1', state='unchanged', paths=['a.py'])]
+        received = []
+        class ReconcileProvider:
+            def chat(self, messages, tools, should_stop=None):
+                received.append(messages)
+                return Reply(text='排查分析：a.py 实际未产生差异，保持原状。')
+        # B6：unchanged 不作为 held（保留原草稿用于核对），但必须走收尾核对，避免未经核实的草稿误报已写回。
+        text, sent = project_delivery.close_answer(
+            ReconcileProvider(), '排查问题', '已把 calc.py 修成相加，并写回项目目录。', unchanged, '[project-writeback]\n{"state":"unchanged"}',
+            can_request=True, stop=lambda: False, review=None, record=lambda *a, **k: None, turn=1,
+        )
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(received), 1)
+        self.assertIn('保持原状', text)
+        self.assertNotIn('已把 calc.py 修成相加', text)
+        # 无法请求模型时只吐客观回执，绝不直接放行未经核实的草稿。
+        fallback_text, fallback_sent = project_delivery.close_answer(
+            ReconcileProvider(), '排查问题', '已把 calc.py 修成相加，并写回项目目录。', unchanged, '[project-writeback]\n{"state":"unchanged"}',
+            can_request=False, stop=lambda: False, review=None, record=lambda *a, **k: None, turn=1,
+        )
+        self.assertEqual(fallback_sent, 0)
+        self.assertNotIn('已把 calc.py 修成相加', fallback_text)
+
+        published = [dict(resourceId='r1', state='published', paths=['a.py'], revision='stage:1')]
+        truncated = project_delivery.answer_text(
+            published, Reply(text='这是很长的修复总结正文', finish_reason='length'), advice=None
+        )
+        self.assertIn('这是很长的修复总结正文', truncated)
+        self.assertIn('已写回', truncated)

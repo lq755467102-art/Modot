@@ -34,13 +34,45 @@ def normalize(items):
     return result
 
 
+def _unfenced_start_indices(text):
+    """Return character offsets of START markers that lie outside Markdown fenced code blocks."""
+    indices = []
+    fence = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", stripped)
+        if marker:
+            token, rest = marker.groups()
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence) and not rest.strip():
+                fence = None
+        elif fence is None:
+            pos = line.find(START)
+            while pos >= 0:
+                indices.append(offset + pos)
+                pos = line.find(START, pos + len(START))
+        offset += len(line)
+    return indices
+
+
 def split(text):
-    public, marker, tail = (text or "").partition(START)
-    if not marker:
-        return public, []
+    raw = text or ""
+    starts = _unfenced_start_indices(raw)
+    if not starts:
+        return raw, []
+    idx = starts[-1]
+    public = raw[:idx]
+    tail = raw[idx + len(START):]
     payload, closed, trailing = tail.partition(END)
-    if not closed or trailing.strip() or len(payload) > 4096:
-        return public.rstrip(), []
+    if not closed:
+        # Unfinished trailing marker at the very end of the reply (no prose after it): strip marker fragment.
+        if "\n\n" not in tail and len(tail) <= 4096:
+            return public.rstrip(), []
+        return raw, []
+    if trailing.strip() or len(payload) > 4096:
+        return raw, []
     try:
         return public.rstrip(), normalize(json.loads(payload))
     except (ValueError, RecursionError):
@@ -48,18 +80,39 @@ def split(text):
 
 
 class PublicStream:
-    """Hold only a possible marker prefix, including across arbitrary chunks."""
+    """Hold only a possible marker prefix outside fenced code blocks, while always hiding internal protocol markers."""
 
     def __init__(self, forward, *, private_start=()):
         self.forward = forward
-        self.markers = (START, *private_start)
+        self.private_markers = tuple(private_start)
+        self.markers = (START, *self.private_markers)
         self.pending = ""
         self.private = False
+        self._fence = None
+        self._line = ""
+
+    def _update_fence(self, complete_line):
+        stripped = complete_line.rstrip("\r\n")
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", stripped)
+        if not marker:
+            return
+        token, rest = marker.groups()
+        if self._fence is None:
+            self._fence = token
+        elif token[0] == self._fence[0] and len(token) >= len(self._fence) and not rest.strip():
+            self._fence = None
+
+    def _active_markers(self):
+        # G3：代码围栏内允许字面 <harness-review-notes> 示例实时流式输出，
+        # 但内部角色通道标记（如 reviewer 的 <harness-review-verdict>）即使在未闭合代码围栏内也必须始终拦截隐藏。
+        return self.private_markers if self._fence is not None else self.markers
 
     def add(self, kind, value):
         if kind == 'interrupted':
             self.pending = ''
             self.private = False
+            self._fence = None
+            self._line = ''
             self.forward(kind, value)
             return
         if kind != "text" or not isinstance(value, str):
@@ -69,21 +122,57 @@ class PublicStream:
             return
         text = self.pending + value
         self.pending = ""
-        starts = [index for marker in self.markers if (index := text.find(marker)) >= 0]
-        if starts:
-            self.private = True
-            text = text[:min(starts)]
-        else:
-            limit = min(len(text), max(map(len, self.markers)) - 1)
-            for length in range(limit, 0, -1):
-                if any(marker.startswith(text[-length:]) for marker in self.markers):
-                    self.pending = text[-length:]
-                    text = text[:-length]
+        emit_parts = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            nl = text.find("\n", pos)
+            active = self._active_markers()
+            if nl >= 0:
+                piece = text[pos:nl + 1]
+                pos = nl + 1
+                full_line = self._line + piece
+                starts = [idx for marker in active if (idx := piece.find(marker)) >= 0]
+                if starts:
+                    self.private = True
+                    head = piece[:min(starts)]
+                    if head:
+                        emit_parts.append(head)
                     break
-        if text:
-            self.forward(kind, text)
+                emit_parts.append(piece)
+                self._update_fence(full_line)
+                self._line = ""
+            else:
+                piece = text[pos:]
+                pos = n
+                starts = [idx for marker in active if (idx := piece.find(marker)) >= 0]
+                if starts:
+                    self.private = True
+                    head = piece[:min(starts)]
+                    if head:
+                        emit_parts.append(head)
+                    break
+                hold = 0
+                if active:
+                    limit = min(len(piece), max(map(len, active)) - 1)
+                    for length in range(limit, 0, -1):
+                        if any(marker.startswith(piece[-length:]) for marker in active):
+                            hold = length
+                            break
+                if hold:
+                    self.pending = piece[-hold:]
+                    emitted = piece[:-hold]
+                else:
+                    emitted = piece
+                if emitted:
+                    emit_parts.append(emitted)
+                    self._line += emitted
+        out = "".join(emit_parts)
+        if out:
+            self.forward(kind, out)
 
     def flush(self):
         if self.pending:
             self.forward("text", self.pending)
+            self._line += self.pending
             self.pending = ""

@@ -108,8 +108,14 @@ def delegate(parent, args, sv):
         raise W.Problem('worker_lifetime','本会话的委派授权不满足该插件的生命周期要求',403)
     if mode!='parent-run':
         from . import permissions, control
-        spec.update(lifetime=mode,permissionRevision=permissions.freeze(source['runId'],parent)['revision'],
-                    authority=authority_digest(parent, frozen=True))
+        frozen_profile = permissions.freeze(source['runId'], parent)
+        spec.update(
+            lifetime=mode,
+            permissionRevision=frozen_profile['revision'],
+            permissionMode=frozen_profile.get('mode'),
+            permissionSandboxDraft=bool(frozen_profile.get('sandboxDraft')),
+            authority=authority_digest(parent, frozen=True),
+        )
         deadline=control.benchmark_deadline(Path(sv._resolve_sid(parent)),'executor')
         if deadline is not None:spec['deadline']=deadline
     body={k:args[k] for k in ('request_key','resource_ids','kind','expected_revision','model_calls') if k in args}
@@ -171,7 +177,7 @@ def claim_wake(directory, ident):
                 or not any(not r['delivery'].get('notifiedIn') for r in w['results'])
                 or any(r['worker'].get('wakeClaim') for r in S.listing(parent,row['parentRunId']) if r.get('worker'))):
             raise W.Problem('worker_wake_ineligible','保留成果，当前状态由用户续接',409)
-        S._source(parent,row)
+        S._source(parent, row, strict_permission=True)
         w['wakeClaim']=dict(afterRun=state['run_id'],at=time.time())
         S.save(row)
         # A wake processes the existing task once; it grants no chain of further wakes.

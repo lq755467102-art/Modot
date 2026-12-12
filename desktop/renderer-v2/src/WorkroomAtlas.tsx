@@ -37,16 +37,11 @@ export function WorkroomAtlas({
   });
 
   useEffect(() => {
-    if (focusRequest?.path) setReader(undefined);
-  }, [focusRequest]);
+    if (!visible || focusRequest?.serial) setReader(undefined);
+  }, [visible, focusRequest?.serial]);
 
   return <section className="workroom-atlas" data-workroom-atlas aria-label={t("图谱")}>
-    {onOpenFullAtlas && <div className="workroom-atlas-controls">
-      <button type="button" className="workroom-atlas-app-btn" data-atlas-open-app onClick={() => onOpenFullAtlas(owner)}>
-        {t("全屏活体图谱")} ↗
-      </button>
-    </div>}
-    {visible && <Suspense fallback={<p role="status">{t("正在读取图谱…")}</p>}>
+    {visible && <Suspense fallback={<p role="status" className="workroom-atlas-message">{t("正在读取图谱…")}</p>}>
       <AtlasCanvas owner={owner} fileRevision={fileRevision} onOpenFile={onOpenFile}
         focusRequest={focusRequest} onFocusApplied={onFocusApplied} runs={checks}
         onOpenCheck={(runId, operationId) => setReader({ kind: "evidence", action: null, runId, operationId })} />

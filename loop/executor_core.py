@@ -18,19 +18,22 @@ class ExecutorCore:
         self.session, self.root, self.stop = session, root, stop
         self.vision_available = False
         self.worker_options = []
-        self.task = deepcopy(getattr(session, 'task_input', {}))
         from .github_workroom import CurrentPullRequest
 
         self.github = CurrentPullRequest(session)
         saved = session.load()
         self._persisted_runtime_facts = saved.get('runtimeFacts')
-        # 进度只在同一逻辑任务内续用；开始新任务时不能继承上一任务的缺陷和检查作为当前事实。
-        old = saved.get('executorWork', {})
+        self.bind_task(saved.get('executorWork') or {})
+        session.executor_core = self
+        if not getattr(session, 'task_selection', None):
+            self.save()
+
+    def bind_task(self, old):
+        # Never carry the previous task's issues or checks into an unrelated task.
+        self.task = deepcopy(getattr(self.session, 'task_input', {}))
         self.state = old if old.get('taskId') == self.task.get('id') else dict(
             taskId=self.task.get('id'), issues={}, checks={}, versions={})
-        self.state.update(runId=session.run_id, demandRevision=self.task.get('revision'))
-        session.executor_core = self
-        self.save()
+        self.state.update(runId=self.session.run_id, demandRevision=self.task.get('revision'))
 
     def save(self):
         self.session.save(executorWork=self.state)
@@ -348,11 +351,15 @@ class ExecutorCore:
                                 'applications=查看或停止已有本地预览，受限档无法启动；')
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
-            'read_check_output','edit_project_file','write_project_file','run_project_check','run_project_shell','project_process','download_project_file','inspect_project_work',
-            'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
-            'read_local_file','get_account_balance',
+            'read_check_output','edit_project_file','write_project_file','run_project_check','stop_project_check',
+            'run_project_shell','project_process','download_project_file','inspect_project_work',
+            'inspect_git_repository','prepare_code_branch','undo_own_project_write',
+            'open_workroom_file','read_current_github_pr','navigate_github_pr',
+            'read_local_file','get_account_balance','remember','read_conversation_dialogue','publish_artifact',
             'record_working_summary','read_task_requirements','record_delegation_progress',
         }
+        if not getattr(self.session, 'continuous_delegation', False):
+            core |= advertised & {'create_subtask', 'inspect_subtasks'}
         if local_skills:
             core.add('load_skill')
             groups['skills'] = {'list_skills'}

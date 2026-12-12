@@ -9,7 +9,54 @@ import { WorkroomAtlas } from "./WorkroomAtlas";
 import { SharedAtlasProjects } from "./SharedAtlasProjects";
 import type { AtlasSharedOpened } from "./generated";
 import type { WorkroomFileTarget } from "./WorkroomChangeLink";
-import type { AtlasActivity, AtlasFocusRequest } from "./workroomAtlasData";
+import { ATLAS_WORKROOM_SAVED_EVENT, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
+
+function normalizeCheckoutPath(value?: string | null) {
+  return (value || "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function sameCheckoutPath(a?: string | null, b?: string | null) {
+  const na = normalizeCheckoutPath(a);
+  const nb = normalizeCheckoutPath(b);
+  return !!na && na === nb;
+}
+
+type CheckoutThreadMatch = {
+  thread: Conversation;
+  context: WorkroomContext;
+  root: WorkroomContext["roots"][number];
+};
+
+async function findMatchingCheckoutThread(
+  candidates: Conversation[],
+  target: { resourceId?: string; checkoutPath?: string; checkout?: "local" | "worktree" },
+): Promise<CheckoutThreadMatch | null> {
+  // 按最新活跃顺序逐条核对会话实际绑定的物理检出目录，绝不拿另一棵独立工作树或原目录会话顶替。
+  for (const thread of candidates) {
+    let ctx: WorkroomContext;
+    try {
+      ctx = await api<WorkroomContext>(
+        "/api/v2/workroom?" + new URLSearchParams({ conversationId: thread.id }).toString(),
+      );
+    } catch {
+      continue;
+    }
+    if (ctx.status !== "ready" || !ctx.roots.length) continue;
+    const matchedRoot = target.checkoutPath
+      ? (ctx.roots.find(root =>
+          root.resourceId === target.resourceId
+          && sameCheckoutPath(root.path, target.checkoutPath)
+          && (!target.checkout || root.checkout === target.checkout))
+        || ctx.roots.find(root =>
+          sameCheckoutPath(root.path, target.checkoutPath)
+          && (!target.checkout || root.checkout === target.checkout)))
+      : (target.resourceId ? ctx.roots.find(root => root.resourceId === target.resourceId) : undefined);
+    if (matchedRoot) {
+      return { thread, context: ctx, root: matchedRoot };
+    }
+  }
+  return null;
+}
 
 function AtlasEmptyGuide({
   reasonTitle, reasonBody, projectThreads, onPickThread, onOpenConversation, onCreateFolder,
@@ -72,20 +119,26 @@ function AtlasEmptyGuide({
 }
 
 function AtlasAppBody({
-  visible, ownerConversation, resourceId, scopeRevision, projectName, projectId,
-  atlasActivity, focusRequest, projectThreads, onAutoBindThread, onPickThread,
-  onFocusApplied, onOpenFile, onAtlasWatch, onOpenConversation,
+  visible, ownerConversation, resourceId, scopeRevision, checkoutPath, checkout, projectName, projectId,
+  atlasActivity, workroomSaveSerial, focusRequest, projectThreads, candidateThreads, threadsPending, checkoutResolving,
+  onAutoBindCheckout, onPickThread, onFocusApplied, onOpenFile, onAtlasWatch, onOpenConversation,
 }: {
   visible: boolean;
   ownerConversation: string;
   resourceId: string;
   scopeRevision: string;
+  checkoutPath: string;
+  checkout: "local" | "worktree";
   projectName: string;
   projectId: string | null;
   atlasActivity?: AtlasActivity;
+  workroomSaveSerial: number;
   focusRequest?: AtlasFocusRequest;
   projectThreads: Conversation[];
-  onAutoBindThread: (thread: Conversation) => void;
+  candidateThreads: Conversation[];
+  threadsPending?: boolean;
+  checkoutResolving?: boolean;
+  onAutoBindCheckout: (match: CheckoutThreadMatch) => void;
   onPickThread: (thread: Conversation) => void;
   onFocusApplied: (serial: number) => void;
   onOpenFile: (target: WorkroomFileTarget) => void;
@@ -100,18 +153,31 @@ function AtlasAppBody({
     return () => onAtlasWatch("");
   }, [watchOwner, onAtlasWatch]);
 
-  const fallbackThread = useMemo(
-    () => (projectId ? projectThreads.find(item => item.projectId === projectId) : undefined),
-    [projectId, projectThreads],
+  const manualCandidateIds = useMemo(
+    () => candidateThreads.map(item => item.id).join(","),
+    [candidateThreads],
   );
+  const manualMatchQuery = useQuery<CheckoutThreadMatch | null>({
+    queryKey: ["atlas-manual-checkout-match", projectId, resourceId, checkoutPath, checkout, manualCandidateIds],
+    queryFn: () => findMatchingCheckoutThread(candidateThreads, { resourceId, checkoutPath, checkout }),
+    enabled: visible && !ownerConversation && !focusRequest && !!projectId && !threadsPending,
+    staleTime: 5_000,
+  });
 
   useEffect(() => {
-    if (!visible || ownerConversation || !fallbackThread) return;
-    onAutoBindThread(fallbackThread);
-  }, [visible, ownerConversation, fallbackThread, onAutoBindThread]);
+    if (!visible || ownerConversation || focusRequest || !manualMatchQuery.data) return;
+    onAutoBindCheckout(manualMatchQuery.data);
+  }, [visible, ownerConversation, focusRequest, manualMatchQuery.data, onAutoBindCheckout]);
 
   if (!ownerConversation) {
-    if (fallbackThread) {
+    if ((threadsPending || checkoutResolving || (!focusRequest && manualMatchQuery.isPending)) && projectId) {
+      return (
+        <div className="atlas-application-body atlas-empty-body">
+          <p className="workroom-atlas-message" role="status">{t("正在切换到该项目的授权会话以加载图谱…")}</p>
+        </div>
+      );
+    }
+    if (!focusRequest && manualMatchQuery.data) {
       return (
         <div className="atlas-application-body atlas-empty-body">
           <p className="workroom-atlas-message" role="status">{t("正在切换到该项目的授权会话以加载图谱…")}</p>
@@ -129,13 +195,15 @@ function AtlasAppBody({
     );
   }
 
+  const fileRevision = `${atlasActivity?.owner === ownerConversation ? atlasActivity.latest : ""}:${workroomSaveSerial}`;
+
   return (
     <div className="atlas-application-body" data-atlas-app-body>
       <WorkroomAtlas
         key={JSON.stringify([ownerConversation, resourceId, scopeRevision])}
         owner={{ conversationId: ownerConversation, resourceId, scopeRevision }}
         activity={atlasActivity}
-        fileRevision={atlasActivity?.owner === ownerConversation ? atlasActivity.latest : ""}
+        fileRevision={fileRevision}
         visible={visible}
         focusRequest={focusRequest}
         onFocusApplied={onFocusApplied}
@@ -146,7 +214,7 @@ function AtlasAppBody({
 }
 
 export default function AtlasApplicationPage({
-  conversationId, visible, atlasActivity, focusRequest, onClearFocusRequest, onFocusApplied,
+  conversationId, visible, atlasActivity, focusRequest, onClearFocusRequest, onSelectBoundRoot, onFocusApplied,
   onOpenFile, onAtlasWatch, onSelectConversation, onOpenConversation, onOpenSharedProject,
 }: {
   conversationId: string;
@@ -154,6 +222,7 @@ export default function AtlasApplicationPage({
   atlasActivity?: AtlasActivity;
   focusRequest?: AtlasFocusRequest;
   onClearFocusRequest: () => void;
+  onSelectBoundRoot: (target: AtlasOpenTarget) => void;
   onFocusApplied: (serial: number) => void;
   onOpenFile: (target: WorkroomFileTarget) => void;
   onAtlasWatch: (owner: string) => void;
@@ -164,6 +233,12 @@ export default function AtlasApplicationPage({
   const { t } = useUiLanguage();
   const [pickedConversationId, setPickedConversationId] = useState("");
   const [showShared, setShowShared] = useState(false);
+  const [workroomSaveSerial, setWorkroomSaveSerial] = useState(0);
+  useEffect(() => {
+    const onSaved = () => setWorkroomSaveSerial(value => value + 1);
+    window.addEventListener(ATLAS_WORKROOM_SAVED_EVENT, onSaved);
+    return () => window.removeEventListener(ATLAS_WORKROOM_SAVED_EVENT, onSaved);
+  }, []);
   useEffect(() => {
     if (focusRequest) setShowShared(false);
   }, [focusRequest]);
@@ -175,23 +250,85 @@ export default function AtlasApplicationPage({
     enabled: visible,
     staleTime: 10_000,
   });
+  useEffect(() => {
+    if (visible && focusRequest && !focusRequest.conversationId && focusRequest.projectId) {
+      void threadsQuery.refetch();
+    }
+  }, [visible, focusRequest?.serial]);
 
-  // Deduplicate to the most recent eligible conversation per project for clean 1-click switching.
-  const projectThreads = useMemo(() => {
-    const rows = (threadsQuery.data?.threads || [])
+  // 保留全部合格活跃会话（按最新排序），供物理检出精准匹配；UI 空态卡片单独按项目去重展示。
+  const eligibleThreads = useMemo(
+    () => (threadsQuery.data?.threads || [])
       .filter(item => item.projectId && !item.archived && !item.readonlyEvidence && !item.subtaskOf)
       .slice()
-      .sort((a, b) => (b.created || 0) - (a.created || 0));
+      .sort((a, b) => (b.created || 0) - (a.created || 0)),
+    [threadsQuery.data],
+  );
+  const projectThreads = useMemo(() => {
     const byProject = new Map<string, Conversation>();
-    for (const row of rows) {
+    for (const row of eligibleThreads) {
       if (row.projectId && !byProject.has(row.projectId)) byProject.set(row.projectId, row);
     }
     return [...byProject.values()];
-  }, [threadsQuery.data]);
+  }, [eligibleThreads]);
+
+  const focusCandidates = useMemo(
+    () => (focusRequest && !focusRequest.conversationId && focusRequest.projectId
+      ? eligibleThreads.filter(item => item.projectId === focusRequest.projectId)
+      : []),
+    [eligibleThreads, focusRequest],
+  );
+  const focusCandidateIds = useMemo(() => focusCandidates.map(item => item.id).join(","), [focusCandidates]);
+  const needFocusMatch = visible && !!focusRequest && !focusRequest.conversationId && !!focusRequest.projectId;
+  const focusMatchQuery = useQuery<CheckoutThreadMatch | null>({
+    queryKey: [
+      "atlas-focus-checkout-match",
+      focusRequest?.serial ?? 0,
+      focusRequest?.projectId ?? "",
+      focusRequest?.resourceId ?? "",
+      focusRequest?.checkoutPath ?? "",
+      focusRequest?.checkout ?? "",
+      focusCandidateIds,
+    ],
+    queryFn: () => findMatchingCheckoutThread(focusCandidates, {
+      resourceId: focusRequest?.resourceId,
+      checkoutPath: focusRequest?.checkoutPath,
+      checkout: focusRequest?.checkout,
+    }),
+    enabled: needFocusMatch && !threadsQuery.isPending,
+    staleTime: 0,
+  });
+
+  // 工作间切到其他项目（与当前会话解耦）点「图谱」时，按实际物理检出路径精准匹配同目录的授权会话：
+  // 命中时绑定该精确会话与资源（不改主聊天）；若目标检出确实没有可用会话，停留在目标检出展示绑定引导，绝不用其他检出的会话顶替。
+  const effectiveBindingRequest = useMemo(() => {
+    if (!focusRequest) return undefined;
+    if (focusRequest.conversationId) return focusRequest;
+    const matched = focusMatchQuery.data;
+    if (matched) {
+      return {
+        conversationId: matched.thread.id,
+        projectId: focusRequest.projectId,
+        resourceId: matched.root.resourceId,
+        originResourceId: matched.root.originResourceId,
+        scopeRevision: matched.context.scopeRevision,
+        checkoutPath: matched.root.path,
+        checkout: matched.root.checkout,
+        path: focusRequest.path,
+        serial: focusRequest.serial,
+      };
+    }
+    return focusRequest;
+  }, [focusRequest, focusMatchQuery.data]);
+
+  const [autoBoundRequest, setAutoBoundRequest] = useState<AtlasFocusRequest>();
+  useEffect(() => { setAutoBoundRequest(undefined); }, [conversationId, focusRequest?.serial]);
+  const activeBindingRequest = effectiveBindingRequest ?? autoBoundRequest;
 
   const effectiveConversationId = pickedConversationId || conversationId;
 
   function pickThread(thread: Conversation, followConversation: () => void) {
+    setAutoBoundRequest(undefined);
     setPickedConversationId(thread.id);
     followConversation();
     onSelectConversation?.(thread.id);
@@ -218,15 +355,21 @@ export default function AtlasApplicationPage({
 
   return (
     <div className="atlas-application-surface" data-atlas-app>
-      <div className="workroom-atlas-controls">
-        <button type="button" data-atlas-shared-projects aria-pressed={showShared}
-          onClick={() => setShowShared(value => !value)}>{t("共享项目")}</button>
-      </div>
-      {showShared ? <SharedAtlasProjects visible={visible} onOpen={onOpenSharedProject} /> : <ProjectWorkroom
+      {showShared ? <SharedAtlasProjects visible={visible} onOpen={onOpenSharedProject} onClose={() => setShowShared(false)} /> : <ProjectWorkroom
         conversationId={effectiveConversationId}
         visible={visible}
-        bindingRequest={focusRequest}
-        onClearBindingRequest={onClearFocusRequest}
+        bindingRequest={activeBindingRequest}
+        onSelectBoundRoot={onSelectBoundRoot}
+        onClearBindingRequest={() => {
+          setAutoBoundRequest(undefined);
+          onClearFocusRequest();
+        }}
+        headerEnd={
+          <div className="atlas-header-actions">
+            <button type="button" className="atlas-header-pill" data-atlas-shared-projects aria-pressed={showShared}
+              onClick={() => setShowShared(true)}>{t("共享项目")}</button>
+          </div>
+        }
         renderUnavailable={({ context, createConversationFolder, followConversation }) => {
           const copy = reasonFor(context);
           return (
@@ -247,14 +390,28 @@ export default function AtlasApplicationPage({
             ownerConversation={context.conversationId || ""}
             resourceId={binding.resourceId}
             scopeRevision={binding.scopeRevision}
+            checkoutPath={binding.path}
+            checkout={binding.checkout}
             projectName={context.project?.name || t("图谱")}
             projectId={context.project?.id || null}
             atlasActivity={atlasActivity}
-            focusRequest={focusRequest}
+            workroomSaveSerial={workroomSaveSerial}
+            focusRequest={activeBindingRequest}
             projectThreads={projectThreads}
-            onAutoBindThread={thread => {
-              setPickedConversationId(thread.id);
-              followConversation();
+            candidateThreads={context.project?.id ? eligibleThreads.filter(item => item.projectId === context.project?.id) : []}
+            threadsPending={threadsQuery.isPending}
+            checkoutResolving={needFocusMatch && (threadsQuery.isPending || threadsQuery.isFetching || focusMatchQuery.isPending || focusMatchQuery.isFetching)}
+            onAutoBindCheckout={match => {
+              setAutoBoundRequest({
+                conversationId: match.thread.id,
+                projectId: context.project?.id,
+                resourceId: match.root.resourceId,
+                originResourceId: match.root.originResourceId,
+                scopeRevision: match.context.scopeRevision,
+                checkoutPath: match.root.path,
+                checkout: match.root.checkout,
+                serial: Date.now(),
+              });
             }}
             onPickThread={thread => pickThread(thread, followConversation)}
             onFocusApplied={onFocusApplied}

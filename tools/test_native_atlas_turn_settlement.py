@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from loop import atlas_annotations, native_atlas, projects, workbench as W
+from loop import atlas_annotations, native_atlas, permissions, projects, workbench as W
 from loop.native_entry import NativeEntry
 from loop.provider import MockProvider, Reply
 from loop.tools import default_registry
@@ -19,6 +19,12 @@ class NativeAtlasTurnSettlementTests(ConversationFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.code = self.setup_code()
+        # 三个场景都需要先产生待写回的草稿，只为本次测试会话开启。
+        session_id = self.t["id"]
+        permissions.change_preset(
+            dict(sandboxDraft=True, expectedRevision=permissions.profile(session_id)["revision"]),
+            session_id,
+        )
         self.resource_id = self.r["id"]
         self.target = self.code / "new_behavior.py"
         self.content = "def new_behavior():\n    return 1\n"

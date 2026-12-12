@@ -101,14 +101,50 @@ _SCOPES = {"working", "master", "task", "baseline", "unrecorded"}
 _RETAINED_SCOPE = re.compile(r"(?:run|turn|topic):[A-Za-z0-9_.-]{1,128}\Z")
 
 
+# 与 loop/leaks.py 全部模式严格保持“零漏报超集”关系的字面锚点快筛：
+# 只要包含任一凭据字面锚点（不依赖单行/ASCII 正则，完整覆盖换行/制表符/Unicode 空白），
+# 就交给 leaks.redact_source 做逐字段精确脱敏；确保与 leaks.redact_source 100% 等价，同时跳过无锚点节点。
+_EXACT_SECRET_PREFIXES = ("-----BEGIN", "sk-", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "AIza")
+_CFG_SECRET_ANCHORS = (
+    "apikey", "api_key", "api-key", "secret", "passwd", "password",
+    "accesstoken", "access_token", "access-token",
+    "authtoken", "auth_token", "auth-token",
+    "privatekey", "private_key", "private-key",
+)
+
+
+def _might_have_secret(text):
+    if len(text) < 15:
+        return False
+    for prefix in _EXACT_SECRET_PREFIXES:
+        if prefix in text:
+            return True
+    # 覆盖 Python re(?i) 的全部 Unicode 大小写折叠（含 ſ->s、K->k、İ/ı->i），保证零漏报。
+    low = text.casefold().replace("i\u0307", "i").replace("\u0131", "i")
+    for anchor in _CFG_SECRET_ANCHORS:
+        if anchor in low:
+            return True
+    return False
+
+
 def _redact_graph(value):
     if isinstance(value, str):
+        if not _might_have_secret(value):
+            return value
         return leaks.redact_source(value)
     if isinstance(value, dict):
         return {key: _redact_graph(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_redact_graph(item) for item in value]
     return value
+
+
+def _redact_and_dump_json(value):
+    """一次性序列化并在整串上做字面锚点快筛；只有疑似命中凭据时才退回逐字段脱敏重序列化。"""
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if not _might_have_secret(encoded):
+        return encoded
+    return json.dumps(_redact_graph(value), ensure_ascii=False, separators=(",", ":"))
 
 
 def _snapshot(engine, sources):
@@ -165,6 +201,11 @@ def _master_revision(root):
     )
 
 
+def _working_head(root):
+    return native_atlas._git(root, ["rev-parse", "--verify", "HEAD"],
+                             accepted=(0, 128), local_only=True).decode("ascii").strip()
+
+
 # scope 来自界面选项：working 用当前 HEAD 对照磁盘，master 则用当前检出可读的本地 master 对照磁盘。
 def _workspace(auth, scope):
     native_atlas._recheck(auth)
@@ -178,8 +219,7 @@ def _workspace(auth, scope):
         if not head:
             raise W.Problem("atlas_master_missing", "当前代码目录没有本地 master 分支。", 409)
     elif has_git:
-        head = native_atlas._git(root, ["rev-parse", "--verify", "HEAD"],
-                                 accepted=(0, 128), local_only=True).decode("ascii").strip()
+        head = _working_head(root)
     saved, objects = {}, {}
     if head:
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
@@ -343,6 +383,115 @@ def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger)
     return timeline
 
 
+def _legacy_relation_before_snapshot(auth, workspace, ann_mtime_ns):
+    """从同一次扫描的 HEAD 向前查找保存旧白话时的版本，避免把提交后的源码当成旧依据。"""
+    root = Path(auth["path"])
+    head = workspace.baseline_revision
+    if ann_mtime_ns is None or not head:
+        return None
+    common_raw = native_atlas._git(
+        root, ["rev-parse", "--git-common-dir"], accepted=(0, 1, 128), local_only=True,
+    ).decode("utf-8", "replace").strip()
+    common_dir = (root / common_raw).resolve() if common_raw else None
+    def _obj_mtime_ns(sha):
+        if common_dir is None:
+            return None
+        obj = common_dir / "objects" / sha[:2] / sha[2:]
+        try:
+            return int(obj.stat().st_mtime_ns)
+        except OSError:
+            return None
+
+    # Git 时间只到秒。同一秒里可能有多次提交，按首父链继续翻页，
+    # 用本机对象的写入时间区分先后。页长只控制单次输出，不限制回看深度。
+    ann_sec = int(ann_mtime_ns // 1_000_000_000)
+    cursor = head
+    prior_head = None
+    page_size = 16
+    while prior_head is None:
+        raw = native_atlas._git(
+            root, ["log", "--first-parent", f"--until=@{ann_sec}", "-n", str(page_size), "--format=%H %ct", cursor],
+            accepted=(0, 1, 128), local_only=True,
+        )
+        rows = raw.decode("ascii", "replace").splitlines()
+        for line in rows:
+            match = re.fullmatch(r"([0-9a-f]{40}|[0-9a-f]{64}) (\d+)", line)
+            if not match:
+                return None
+            sha, seconds = match.groups()
+            written = _obj_mtime_ns(sha)
+            if written is None or written <= ann_mtime_ns:
+                prior_head = sha
+                break
+        if prior_head is None:
+            if len(rows) < page_size:
+                return None
+            cursor = sha + "^1"
+
+    if prior_head == head:
+        prior_head = None
+        # Windows 15.6ms 文件时钟同滴答保护：若位于功能分支且 HEAD 与 annotations.json 几乎同时落盘，回退核对与 master 的分叉基线。
+        head_om = _obj_mtime_ns(head)
+        master = _master_revision(root)
+        if master and master != head and (head_om is None or head_om >= ann_mtime_ns - 100_000_000):
+            mb = native_atlas._git(
+                root, ["merge-base", head, master], accepted=(0, 1, 128), local_only=True,
+            ).decode("ascii", "replace").strip()
+            if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", mb) and mb != head:
+                prior_head = mb
+        # 标注晚于最近一次提交时，已有的 HEAD 快照就是依据，无需再解析一遍源码。
+        if not prior_head and ((head_om is not None and head_om <= ann_mtime_ns) or int(seconds) < ann_sec):
+            return workspace.before.snapshot
+    if not prior_head or prior_head == head:
+        return None
+    protected = baseline.read_snapshot_guard()
+    objects, links, _ = native_atlas._git_tree(root, prior_head, protected, local_only=True)
+    saved = native_atlas._git_contents(root, objects, workspace.after.sources, local_only=True)
+    parse_boundaries(saved.get(CONFIG_NAME), links=links)
+    native_atlas._recheck(auth)
+    with _engine(root, native_atlas._host_runtime()) as engine:
+        prior_snap = _snapshot(engine, saved)
+    return replace(prior_snap, project_root="")
+
+
+def _annotated_graph(auth, workspace, store, notes, *, scope="working", run_id=None):
+    """总览、补全计划和副核心共用同一份检出及旧白话依据。历史视图不登记工作区基线。"""
+    before, after = workspace.before.snapshot, workspace.after.snapshot
+    versions = store.legacy_relation_versions(notes, after.files)
+    pinned, verified = store.load_legacy_relation_baselines(versions)
+    history = anchor = None
+    if scope == "working" and workspace.baseline_revision and versions.keys() - verified:
+        anchor = store.legacy_relation_anchor_mtime_ns()
+        history = _legacy_relation_before_snapshot(auth, workspace, anchor)
+    observed = {}
+    graph = build_graph(before, after, annotations=notes, turn_bundle=workspace.turn_bundle,
+                        run_id=run_id, legacy_before=history,
+                        legacy_relation_baselines=pinned, verified_legacy_keys=verified,
+                        observed_legacy_baselines=observed)
+    if observed and anchor is not None:
+        store.remember_legacy_relation_baselines(observed, versions=versions, verified_at=anchor)
+    return graph
+
+
+def annotation_graph(auth, *, snapshots=None, guard=None):
+    """供两个标注入口使用，不触发布局、发布或第二次源码扫描。"""
+    root = Path(auth["path"])
+    native_atlas._recheck(auth)
+    workspace = None if snapshots else _workspace(auth, "working")
+    if guard is not None:
+        guard()
+    store = AnnotationStore(root, shared_cache_root())
+    notes = store.load()
+    if snapshots:
+        before, after = snapshots[:2]
+        sources = snapshots[2] if len(snapshots) > 2 else {}
+        head = _working_head(root) if store.has_legacy_relations(notes) and W.checkout_marker(root) else ""
+        workspace = _Workspace(_Projection(before, {}), _Projection(after, sources), bool(head), head, "")
+    native_atlas._recheck(auth)
+    graph = _annotated_graph(auth, workspace, store, notes)
+    return workspace.before.snapshot, workspace.after.snapshot, notes, graph
+
+
 # revision 是这次生成的视图标识，区别于源码快照摘要和 scopeRevision。共享缓存只接收核对过授权的工作区视图。
 def _make_view(auth, scope="working"):
     from .atlas_annotations import turn_ledger
@@ -360,9 +509,8 @@ def _make_view(auth, scope="working"):
               if shared and workspace.baseline_revision else "")
     for _ in range(2):
         notes, signature = annotations.snapshot()
-        graph = build_graph(workspace.before.snapshot, workspace.after.snapshot,
-                            annotations=notes, turn_bundle=workspace.turn_bundle,
-                            run_id=auth["conversationId"])
+        graph = _annotated_graph(auth, workspace, annotations, notes,
+                                 scope=scope, run_id=auth["conversationId"])
         graph["scope"]["projectRoot"] = str(root)
         changed = graph["overview"]["impact"]["changedFileCount"]
         graph.update(

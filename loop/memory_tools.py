@@ -147,8 +147,9 @@ def _tree_tools(mem, root):
         if MP.at_least(mem, "rules", "propose") or MP.at_least(mem, 'habits', 'propose'):
             add(
                 "propose_learned_habit",
-                "为会话到项目、项目到用户习惯提出升格候选。实际使用须有独立复发/跨项目依据；准则须有具体反例尝试。沿用人工采纳，不直接生效，不阻塞主任务。",
-                dict(id=S, title=S, body=S, targetScope={'enum': ['project', 'habit']}),
+                "为会话到项目、项目到用户习惯提出升格候选。若用户在对话中明确要求长期记住（如“记住这个项目用 pnpm”），传 userRequested=true 即可直接发起待人工采纳候选；自动归纳仍需独立复发/反例依据。均由人工采纳生效，不阻塞主任务。",
+                dict(id=S, title=S, body=S, targetScope={'enum': ['project', 'habit']},
+                     userRequested={'type': 'boolean'}),
                 ["id"],
                 lambda **kw: invoke("promote", **kw),
             )

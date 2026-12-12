@@ -270,10 +270,11 @@ html, body {
 
 /* ---- Primary Header (1 calm row, adapts to 2 clean rows on narrow side panes) ---- */
 .av-header {
-  display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px;
   background: var(--surface); border-bottom: 1px solid var(--border);
-  flex-shrink: 0; z-index: 30; min-height: 46px;
+  flex-shrink: 0; z-index: 30; min-height: 40px;
 }
+.av-shell[data-hide-brand="1"] .av-brand { display: none; }
 .av-brand { display: flex; align-items: center; gap: 8px; min-width: 0; flex-shrink: 0; }
 .av-mark {
   width: 24px; height: 24px; border-radius: 6px;
@@ -508,26 +509,75 @@ html, body {
 .av-body {
   display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative;
 }
+.av-body[data-inspector-dock="bottom"] {
+  flex-direction: column;
+}
 .av-stage {
-  flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
+  flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
   position: relative; container-type: inline-size; container-name: av-stage;
 }
 .av-stage-scroll {
-  flex: 1; overflow: auto; padding: 14px 18px 28px; position: relative;
+  flex: 1; overflow: auto; padding: 14px 18px 64px; position: relative;
 }
 
-/* ---- Right Contextual Focus Panel ---- */
+/* ---- Resizable & Dock-Switchable Contextual Focus Panel ---- */
 .av-inspector {
-  width: 430px; max-width: 47%; min-width: 320px;
+  position: relative;
+  width: var(--av-ins-width, 390px); max-width: 68%; min-width: 260px;
   background: var(--surface); border-left: 1px solid var(--border);
   display: none; flex-direction: column; flex-shrink: 0; overflow: hidden; z-index: 20;
 }
 .av-inspector.is-open { display: flex; }
+.av-body[data-inspector-dock="bottom"] .av-inspector {
+  width: 100%; max-width: none; min-width: 0;
+  height: var(--av-ins-height, 280px); min-height: 170px; max-height: 68%;
+  border-left: 0; border-top: 1px solid var(--border-strong);
+}
+.av-body[data-inspector-dock="float"] .av-inspector {
+  position: absolute; top: 8px; right: 8px; bottom: max(8px, var(--av-float-bottom-inset, 8px));
+  width: min(var(--av-ins-width, 410px), calc(100% - 16px));
+  max-width: calc(100% - 16px); min-width: 260px;
+  border: 1px solid var(--border-strong); border-radius: 10px;
+  box-shadow: var(--shadow-drawer); z-index: 35;
+}
+.av-ins-resizer {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 6px;
+  cursor: col-resize; z-index: 4; touch-action: none;
+  transition: background 0.14s ease;
+}
+.av-ins-resizer:hover, .av-ins-resizer.is-dragging {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.av-body[data-inspector-dock="bottom"] .av-ins-resizer {
+  top: 0; left: 0; right: 0; bottom: auto; width: auto; height: 6px;
+  cursor: row-resize;
+}
+.av-body[data-inspector-dock="bottom"] .av-ins-resizer:hover,
+.av-body[data-inspector-dock="bottom"] .av-ins-resizer.is-dragging {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
 .av-ins-head {
-  display: flex; align-items: flex-start; gap: 8px; padding: 12px 14px;
+  display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px 10px 14px;
   border-bottom: 1px solid var(--border); flex-shrink: 0;
 }
 .av-ins-title-wrap { flex: 1; min-width: 0; }
+.av-ins-head-controls {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+}
+.av-ins-dock-group {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 6px;
+  background: var(--bg); border: 1px solid var(--border);
+}
+.av-ins-dock-btn {
+  border: 0; background: transparent; color: var(--text-dim);
+  font: inherit; font-size: 11px; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+}
+.av-ins-dock-btn:hover { color: var(--text); }
+.av-ins-dock-btn.is-active {
+  background: var(--surface-3); color: var(--text); font-weight: 500;
+}
 .av-ins-kicker { font-size: 11px; color: var(--text-dim); margin-bottom: 3px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .av-ins-title { font-size: 14.5px; font-weight: 600; word-break: break-word; }
 .av-ins-close {
@@ -650,11 +700,17 @@ html, body {
   .av-search-popover { right: 0; width: min(360px, calc(100vw - 20px)); }
 }
 @media (max-width: 680px) {
-  .av-inspector {
-    position: absolute; top: 0; right: 0; bottom: 0;
+  .av-body[data-inspector-dock="right"] .av-inspector {
+    position: absolute; top: 0; right: 0; bottom: max(0px, var(--av-float-bottom-inset, 0px));
     width: min(400px, 88vw); max-width: 88vw; min-width: 0;
     box-shadow: var(--shadow-drawer);
   }
+}
+@container av-stage (max-width: 720px) {
+  .av-stage-scroll { padding: 10px 12px 64px; }
+  .av-flow-group { padding: 10px 11px; gap: 8px; }
+  .av-step-card { min-width: 170px; max-width: 220px; flex: 1 0 172px; padding: 8px 10px; }
+  .av-step-arrow-col { padding: 0 5px; }
 }
 
 /* =====================================================================

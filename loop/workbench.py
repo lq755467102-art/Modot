@@ -1021,10 +1021,8 @@ def selected_check_revision(state, include_record):
 
 
 def check_source_state(w, *, reuse=False, fingerprint_folder=True):
-    """Identify the source seen by an isolated check, including ordinary local folders."""
+    """Identify the source seen by an isolated check, including ordinary local folders and Git subdirectories."""
     root = resolve_path(w["path"], strict=True)
-    if local_writer_root(root) != root:
-        raise Problem("repository_root_required", "请核对所选工作目录", 403)
     if os.path.lexists(io_path(root / ".git")):
         return git_status(w, reuse=reuse)
     # Notifications only authorize reuse within this process. The fingerprint itself
@@ -1833,18 +1831,19 @@ def local_writer_root(path):
 
 
 def file_workspace_state(ws):
-    """Read only checkout identity/branch for file policy; never scan status/index."""
+    """Read enclosing checkout identity/branch for file policy (including Git subdirectories); never scan status/index."""
     root = resolve_path(ws["path"])
-    marker = io_path(root / ".git")
-    if not marker.exists():
+    marker = checkout_marker(root)
+    if marker is None:
         return dict(available=False, branch=None, head=None, revision=None, protected=False, gitContext=None)
-    identity = git_observation.identity(ws)
+    repo_root = marker.parent
+    identity = git_observation.identity({"path": str(repo_root)})
     directory = marker
     if marker.is_file():
         line = marker.read_text(encoding="utf8").strip()
         if not line.startswith("gitdir: "):
             raise Problem("git_metadata", "工作树标记无法读取，请核对目录", 409)
-        directory = resolve_path(root / line[8:])
+        directory = resolve_path(repo_root / line[8:])
     raw = io_path(directory / "HEAD").read_text(encoding="ascii").strip()
     branch = raw[len("ref: refs/heads/"):] if raw.startswith("ref: refs/heads/") else "(detached)"
     return dict(available=True, branch=branch, head=None, revision=None,
@@ -2268,8 +2267,8 @@ def _create_thread(w, title, kind, sv, *, binding=None):
     return 200, item
 
 
-# Each page is bounded below the Electron bridge limit after JSON escaping.
-_ATLAS_PAGE_CHARS = 256 * 1024
+# Each page is bounded safely below the Electron bridge 6 MiB limit even after JSON escaping.
+_ATLAS_PAGE_CHARS = 1024 * 1024
 
 
 def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, managed_child=False, fork_origin=None):
@@ -3062,7 +3061,15 @@ def _workspace_thread_control_route(w, thread, d, action, b, sv):
 
             cancel_private_import(d, RT.read(d).get("run_id"))
         try:
-            control.request_stop(d, why="用户停止当前会话运行", after_turn=not thread.get("projectless"))
+            proc = sv._active_proc(d) if sv and hasattr(sv, "_active_proc") else None
+            rt = RT.read(d)
+            control.request_stop(
+                d,
+                why="用户停止当前会话运行",
+                after_turn=not thread.get("projectless"),
+                target_pid=proc.pid if proc is not None else rt.get("pid"),
+                target_run_id=rt.get("run_id"),
+            )
         except OSError as error:
             return 503, {
                 "ok": False,
@@ -3211,11 +3218,13 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
                 "active_run", "运行中请使用旁问，或选择立即打断重审/步边界调整/排队补充", 409
             )
         kind = "interrupt" if mode in {"steer", "interrupt_now"} else "say"
+        interrupt_now = mode == "interrupt_now"
         request = {
             "text": text,
             "crew": b.get("crew", "l0"),
             "_request_id": b.get("_request_id"),
             "policy": "readonly" if readonly else getattr(sv, "POLICY", None),
+            **({"after_turn": True, "interrupt_model": interrupt_now} if kind == "interrupt" else {}),
             **options,
         }
         if not sv._queue_pending(d, proc, kind, request):
@@ -3223,12 +3232,13 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
         if kind == "interrupt" and proc is not None:
             from . import control
 
-            interrupt_now = mode == "interrupt_now"
             control.request_stop(
                 d,
                 why="工作台用户立即插话重审" if interrupt_now else "工作台用户调整要求",
                 after_turn=True,
                 interrupt_model=interrupt_now,
+                target_pid=proc.pid,
+                target_run_id=RT.read(d).get("run_id"),
             )
         return 200, operations.followup_receipt(request, {
             "queued": True,

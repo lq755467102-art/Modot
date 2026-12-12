@@ -112,3 +112,261 @@ class NativeAtlasAnnotationTests(ConversationFixture, unittest.TestCase):
         self.grant(permission="none")
         status, _ = W.handle("POST", path + "/sidecar", {}, {**params, "action": "cancel"}, self.sv)
         self.assertIn(status, (403, 409))
+
+    def _seed_legacy_relation(self, *, file_note=False):
+        """Real old writer, Git checkout and native overview. No working view has been read yet."""
+        import json
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import types
+        from atlas_core.graph import module_paths_map
+        from atlas_core.shared_projects import shared_cache_root
+
+        executable = os.environ.get("HARNESS_GIT") or shutil.which("git")
+        if not executable:
+            self.skipTest("Git binary unavailable")
+        repo_root = Path(__file__).resolve().parents[1]
+        show = subprocess.run(
+            [executable, "-C", str(repo_root), "show", "9bb5d976:atlas-core/atlas_core/annotations.py"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if show.returncode != 0:
+            self.skipTest("9bb5d976 commit unavailable")
+        old_mod = types.ModuleType("atlas_core._legacy_9bb5d976_annotations_native")
+        old_mod.__package__ = "atlas_core"
+        exec(compile(show.stdout, "9bb5d976:atlas_core/annotations.py", "exec"), old_mod.__dict__)
+        LegacyStore = old_mod.AnnotationStore
+        LegacyStruct = old_mod.StructuralIndex
+
+        files = {
+            "ui/entry.py": (
+                "from core.engine import run, safe_run, _hidden\n"
+                "def main():\n"
+                "    _hidden()\n"
+                "    return run()\n"
+            ),
+            "ui/a.py": "def fa(): return 1\n",
+            "ui/b.py": "def fb(): return 2\n",
+            "ui/c.py": "def fc(): return 3\n",
+            "ui/d.py": "def fd(): return 4\n",
+            "ui/e.py": "def fe(): return 5\n",
+            "core/engine.py": (
+                "def _hidden(): return 0\n"
+                "def run(): return 10\n"
+                "def safe_run(): return 20\n"
+            ),
+            "core/c1.py": "def g1(): return 1\n",
+            "core/c2.py": "def g2(): return 2\n",
+            "core/c3.py": "def g3(): return 3\n",
+            "core/c4.py": "def g4(): return 4\n",
+            "core/c5.py": "def g5(): return 5\n",
+        }
+        for rel, content in files.items():
+            p = self.code / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        W.safe_git(self.ws, ["add", "."])
+        W.safe_git(self.ws, ["commit", "-qm", "seed a3 modules"])
+        base_head = W.safe_git(self.ws, ["rev-parse", "HEAD"]).stdout.decode("ascii").strip()
+
+        _, base_snap, _ = native_atlas_preview.workspace_snapshots(self.auth)
+        annotations = [
+            {"targetType": "module", "target": "ui", "summary": "前端模块", "capabilities": ["界面"]},
+            {"targetType": "module", "target": "core", "summary": "核心模块", "capabilities": ["执行"]},
+            {"targetType": "relation", "target": "ui->core", "summary": "Calls run and _hidden"},
+        ]
+        if file_note:
+            annotations.append({"targetType": "file", "target": "ui/entry.py", "summary": "calls run"})
+        LegacyStore(self.code, shared_cache_root()).apply(
+            annotations, live_files=base_snap.files,
+            live_modules=module_paths_map(base_snap),
+            structural_fp_fn=LegacyStruct(base_snap).fingerprint,
+        )
+
+        def fetch_relation(scope="working", *, clear_cache=True):
+            if clear_cache:
+                with native_atlas_preview._CACHE_LOCK:
+                    native_atlas_preview._VIEWS.clear()
+            path = f"/api/v2/conversations/threads/{self.t['id']}/atlas-preview"
+            chunks = []
+            offset = None
+            page_rev = None
+            while True:
+                query = {
+                    "resourceId": [self.resource],
+                    "scopeRevision": [self.auth["scopeRevision"]],
+                    "section": ["overview"],
+                    "scope": [scope],
+                }
+                if offset is not None:
+                    query["offset"] = [str(offset)]
+                    query["pageRevision"] = [page_rev]
+                status, page = W.handle("GET", path, query, {}, self.sv)
+                self.assertEqual(status, 200, page)
+                chunks.append(page["chunk"])
+                offset = page.get("nextOffset")
+                page_rev = page.get("pageRevision")
+                if offset is None:
+                    break
+            body = json.loads("".join(chunks))
+            return next(r for r in body["overview"]["relations"] if r["from"] == "ui" and r["to"] == "core")
+
+        self.assertFalse(self.store._legacy_baseline_path().exists())
+        return base_head, base_snap, fetch_relation
+
+    def _commit_caller(self, *, comment_only=False):
+        path = self.code / "ui/entry.py"
+        text = path.read_text(encoding="utf-8")
+        text = text + "# minor comment\n" if comment_only else text.replace("return run()", "return safe_run()")
+        path.write_text(text, encoding="utf-8")
+        W.safe_git(self.ws, ["add", "ui/entry.py"])
+        W.safe_git(self.ws, ["commit", "-qm", "edit caller"])
+
+    def _assert_relation_views(self, fetch_relation, *, stale):
+        for _ in range(2):
+            row = fetch_relation()
+            self.assertEqual(row["label"], "Calls run and _hidden")
+            self.assertEqual(row["labelStale"], stale)
+        plan = self.atlas_tool("atlas_annotation_plan")
+        self.assertEqual(plan["progress"]["functionalRelations"]["stale"], int(stale))
+
+    def test_module_save_before_first_overview_keeps_original_relation(self):
+        _, _, fetch = self._seed_legacy_relation()
+        relation = self.store.load()["relations"]
+        self._commit_caller()
+        with patch.object(native_atlas_preview, "_queue_publication"):
+            self.assertTrue(self.atlas_tool("atlas_annotate", annotations=[
+                {"targetType": "module", "target": "core", "summary": "new module note"},
+            ])["ok"])
+        self.assertEqual(self.store.load()["modules"]["core"]["summary"], "new module note")
+        self.assertEqual(self.store.load()["relations"], relation)
+        self._assert_relation_views(fetch, stale=True)
+
+    def test_relation_history_reaches_past_sixteen_commits(self):
+        _, _, fetch = self._seed_legacy_relation()
+        self._commit_caller()
+        for n in range(15):
+            (self.code / "notes.txt").write_text(str(n), encoding="utf-8")
+            W.safe_git(self.ws, ["add", "notes.txt"])
+            W.safe_git(self.ws, ["commit", "-qm", "documentation only"])
+        self._assert_relation_views(fetch, stale=True)
+
+    def test_comment_changes_file_without_invalidating_its_verified_call(self):
+        _, _, fetch = self._seed_legacy_relation(file_note=True)
+        self._commit_caller(comment_only=True)
+        self._assert_relation_views(fetch, stale=False)
+        self._commit_caller()
+        self._assert_relation_views(fetch, stale=True)
+
+    def test_a3_legacy_9bb5d976_relation_stays_stale_before_and_after_commit_and_reopen(self):
+        """A3 三次复核回归：9bb5d976 保存的旧关系白话在提交前、提交后、冷重开后均保持过期，无关改动继续沿用。"""
+        import json
+        from atlas_core.graph import module_paths_map
+
+        base_head, base_snap, fetch_relation = self._seed_legacy_relation()
+        # 1. 原始基线：未改动，必须保持最新
+        self.assertFalse(fetch_relation()["labelStale"])
+
+        # 2. 同文件 run() -> safe_run()：提交前、提交后、重开后、冷开后均须过期
+        (self.code / "ui/entry.py").write_text(
+            "from core.engine import run, safe_run, _hidden\n"
+            "def main():\n"
+            "    _hidden()\n"
+            "    return safe_run()\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(fetch_relation()["labelStale"])
+        W.safe_git(self.ws, ["add", "ui/entry.py"])
+        W.safe_git(self.ws, ["commit", "-qm", "swap run to safe_run"])
+        self.assertTrue(fetch_relation()["labelStale"])
+        # 每个入口独立冷开。即使副核心没有配置模型，建图时也不能把新调用记成旧白话的依据。
+        bp = self.store._legacy_baseline_path()
+        for first in ("overview", "plan", "refresh"):
+            with self.subTest(first=first):
+                bp.unlink(missing_ok=True)
+                if first == "plan":
+                    plan = self.atlas_tool("atlas_annotation_plan")
+                    self.assertTrue(plan["ok"])
+                    self.assertEqual(plan["progress"]["functionalRelations"]["stale"], 1)
+                elif first == "refresh":
+                    self._refresh_without_model()
+                self.assertTrue(fetch_relation()["labelStale"])
+                self.assertTrue(fetch_relation()["labelStale"])
+
+        # 654dbd2d 的计划入口会把提交后的 safe_run 写成旧版 run 白话的依据。
+        # 保留错误文件重开，修复只能更正这一条，不能清空同库其他记录或重写白话。
+        from atlas_core.annotations import StructuralIndex
+        _, committed, _ = native_atlas_preview.workspace_snapshots(self.auth)
+        paths = module_paths_map(committed)
+        wrong_fp = StructuralIndex(committed).relation_boundary_fingerprint(paths["ui"], paths["core"])
+        notes = self.store.load()
+        key = "ui->core\0" + notes["relations"]["ui->core"]["fingerprint"]
+        other = {"boundaryFp": "rel:" + "a" * 64}
+        bp.write_text(json.dumps({"version": 1, "entries": {
+            key: {"boundaryFp": wrong_fp, "sourceMtimeNs": self.store.legacy_relation_anchor_mtime_ns()},
+            "other->module\0old": other,
+        }}), encoding="utf-8")
+        self.assertTrue(fetch_relation()["labelStale"])
+        repaired = bp.read_bytes()
+        entries = json.loads(repaired)["entries"]
+        orig_paths = module_paths_map(base_snap)
+        expected = StructuralIndex(base_snap).relation_boundary_fingerprint(orig_paths["ui"], orig_paths["core"])
+        self.assertEqual(entries[key]["boundaryFp"], expected)
+        self.assertEqual(entries["other->module\0old"], other)
+        self.assertEqual(self.store.load(), notes)
+        self.assertTrue(fetch_relation()["labelStale"])
+        self.assertEqual(bp.read_bytes(), repaired)
+
+        # 副核心只补一个模块时，整份标注会重新落盘，未改写的关系不能因此变回有效。
+        with patch.object(native_atlas_preview, "_queue_publication"):
+            self.assertTrue(self.atlas_tool("atlas_annotate", annotations=[
+                {"targetType": "module", "target": "core", "summary": "仅更新模块说明"},
+            ])["ok"])
+        self.assertEqual(self.store.load()["relations"], notes["relations"])
+        self.assertTrue(fetch_relation()["labelStale"])
+        self.assertEqual(bp.read_bytes(), repaired)
+
+        # 3. 回退到基线，改为内部被调函数 _hidden 改签名：提交前、提交后、冷开后均须过期
+        W.safe_git(self.ws, ["reset", "--hard", base_head])
+        (self.code / "core/engine.py").write_text(
+            "def _hidden(extra=None): return 0\n"
+            "def run(): return 10\n"
+            "def safe_run(): return 20\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(fetch_relation()["labelStale"])
+        W.safe_git(self.ws, ["add", "core/engine.py"])
+        W.safe_git(self.ws, ["commit", "-qm", "change _hidden signature"])
+        self.assertTrue(fetch_relation()["labelStale"])
+        if bp.exists():
+            bp.unlink()
+        self.assertTrue(fetch_relation()["labelStale"])
+
+        # 4. 回退到基线，仅改同模块无关文件 ui/a.py：提交前与提交后均继续沿用原白话
+        W.safe_git(self.ws, ["reset", "--hard", base_head])
+        (self.code / "ui/a.py").write_text("def fa(): return 999\n", encoding="utf-8")
+        self.assertFalse(fetch_relation()["labelStale"])
+        W.safe_git(self.ws, ["add", "ui/a.py"])
+        W.safe_git(self.ws, ["commit", "-qm", "unrelated ui/a.py change"])
+        self.assertFalse(fetch_relation()["labelStale"])
+        if bp.exists():
+            bp.unlink()
+        self.assertFalse(fetch_relation()["labelStale"])
+
+    def _refresh_without_model(self):
+        import time
+
+        url = f"/api/v2/conversations/threads/{self.t['id']}/atlas-preview/sidecar"
+        params = {"resourceId": self.resource, "scopeRevision": self.auth["scopeRevision"]}
+        query = {k: [v] for k, v in params.items()}
+        with patch.object(atlas_sidecar, "_provider", return_value=None):
+            status, body = W.handle("POST", url, {}, dict(params, action="refresh"), self.sv)
+            self.assertEqual(status, 200, body)
+            deadline = time.monotonic() + 10
+            while body["state"] in ("queued", "running") and time.monotonic() < deadline:
+                time.sleep(0.02)
+                status, body = W.handle("GET", url, query, {}, self.sv)
+                self.assertEqual(status, 200, body)
+            self.assertEqual(body["state"], "unavailable", body)

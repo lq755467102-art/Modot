@@ -365,6 +365,8 @@ export interface AtlasViewerOptions {
   onAnnotate?: (target: AtlasAnnotationTarget) => Promise<{ ok: boolean; error?: string }>;
   onDispatchAgent?: (prompt: string, opts?: { target?: "current" | "new" }) => Promise<{ ok: boolean; unsupported?: boolean; conversationId?: string; error?: string }>;
   onLocaleChange?: (locale: AtlasLocale) => void;
+  hideBrand?: boolean;
+  onLayoutChange?: (layout: { inspectorOpen: boolean; dock: "right" | "bottom" | "float"; width: number; height: number }) => void;
 }
 
 export interface AtlasUpdateNotice {

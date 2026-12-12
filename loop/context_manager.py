@@ -31,6 +31,19 @@ class RequestBody(dict):
     def __init__(self, body, parts):
         super().__init__(body)
         self.parts = parts
+        if isinstance(body, RequestBody) and hasattr(body, "output_from_default"):
+            self.output_from_default = body.output_from_default
+
+
+def _adapt_default_output(body, window):
+    """当输出预留来自 Modot 默认服务值而非用户/单轮显式覆写时，按实际发现的窗口上限 1/4 收敛。"""
+    if not window or not isinstance(body, dict) or not getattr(body, "output_from_default", False):
+        return
+    cap = max(1024, int(window) // 4)
+    for field in ("max_completion_tokens", "max_tokens"):
+        value = body.get(field)
+        if type(value) is int and value > cap:
+            body[field] = cap
 
 
 def json_field_parts(fields):
@@ -504,13 +517,17 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
     if not owner:
         return body
     session, role = owner
+    output_from_default = bool(getattr(body, "output_from_default", False))
     if role == 'project-writeback':
         # The checkout is already settled. A closing receipt has no dialogue history
         # to compact or adopt, but still shares this provider's actual input ceiling.
         from .input_budget import input_limit
         cap = capacity_for(session, provider)
+        window = model_window(session, provider)
+        if window and output_from_default:
+            _adapt_default_output(body, window)
         size = assess(body, cap)
-        limit = input_limit(cap, model_window(session, provider), size['reservedOutput'])
+        limit = input_limit(cap, window, size['reservedOutput'])
         if limit_evidence or (limit is not None and size['inputTokens'] + size['protocolTokens'] >= limit):
             raise ContextBlocked('最终写回回执超过本轮输入预算，使用本机已记录的结果')
         return body
@@ -538,6 +555,7 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         source=getattr(session,'_context_view_source',None)
         if source is not None:
             body=RequestBody(dict(body,messages=json.loads(json.dumps(source['messages']))),dict(source.parts))
+            body.output_from_default = output_from_default
     if working_view:
         # Auxiliary summaries also use the live source and its current grants.
         body = native_receipts(session,body, reuse=False)
@@ -545,8 +563,19 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
                      if message.get("role") == "tool" and message.get("tool_call_id")}
     from .context_surface import prepare_context
     body = prepare_context(session,role,body)
+    if isinstance(body, RequestBody):
+        body.output_from_default = output_from_default
     wire = native_receipts(session,body) if working_view else body
+    if isinstance(wire, RequestBody):
+        wire.output_from_default = output_from_default
     capacity = capacity_for(session,provider)
+    # 窗口若在 prepare 阶段才首次发现（如晚绑定 32K），在预算校验与历史压缩前同步收敛默认输出预留，
+    # 保证实际发包体、input_budget 与 history_compaction 三阶段看到同一份输出预算。
+    discovered_window = model_window(session, provider)
+    if discovered_window and output_from_default:
+        _adapt_default_output(body, discovered_window)
+        if wire is not body:
+            _adapt_default_output(wire, discovered_window)
     # A failed preceding request cannot leave a candidate for a later call.
     getattr(session,'context_adoptions',{}).pop(role,None)
     original = body
@@ -683,31 +712,107 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         if size > MAX_CHECKPOINT_BYTES:
             raise ContextBlocked("context_blocked: 原始上下文超过检查点保留容量，未替换旧检查点")
         with FileLock(directory / "prepare.lock"):
-            records = list(directory.glob("cp-*.json"))
-            if len(records) >= 256 or size + sum(p.stat().st_size for p in records) > MAX_STORED_BYTES:
-                raise ContextBlocked("context_blocked: 检查点存储已满，未删除审查历史")
             if should_stop and should_stop():
                 raise Interrupted("用户请求停止，未切换上下文")
-            atomic_json(directory / ("cp-" + ident + ".json"), record)
-            # Verify the durable candidate before publishing the pointer.
-            saved = json.loads(read_text(directory / ("cp-" + ident + ".json")))
-            if (fingerprint(saved["candidate"]) != record["candidateVersion"]
-                    or fingerprint(saved["original"]) != record["sourceVersion"]
-                    or saved.pop("recordVersion", None) != record["recordVersion"]
-                    or fingerprint(saved) != record["recordVersion"]):
-                raise ContextBlocked("context_blocked: 候选检查点校验失败")
-            if should_stop and should_stop():
-                raise Interrupted("用户请求停止，保留原上下文且未发送")
-            if record.get('workSummary'):
-                from .context_view import summary_path
-                # Native resume reads this file. Publish its summary and commit
-                # identity in ONE atomic replacement, not two independent files.
-                atomic_json(summary_path(session),record['workSummary'])
-            else:
-                # Legacy role/model pointers keep their existing format.
-                owner_key=fingerprint(dict(runId=run,role=role,modelVersion=model))[:24]
-                atomic_json(directory / ("p-"+owner_key+"-latest.json"),
-                            dict(id=ident, candidateVersion=record["candidateVersion"],runId=run,role=role,modelVersion=model))
+            records = list(directory.glob("cp-*.json"))
+            total_bytes = sum(p.stat().st_size for p in records)
+            planned_evictions = []
+            stale_pointers_by_cp: dict[str, list[Path]] = {}
+            if len(records) >= 256 or size + total_bytes > MAX_STORED_BYTES:
+                # 只保护当前仍然可回读的活动引用（生效摘要 + 归档组 + 本次运行指针），
+                # 历史已结束运行的旧 latest 指针不再永久锁死容量；且先做容量规划、绝不提前删盘。
+                protected = set()
+                try:
+                    from .context_view import summary_path
+                    summary_file = summary_path(session)
+                    if summary_file.is_file():
+                        summary_row = json.loads(read_text(summary_file))
+                        if isinstance(summary_row, dict):
+                            if isinstance(summary_row.get("checkpointId"), str):
+                                protected.add("cp-" + summary_row["checkpointId"] + ".json")
+                            for grp in summary_row.get("retiredGroups") or ():
+                                if isinstance(grp, dict) and isinstance(grp.get("checkpointId"), str):
+                                    protected.add("cp-" + grp["checkpointId"] + ".json")
+                except (OSError, ValueError, TypeError):
+                    pass
+                for ref_id in getattr(session, "context_checkpoint_refs", {}).values():
+                    if isinstance(ref_id, str) and ref_id:
+                        protected.add("cp-" + ref_id + ".json")
+                for pointer in directory.glob("p-*-latest.json"):
+                    try:
+                        prow = json.loads(read_text(pointer))
+                        if isinstance(prow, dict) and isinstance(prow.get("id"), str):
+                            cp_name = "cp-" + prow["id"] + ".json"
+                            if prow.get("runId") == run:
+                                protected.add(cp_name)
+                            else:
+                                stale_pointers_by_cp.setdefault(cp_name, []).append(pointer)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                evictable = sorted(
+                    (p for p in records if p.name not in protected),
+                    key=lambda p: p.stat().st_mtime_ns,
+                )
+                projected_count = len(records)
+                projected_bytes = total_bytes
+                for old_path in evictable:
+                    if projected_count < 256 and size + projected_bytes <= MAX_STORED_BYTES:
+                        break
+                    try:
+                        old_size = old_path.stat().st_size
+                    except OSError:
+                        continue
+                    planned_evictions.append(old_path)
+                    projected_count -= 1
+                    projected_bytes -= old_size
+                if projected_count >= 256 or size + projected_bytes > MAX_STORED_BYTES:
+                    raise ContextBlocked("context_blocked: 检查点存储已满，未删除活跃检查点")
+            new_cp_path = directory / ("cp-" + ident + ".json")
+            verified_cp = False
+            try:
+                atomic_json(new_cp_path, record)
+                # Verify the durable candidate before publishing the pointer.
+                saved = json.loads(read_text(new_cp_path))
+                if (fingerprint(saved["candidate"]) != record["candidateVersion"]
+                        or fingerprint(saved["original"]) != record["sourceVersion"]
+                        or saved.pop("recordVersion", None) != record["recordVersion"]
+                        or fingerprint(saved) != record["recordVersion"]):
+                    raise ContextBlocked("context_blocked: 候选检查点校验失败")
+                verified_cp = True
+                if should_stop and should_stop():
+                    raise Interrupted("用户请求停止，保留原上下文且未发送")
+                if record.get('workSummary'):
+                    from .context_view import summary_path
+                    # Native resume reads this file. Publish its summary and commit
+                    # identity in ONE atomic replacement, not two independent files.
+                    atomic_json(summary_path(session),record['workSummary'])
+                else:
+                    # Legacy role/model pointers keep their existing format.
+                    owner_key=fingerprint(dict(runId=run,role=role,modelVersion=model))[:24]
+                    atomic_json(directory / ("p-"+owner_key+"-latest.json"),
+                                dict(id=ident, candidateVersion=record["candidateVersion"],runId=run,role=role,modelVersion=model))
+            except BaseException as exc:
+                # 校验失败、用户取消（Interrupted）或保留未提交候选会触及/超过 256 份或字节上限时，
+                # 立即清理未提交的新候选文件，避免占满配额导致检查点列表报 context_capacity。
+                if (not verified_cp or isinstance(exc, Interrupted)
+                        or planned_evictions or len(records) + 1 >= 256
+                        or size + total_bytes > MAX_STORED_BYTES):
+                    try:
+                        new_cp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            # 只有新检查点与新指针都提交成功后，才清理被替代的旧检查点及其过期旧运行指针。
+            for old_path in planned_evictions:
+                try:
+                    old_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                for dead_ptr in stale_pointers_by_cp.get(old_path.name, ()):
+                    try:
+                        dead_ptr.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if working_view and handoff['strategy']=='tool-result-prune':
             session._context_prune_version = fingerprint(body)
         session.emit("context_compaction", role=role, state="completed", checkpointId=ident,

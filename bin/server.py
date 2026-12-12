@@ -852,15 +852,26 @@ def _save_pending(d: Path, kind: str, request: dict, *, append=False) -> bool:
     # 否则两句同时到时可能互相覆盖，后一句把前一句悄悄冲掉。
     with _QUEUE_LOCK, FileLock(d / "pending.lock"):
         if (d / PENDING_CLAIMED).exists() and not (d / PENDING_RESULT).exists():
-            return False
+            # 正常派发窗口内（当前派发进程仍在运行）允许 append=True 追加到队尾，避免连续 Steer 吃 409 queue_full；
+            # 异常重启后未确认的孤儿 claimed 仍拒绝覆写等待人工核对。
+            claimed_rec = _read_json(d / PENDING_CLAIMED, {}) or {}
+            disp = claimed_rec.get("dispatcher") or {}
+            live_dispatch = (
+                append and bool(disp.get("pid"))
+                and disp.get("pid") == os.getpid()
+                and disp.get("identity") == RT.identity(os.getpid())
+            )
+            if not live_dispatch:
+                return False
         waiting = OPS.waiting_inputs(d)
         if waiting and not append:
             return False
         try:
-            if waiting:
+            if waiting or ((d / PENDING_CLAIMED).exists() and not (d / PENDING_RESULT).exists()):
                 tail = d / OPS.PENDING_TAIL
                 tail.mkdir(exist_ok=True)
-                sequence = int(waiting[-1].stem) + 1 if waiting[-1].parent == tail else 1
+                sequence = (int(waiting[-1].stem) + 1
+                            if waiting and waiting[-1].parent == tail else 1)
                 p = tail / f"{sequence:020d}.json"
             atomic_json(p, rec)
             return True
@@ -930,6 +941,27 @@ def _run_pending(d: Path) -> None:
             if not OPS.waiting_inputs(d):
                 return
             proc = _active_proc(d)
+        # B14：若队首待办是新的插话（kind == "interrupt"），按原请求保存的 after_turn/interrupt_model
+        # 补发停止信号，并绑定当前新进程 PID 与 run_id，避免误切立即急停或被子进程迟到初始化擦掉。
+        waiting_next = OPS.waiting_inputs(d)
+        if proc is not None and waiting_next:
+            head_rec = _read_json(waiting_next[0], {}) or {}
+            if head_rec.get("kind") == "interrupt":
+                head_req = head_rec.get("request") or {}
+                after_turn = bool(head_req.get("after_turn", True))
+                interrupt_model = bool(head_req.get("interrupt_model", False))
+                try:
+                    from loop.control import request_stop
+                    request_stop(
+                        d,
+                        why="工作台用户立即插话重审" if interrupt_model else "用户追加了新的插话",
+                        after_turn=after_turn,
+                        interrupt_model=interrupt_model,
+                        target_pid=proc.pid,
+                        target_run_id=RT.read(d).get("run_id"),
+                    )
+                except Exception:
+                    pass
         _queue_after(d, proc, lambda: _run_pending(d), limit=None)
 
 
@@ -1067,7 +1099,7 @@ def _recover_pending() -> None:
         _recover_one(d)
 
 
-def _write_interrupt(d: Path, note: str) -> None:
+def _write_interrupt(d: Path, note: str, run_id=None) -> None:
     """把"中断时做到哪了"摆成材料，供重开时的规划者重新收揽。
 
     这一层**不调模型**：整理语言由重开时的规划者做（用户要的就是"从规划者重新收揽"）。
@@ -1085,6 +1117,8 @@ def _write_interrupt(d: Path, note: str) -> None:
                     r = json.loads(ln)
                 except Exception:
                     continue
+                if run_id and r.get("run_id") != run_id:
+                    continue
                 if r.get("act") == "say":
                     t = str(r.get("text") or "").strip()
                     if t:
@@ -1095,7 +1129,7 @@ def _write_interrupt(d: Path, note: str) -> None:
     except OSError:
         pass
     obj = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note,
-           "said_tail": said[-6:], "tools_tail": tools[-12:]}
+           "runId": run_id, "said_tail": said[-6:], "tools_tail": tools[-12:]}
     (d / "interrupt.json").write_text(json.dumps(obj, ensure_ascii=False, indent=2),
                                       encoding="utf-8")
 
@@ -1129,6 +1163,8 @@ def _spawn_conversation(d, args, policy, launch_intent):
 
     if (previous := PROCS.get(d.name)) is not None and previous.poll() is not None:
         _schedule_atlas_writeback(d, previous)
+    # 启动新子进程前由宿主先行清掉旧轮次遗留的 control.json，避免子进程迟到初始化时误删发给自己的停止信号。
+    CTRL.clear(d)
     grant = agent_gateway.environment(d.name)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     env.update(grant)
@@ -1219,14 +1255,14 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     launch_intent["HARNESS_SCHEDULE_NEW_TASK"] = "1"
                 kind = None
                 if steering and not (fresh_native or changing_purpose):
-                    _write_interrupt(d, text)
+                    _write_interrupt(d, text, checkpoint.get("run_id"))
                 if display is None and user_input:
-                    from loop.task_input import classify, split_answer
-                    kind = 'new' if fresh_native or changing_purpose else classify(text, checkpoint, steering=steering)
+                    from loop.task_input import classify
+                    kind = 'new' if fresh_native or changing_purpose else classify(text, checkpoint, steering=steering, directory=d)
                     launch_intent["HARNESS_TASK_INPUT_KIND"] = kind
                 if worker_wake is not None:
                     launch_intent['HARNESS_TASK_INPUT_KIND']='resume'
-                answer = split_answer(text)[0] if kind == 'answer_amend' else original
+                answer = original
                 text = projects.prepare_turn(d, text, user_input=user_input and bool(answer)
                                              and kind in {None, 'answer', 'answer_amend'},
                                              answer_text=answer, display_text=display, recovered_writes=recovered,
@@ -2624,7 +2660,8 @@ class H(BaseHTTPRequestHandler):
             if not _queue_pending(d, proc, "pause", _req):
                 return self._json({"error": "已经有一份暂停/插话在等待"}, 409)
             CTRL.request_stop(d, why=body.get("why") or "界面请求步边界暂停",
-                              after_turn=True)
+                              after_turn=True, target_pid=proc.pid,
+                              target_run_id=RT.read(d).get("run_id"))
             return self._json({"ok": True, "queued": True,
                                "note": "将在当前执行步完成后暂停；继续时会先收揽断点前的进度"})
         # 没有活动进程时也留一份步边界控制记录（命令行/探针同一条路径），

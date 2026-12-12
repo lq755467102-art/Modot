@@ -12,6 +12,7 @@ from .annotations import (
     StructuralIndex,
     fingerprint_stale,
     module_fingerprint,
+    relation_fingerprint,
     relation_stale,
     symbol_fingerprint,
 )
@@ -573,7 +574,18 @@ def _synthesize_static_flows(
     return flows
 
 
-def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=None) -> dict:
+def build_graph(
+    before,
+    after,
+    *,
+    annotations=None,
+    turn_bundle=None,
+    run_id=None,
+    legacy_before=None,
+    legacy_relation_baselines: dict[str, str] | None = None,
+    verified_legacy_keys: set[str] | None = None,
+    observed_legacy_baselines: dict[str, str] | None = None,
+) -> dict:
     """Build 4D->3D->2D->1D architecture graph + orthogonal impact + hybrid change flows."""
     delta = graph_delta(before, after, run_id=run_id)
     code_graph = delta["codeGraph"]
@@ -786,6 +798,8 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                     item["fingerprint"],
                     struct_index.fingerprint(live_sub_paths),
                     legacy_fp=module_fingerprint(live_sub_paths, file_fp),
+                    saved_path_fps=item.get("pathFps"),
+                    current_path_fps=struct_index.path_boundary_map(live_sub_paths) if item.get("pathFps") else None,
                 )
                 enriched_ai.append({**item, "stale": stale})
             subs = discover_3d_submodules(mid, paths, pair_edges, ai_submodules=enriched_ai)
@@ -1013,7 +1027,13 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             custom_name = ai_rec.get("name")
             capabilities = list(ai_rec.get("capabilities") or [])
             source = "ai"
-            stale = fingerprint_stale(ai_rec["fingerprint"], mod_fp, legacy_fp=legacy_mod_fp)
+            stale = fingerprint_stale(
+                ai_rec["fingerprint"],
+                mod_fp,
+                legacy_fp=legacy_mod_fp,
+                saved_path_fps=ai_rec.get("pathFps"),
+                current_path_fps=struct_index.path_boundary_map(paths) if ai_rec.get("pathFps") else None,
+            )
         elif config_desc:
             summary = config_desc
             source = "config"
@@ -1136,21 +1156,113 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             "externalOut": ext_out_rows,
         })
 
+    mod_paths_lookup = {m["id"]: m["paths"] for m in modules_out}
+    mod_fresh_lookup = {m["id"]: (m["annotationSource"] == "ai" and not m["stale"]) for m in modules_out}
+    sub_paths_lookup = {s["id"]: s["paths"] for s in submodules_out}
+    sub_fresh_lookup = {s["id"]: (s["annotationSource"] == "ai" and not s["stale"]) for s in submodules_out}
+    before_struct_index = (
+        StructuralIndex(before)
+        if ann_relations and before is not after and getattr(before, "revision", None) != getattr(after, "revision", None)
+        else None
+    )
+    before_mod_paths_lookup = module_paths_map(before) if before_struct_index is not None else None
+    before_sub_paths_lookup = submodule_paths_map(before) if before_struct_index is not None else None
+    legacy_before_struct_index = legacy_before_mod_paths_lookup = legacy_before_sub_paths_lookup = None
+    if ann_relations and legacy_before is not None:
+        if legacy_before.revision == after.revision:
+            legacy_before_struct_index = struct_index
+            legacy_before_mod_paths_lookup, legacy_before_sub_paths_lookup = mod_paths_lookup, sub_paths_lookup
+        elif legacy_before is before:
+            legacy_before_struct_index = before_struct_index
+            legacy_before_mod_paths_lookup = before_mod_paths_lookup
+            legacy_before_sub_paths_lookup = before_sub_paths_lookup
+        else:
+            legacy_before_struct_index = StructuralIndex(legacy_before)
+            legacy_before_mod_paths_lookup = module_paths_map(legacy_before)
+            legacy_before_sub_paths_lookup = submodule_paths_map(legacy_before, annotations=annotations)
+    sym_fp_live = {
+        s["id"]: symbol_fingerprint(s, file_fp)
+        for s in nodes
+        if s.get("change") != "removed" and s["path"] in file_fp
+    } if ann_relations else {}
+
     def _relation_note(
         src_id: str,
         dst_id: str,
         fp_lookup: dict[str, str],
         legacy_lookup: dict[str, str] | None = None,
+        paths_lookup: dict[str, list[str]] | None = None,
+        fresh_lookup: dict[str, bool] | None = None,
+        before_paths_lookup: dict[str, list[str]] | None = None,
+        legacy_before_paths_lookup: dict[str, list[str]] | None = None,
     ) -> tuple[str, bool]:
         rec = ann_relations.get(f"{src_id}->{dst_id}")
         if not rec:
             return "", False
+        boundary_fp = None
+        boundary_changed = False
+        if paths_lookup and src_id in paths_lookup and dst_id in paths_lookup:
+            src_paths = paths_lookup[src_id]
+            dst_paths = paths_lookup[dst_id]
+            boundary_fp = struct_index.relation_boundary_fingerprint(src_paths, dst_paths)
+            if not rec["fingerprint"].startswith("rel:"):
+                # 旧标注只记了两端的结构。必须匹配当时的结构，才能用那一版调用关系纠正误记。
+                legacy_key = f"{src_id}->{dst_id}\0{rec['fingerprint']}"
+                pinned_bfp = (legacy_relation_baselines or {}).get(legacy_key)
+
+                def matching_boundary(index, paths):
+                    if index is None or not paths:
+                        return None
+                    src, dst = paths.get(src_id), paths.get(dst_id)
+                    if not src or not dst:
+                        return None
+                    if relation_fingerprint(index.fingerprint(src), index.fingerprint(dst)) != rec["fingerprint"]:
+                        return None
+                    return index.relation_boundary_fingerprint(src, dst)
+
+                if legacy_before_struct_index is not None and legacy_key not in (verified_legacy_keys or ()):
+                    historical = matching_boundary(legacy_before_struct_index, legacy_before_paths_lookup)
+                    if historical:
+                        pinned_bfp = historical
+                        if observed_legacy_baselines is not None:
+                            observed_legacy_baselines[legacy_key] = historical
+                # 本次差异的起点只能用于本次比较，不一定是写下白话的版本。
+                reference = pinned_bfp or matching_boundary(before_struct_index, before_paths_lookup)
+                boundary_changed = bool(reference and reference != boundary_fp)
+                # 已核对的调用边和目标签名比文件字节更精确。注释改动可以
+                # 让文件说明过期，但不能推翻一条仍有相同调用依据的关系。
+                if not reference:
+                    dst_set = set(dst_paths)
+                    for sp in src_paths:
+                        for dp, src_sym, dst_sym, _ in struct_index.cross_edges_by_src.get(sp, ()):
+                            if dp not in dst_set:
+                                continue
+                            f_src = ann_files.get(sp)
+                            f_dst = ann_files.get(dp)
+                            if (f_src and f_src["fingerprint"] != file_fp.get(sp)) or (
+                                f_dst and f_dst["fingerprint"] != file_fp.get(dp)
+                            ):
+                                boundary_changed = True
+                                break
+                            s_src = ann_symbols.get(src_sym)
+                            s_dst = ann_symbols.get(dst_sym)
+                            if (s_src and s_src["fingerprint"] != sym_fp_live.get(src_sym) and s_src["fingerprint"] != file_fp.get(sp)) or (
+                                s_dst and s_dst["fingerprint"] != sym_fp_live.get(dst_sym) and s_dst["fingerprint"] != file_fp.get(dp)
+                            ):
+                                boundary_changed = True
+                                break
+                        if boundary_changed:
+                            break
+        endpoints_fresh = bool(fresh_lookup and fresh_lookup.get(src_id) and fresh_lookup.get(dst_id))
         stale = relation_stale(
             rec["fingerprint"],
             fp_lookup.get(src_id),
             fp_lookup.get(dst_id),
             legacy_src_fp=legacy_lookup.get(src_id) if legacy_lookup else None,
             legacy_dst_fp=legacy_lookup.get(dst_id) if legacy_lookup else None,
+            boundary_fp=boundary_fp,
+            boundary_changed=boundary_changed,
+            endpoints_fresh=endpoints_fresh,
         )
         return rec["summary"], stale
 
@@ -1174,7 +1286,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
     relations_out = []
     for sm, dm in sorted(kept_pairs):
         rec = mod_edges[(sm, dm)]
-        label, label_stale = _relation_note(sm, dm, mod_fp_map, mod_legacy_fp_map)
+        label, label_stale = _relation_note(
+            sm, dm, mod_fp_map, mod_legacy_fp_map, mod_paths_lookup, mod_fresh_lookup,
+            before_mod_paths_lookup, legacy_before_mod_paths_lookup,
+        )
         breakdown = sorted(
             rec["subBreakdown"].values(),
             key=lambda item: (-item["weight"], item["fromSub"] or "", item["toSub"] or ""),
@@ -1195,7 +1310,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                       else ("modified" if rec["added"] > 0 else "unchanged"),
         })
     for sm, dm in protocol_pairs:
-        label, label_stale = _relation_note(sm, dm, mod_fp_map, mod_legacy_fp_map)
+        label, label_stale = _relation_note(
+            sm, dm, mod_fp_map, mod_legacy_fp_map, mod_paths_lookup, mod_fresh_lookup,
+            before_mod_paths_lookup, legacy_before_mod_paths_lookup,
+        )
         relations_out.append({
             "from": sm,
             "to": dm,
@@ -1214,7 +1332,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
     # 3D submodule relations (intra-module).
     sub_relations_out = []
     for (mid, ss, ds), rec in sorted(sub_edges.items()):
-        label, label_stale = _relation_note(ss, ds, sub_fp_map, sub_legacy_fp_map)
+        label, label_stale = _relation_note(
+            ss, ds, sub_fp_map, sub_legacy_fp_map, sub_paths_lookup, sub_fresh_lookup,
+            before_sub_paths_lookup, legacy_before_sub_paths_lookup,
+        )
         sub_relations_out.append({
             "moduleId": mid,
             "from": ss,

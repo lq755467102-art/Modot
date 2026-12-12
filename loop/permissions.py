@@ -856,8 +856,9 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
     mode = _ceiling(run, active)
     validate_live()
     encoded = json.dumps(action, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    if len(encoded.encode()) > 65536 or leaks.redact(encoded)[1] or redact(action) != action:
-        raise W.Problem("security_payload", "动作参数过大或含疑似凭据，未外发", 403)
+    # 即使在 full 档也拦截高置信度真实凭据（sk-、AKIA、私钥等），但不再因 >64KiB 参数或普通代码变量名误报 403。
+    if leaks.has_high_confidence_secret(encoded):
+        raise W.Problem("security_payload", "动作参数含疑似高置信度凭据，未执行", 403)
     if mode == "full" and not human_only:
         return None
     # 检查当前会话是否已由用户授予对应的临时白名单
@@ -923,6 +924,11 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                     raise W.Problem("security_stopped", "本轮操作已停止", 403)
                 db.execute("INSERT INTO requests VALUES(?,?,?)", (grant_id, run["runId"], json.dumps(granted_row)))
             return grant_id
+
+    # B15：外部安全模型载荷校验必须先于扣减审查额度与写库登记，防止被拒动作白扣额度并永久残留在 reviewing。
+    if mode == "auto" and not human_only and use_llm:
+        if len(encoded.encode()) > 65536 or leaks.redact(encoded)[1] or redact(action) != action:
+            raise W.Problem("security_payload", "动作参数过大或含疑似凭据，未外发给外部安全审查模型", 403)
 
     row = dict(
         id=uuid.uuid4().hex,
