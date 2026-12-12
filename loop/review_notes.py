@@ -1,6 +1,6 @@
 """Optional audit metadata in the existing final reply."""
 
-# 主要引用方包括 `loop.py` 和 `scoped_roles.py`。
+# 主循环提取尾注，交付与会话进度读取公开正文。
 
 import json
 import re
@@ -9,6 +9,10 @@ from .evidence_redaction import redact
 
 START = "<harness-review-notes>"
 END = "</harness-review-notes>"
+# 实际回复有时会把首尾的 harness 都少写一个 s。只识别这对标签，不模糊匹配用户的 XML。
+_SHORT_START = "<harnes-review-notes>"
+_SHORT_END = "</harnes-review-notes>"
+_MAX_PAYLOAD = 4096
 INSTRUCTION = (
     "\n最终公开回复后，可以另起一行附上供工具审查使用的短摘要。只在收尾时附加，"
     "最多两条，每条用自然语言说明做了什么、实际结果或未能核对的事项，"
@@ -34,8 +38,26 @@ def normalize(items):
     return result
 
 
-def _unfenced_start_indices(text):
-    """Return character offsets of START markers that lie outside Markdown fenced code blocks."""
+def _marker_positions(piece, marker, prefix=""):
+    """流式和定稿共用。prefix 是当前行之前已显示的部分，可能包含行内代码的起始反引号。"""
+    pos = piece.find(marker)
+    while pos >= 0:
+        before = prefix + piece[:pos]
+        if before.startswith(("    ", "\t")):
+            return
+        ticks = None
+        for token in re.findall(r"`+", before):
+            if ticks is None:
+                ticks = token
+            elif ticks == token:
+                ticks = None
+        if ticks is None:
+            yield pos
+        pos = piece.find(marker, pos + len(marker))
+
+
+def _unfenced_start_indices(text, start):
+    """Return character offsets of the requested marker outside Markdown fenced code blocks."""
     indices = []
     fence = None
     offset = 0
@@ -49,43 +71,56 @@ def _unfenced_start_indices(text):
             elif token[0] == fence[0] and len(token) >= len(fence) and not rest.strip():
                 fence = None
         elif fence is None:
-            pos = line.find(START)
-            while pos >= 0:
-                indices.append(offset + pos)
-                pos = line.find(START, pos + len(START))
+            indices.extend(offset + pos for pos in _marker_positions(line, start))
         offset += len(line)
     return indices
 
 
 def split(text):
     raw = text or ""
-    starts = _unfenced_start_indices(raw)
+    short = _SHORT_START in raw and raw.rstrip().endswith(_SHORT_END)
+    start, end = (_SHORT_START, _SHORT_END) if short else (START, END)
+    if start not in raw:
+        return raw, []
+    starts = _unfenced_start_indices(raw, start)
     if not starts:
         return raw, []
     idx = starts[-1]
     public = raw[:idx]
-    tail = raw[idx + len(START):]
-    payload, closed, trailing = tail.partition(END)
+    tail = raw[idx + len(start):]
+    payload, closed, trailing = tail.partition(end)
     if not closed:
         # Unfinished trailing marker at the very end of the reply (no prose after it): strip marker fragment.
-        if "\n\n" not in tail and len(tail) <= 4096:
+        if "\n\n" not in tail and len(tail) <= _MAX_PAYLOAD:
             return public.rstrip(), []
         return raw, []
-    if trailing.strip() or len(payload) > 4096:
+    if trailing.strip() or len(payload) > _MAX_PAYLOAD:
         return raw, []
     try:
-        return public.rstrip(), normalize(json.loads(payload))
+        items = json.loads(payload)
+        notes = normalize(items)
     except (ValueError, RecursionError):
-        return public.rstrip(), []
+        return (raw if short else public.rstrip()), []
+    if short and (not notes or len(notes) != len(items)):
+        return raw, []
+    return public.rstrip(), notes
+
+
+def _possible_short_trailer(suffix):
+    """错拼标签还可能是正文。只暂留可能构成尾注的片段，有后文或结构不符就恢复显示。"""
+    payload = suffix[len(_SHORT_START):]
+    if _SHORT_END in payload:
+        public, notes = split(suffix)
+        return not public and bool(notes)
+    return (len(payload) <= _MAX_PAYLOAD + len(_SHORT_END)
+            and (not payload.strip() or payload.lstrip().startswith("[")))
 
 
 class PublicStream:
-    """Hold only a possible marker prefix outside fenced code blocks, while always hiding internal protocol markers."""
+    """只在代码块外识别审查尾注，保留用户要看的代码示例。"""
 
-    def __init__(self, forward, *, private_start=()):
+    def __init__(self, forward):
         self.forward = forward
-        self.private_markers = tuple(private_start)
-        self.markers = (START, *self.private_markers)
         self.pending = ""
         self.private = False
         self._fence = None
@@ -101,11 +136,6 @@ class PublicStream:
             self._fence = token
         elif token[0] == self._fence[0] and len(token) >= len(self._fence) and not rest.strip():
             self._fence = None
-
-    def _active_markers(self):
-        # G3：代码围栏内允许字面 <harness-review-notes> 示例实时流式输出，
-        # 但内部角色通道标记（如 reviewer 的 <harness-review-verdict>）即使在未闭合代码围栏内也必须始终拦截隐藏。
-        return self.private_markers if self._fence is not None else self.markers
 
     def add(self, kind, value):
         if kind == 'interrupted':
@@ -127,31 +157,32 @@ class PublicStream:
         n = len(text)
         while pos < n:
             nl = text.find("\n", pos)
-            active = self._active_markers()
+            active = () if self._fence is not None else (START, _SHORT_START)
+            piece = text[pos:nl + 1] if nl >= 0 else text[pos:]
+            first = min((idx for marker in active
+                         for idx in _marker_positions(piece, marker, self._line)), default=None)
+            if first is not None:
+                emit_parts.append(piece[:first])
+                if piece.startswith(_SHORT_START, first):
+                    self._line += piece[:first]
+                    suffix = text[pos + first:]
+                    if _possible_short_trailer(suffix):
+                        self.pending = suffix
+                        break
+                    emit_parts.append(_SHORT_START)
+                    self._line += _SHORT_START
+                    pos += first + len(_SHORT_START)
+                    continue
+                self.private = True
+                break
             if nl >= 0:
-                piece = text[pos:nl + 1]
                 pos = nl + 1
                 full_line = self._line + piece
-                starts = [idx for marker in active if (idx := piece.find(marker)) >= 0]
-                if starts:
-                    self.private = True
-                    head = piece[:min(starts)]
-                    if head:
-                        emit_parts.append(head)
-                    break
                 emit_parts.append(piece)
                 self._update_fence(full_line)
                 self._line = ""
             else:
-                piece = text[pos:]
                 pos = n
-                starts = [idx for marker in active if (idx := piece.find(marker)) >= 0]
-                if starts:
-                    self.private = True
-                    head = piece[:min(starts)]
-                    if head:
-                        emit_parts.append(head)
-                    break
                 hold = 0
                 if active:
                     limit = min(len(piece), max(map(len, active)) - 1)
@@ -172,6 +203,8 @@ class PublicStream:
             self.forward(kind, out)
 
     def flush(self):
+        if self.pending.startswith(_SHORT_START):
+            self.pending, _ = split(self.pending)
         if self.pending:
             self.forward("text", self.pending)
             self._line += self.pending

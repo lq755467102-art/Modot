@@ -82,13 +82,32 @@ def _record_tool_prelude(reply, turn, *, audit_enabled, record, continuing=False
 
 
 _LIST_ITEM = re.compile(r"^ {0,3}(\d+[.)、])(?=\s|$)")
+_RESTART_NOTICE = re.compile(
+    r"从?第[ \t]*(\d+)[ \t]*行(?:从这里)?开始(?:完整)?重写"
+    r"(?:[，,][ \t]*(?:之后)?继续到第[ \t]*\d+[ \t]*行)?[。.:：]?"
+)
+
+
+def _cut_list_item(prefix: str) -> re.Match[str] | None:
+    """只对正文列表请求重写末行。代码里的编号和缩进要原样拼接。"""
+    item = _LIST_ITEM.match(prefix.rsplit('\n', 1)[-1])
+    if not item:
+        return None
+    fence = None
+    for marker in re.finditer(r"^ {0,3}(`{3,}|~{3,})(.*)$", prefix, re.M):
+        token, rest = marker.groups()
+        if fence is None:
+            fence = token
+        elif token.startswith(fence) and not rest.strip():
+            fence = None
+    return item if fence is None else None
 
 
 def _continuation_prompt(prefix: str) -> str:
     prompt = '上一段回复因达到单次输出长度上限而截断。请紧接刚才未完之处继续输出剩余内容，不要重复前文。'
-    item = _LIST_ITEM.match(prefix.rsplit('\n', 1)[-1])
+    item = _cut_list_item(prefix)
     if item:
-        prompt += f'末行从编号 {item[1]} 开始。请从这个编号开始完整重写末行，保留已有文字，再继续后面的内容。'
+        prompt += f'末行从编号 {item[1]} 开始。请直接从这个编号开始完整重写末行，保留已有文字，再继续后面的内容。编号前不要加说明或过渡句。'
     else:
         prompt += '新内容会直接拼在上一段末尾，请先补完截断的那一行，再按原格式换行。'
     return prompt + '如果中途调用工具，拿到结果后继续接着正文写。'
@@ -97,8 +116,16 @@ def _continuation_prompt(prefix: str) -> str:
 def _stitch_continuation(prefix: str, text: str) -> str:
     """只消除断点处逐字重复的编号行前缀。若模型已换项，保留原文并分行。"""
     last = prefix.rsplit("\n", 1)[-1]
-    item = _LIST_ITEM.match(last)
+    item = _cut_list_item(prefix)
     if item:
+        # 有些回复在重写编号行前另起一句报进度。只有编号和整个断点
+        # 都能对上才去掉这句，不能在后文里搜索重复片段并丢掉中间的正文。
+        lead, _, rest = text.lstrip('\r\n').partition('\n')
+        notice = _RESTART_NOTICE.fullmatch(lead.strip())
+        if notice and notice[1] == item[1][:-1]:
+            restart = rest.lstrip('\r\n')
+            if restart.startswith(last) and _LIST_ITEM.match(restart):
+                return prefix + restart[len(last):]
         if text.startswith(last):
             text = text[len(last):]
         elif last == item[0] and text.startswith(last[-1] + " "):
@@ -259,10 +286,12 @@ def _prepare_model_messages(session, messages, *,
 
     from .subtasks import result_messages_for_request
     from .video_inputs import for_run
+    from .desktop_tools import prune_request_messages
 
     request_messages = result_messages_for_request(session, messages)
     if session is not None:
         request_messages = for_run(request_messages, session.run_id, origins=origins)
+    request_messages = prune_request_messages(request_messages, keep_uia=1, keep_images=2, origins=origins)
     if not attachment_send:
         return request_messages
 
@@ -431,12 +460,21 @@ def _record_tool_result(job, result, *, session, turn, elapsed_ms, snapshot_id,
             summary = describe(name, args)
         except Exception:
             summary = ""
+    background_desktop = (
+        name in {"desktop_wait", "desktop_request_input"}
+        and is_object and result.get("background") is True
+    )
     background = (
-        name in {"run_project_check", "run_project_shell"}
-        and check_pending(result) and not check_reused(result)
+        (
+            name in {"run_project_check", "run_project_shell"}
+            and check_pending(result) and not check_reused(result)
+        )
+        or background_desktop
     )
     state = None
-    if background:
+    if background_desktop:
+        state = "running"
+    elif background:
         state = "unknown" if result["execution"]["state"] == "unknown" else "running"
     ok = bool(result.get("ok")) if is_object else None
     path = (tool_output.get("path") or tool_output.get("written") or tool_output.get("edited")) if is_object else None
@@ -444,12 +482,22 @@ def _record_tool_result(job, result, *, session, turn, elapsed_ms, snapshot_id,
         {"add": result.get("diff_add"), "del": result.get("diff_del"), "file": diff_file}
         if diff_file else None
     )
+    desktop_meta = None
+    if isinstance(name, str) and name.startswith("desktop_") and is_object:
+        from . import desktop_tools as _DESKTOP_TOOLS
+
+        desktop_meta = _DESKTOP_TOOLS.event_meta(name, args, result)
+    extra_fields = {}
+    if desktop_meta is not None:
+        extra_fields["desktopMeta"] = desktop_meta
+        if desktop_meta.get("operationId"):
+            extra_fields["operationId"] = desktop_meta["operationId"]
     record(
         "tool", action_id=job["action_id"], tool=name, args=args, state=state,
         backgroundPending=background, turn=turn, ok=ok, summary=summary,
         snap=snapshot_id, diff=diff, out=_brief(tool_output, name),
         ctx_chars=min(len(payload), 4000), elapsed_ms=elapsed_ms, call_id=job["cid"],
-        parallel=parallel, path=path,
+        parallel=parallel, path=path, **extra_fields,
     )
     if notify_hooks:
         # PostToolUse observes the result. A failing hook cannot interrupt the run.
@@ -512,9 +560,8 @@ def _tool_result_message(job, result, *, session, turn, run_id, native, registry
 
 
 # `outcome` 是本次运行已结算的结果，`messages` 是供下次续跑的消息对象。先落盘，再发结束事件。
-# 由外层负责交付时，本函数只登记执行者结束，整个会话仍可处于运行状态。
 def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
-                     role_coordinator, execution_core, defer_outcome, record):
+                     execution_core, record):
     """Persist the run checkpoint before announcing the end or invoking Stop."""
     status = outcome["status"]
     turns = outcome["turns"]
@@ -522,44 +569,35 @@ def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
     if session is not None:
         question = next((row for row in reversed(actions) if row.get("act") == "ask_human"), {})
         try:
-            deferred = bool(role_coordinator or defer_outcome)
             session.save(**dict(
-                outcome, run_id=run_id, status="running" if deferred else status,
+                outcome, run_id=run_id,
                 public_reply_persisted=True,
                 waitQuestion=status == "needs_human" and bool(question),
                 waitConflictId=question.get("memoryConflictId") if status == "needs_human" else None,
                 task=task, msgs=[message.dump() for message in messages],
             ))
-            if role_coordinator:
-                role_coordinator.executor_done(status, turns, why, outcome["final"])
             if execution_core:
                 execution_core.finish(status, outcome["verify"], why)
-            if getattr(session, "worker_contract", False) and not deferred:
+            if getattr(session, "worker_contract", False):
                 from .worker_plugins import parent_finished
 
                 parent_finished(session, status)
-            # A deferred outcome closes only the executor attempt.
-            session.emit(
-                "role_attempt_end" if deferred else "end", run_id=run_id,
-                status=status, turns=turns, why=why or "",
-                **({"role": "executor"} if deferred else {}),
-            )
+            session.emit("end", run_id=run_id, status=status, turns=turns, why=why or "")
         except Exception as error:
             record("session_save_failed", error="%s: %s" % (type(error).__name__, error))
 
     # Stop also covers sessionless runs and runs ending to wait for the user.
     try:
-        if not (role_coordinator or defer_outcome):
-            for hook in _HOOKS.run("Stop", {
-                "event": "Stop", "status": status, "turns": turns, "why": (why or "")[:400],
-                "session": str(getattr(session, "dir", "") or ""),
-            }, Path.cwd()):
-                record("hook", **hook, note=_HOOKS.brief(hook))
+        for hook in _HOOKS.run("Stop", {
+            "event": "Stop", "status": status, "turns": turns, "why": (why or "")[:400],
+            "session": str(getattr(session, "dir", "") or ""),
+        }, Path.cwd()):
+            record("hook", **hook, note=_HOOKS.brief(hook))
     except Exception:
         pass
 
 
-def _record_run_failure(error, *, review, runtime_completion, record):
+def _record_run_failure(error, *, review, executor_only, record):
     """Record the recovery event and select which run outcome to publish."""
     from .context_manager import ContextBlocked
     from .execution_policy import BudgetExhausted
@@ -567,7 +605,7 @@ def _record_run_failure(error, *, review, runtime_completion, record):
 
     if review and review.active and isinstance(error, (BudgetExhausted, ProviderError, ContextBlocked)):
         return "review", True
-    if runtime_completion and isinstance(error, ProviderError) and error.kind == 'budget':
+    if executor_only and isinstance(error, ProviderError) and error.kind == 'budget':
         record('model_output_truncated', role='executor', reason=str(error))
         return "budget", True
     if isinstance(error, ProviderError) and error.kind == 'recovery_exhausted':
@@ -593,8 +631,8 @@ def run(task: str, provider, registry, verify, *,
         tool_timeout: float | None = None, on_delta=None, on_flush=None, policy=None,
         watch=None, peer=None, inbox=None,
         compact_at: int = 0, compact_cfg: dict | None = None,
-        ctx_limit: int = 0, task_message=None, handoff_notice_at=None, role_coordinator=None,
-        defer_outcome=False, executor_only=False, execution_core=None, system_fragments=None,
+        ctx_limit: int = 0, task_message=None,
+        executor_only=False, execution_core=None, system_fragments=None,
         input_images=(), submission_message=None, submission_attachments=()) -> dict:
     """跑一轮。返回结果 dict，不抛异常（除非 provider 自己炸）。
 
@@ -681,8 +719,6 @@ def run(task: str, provider, registry, verify, *,
     status = "budget"
     final = ""
     last_verify = None
-    runtime_completion = bool(getattr(role_coordinator, 'runtime_completion', False)
-                              or executor_only and role_coordinator is None)
 
     # ★ 门禁。没传 policy 时**按默认档围住**，不再退回 trusted。
     #   原来这里是 `Policy("trusted")`，理由是"兼容现有用例"——
@@ -724,7 +760,7 @@ def run(task: str, provider, registry, verify, *,
 
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
     from . import project_delivery, project_task_view
-    project_owner = Path(session.dir).name if executor_only and execution_core and not role_coordinator and session else None
+    project_owner = Path(session.dir).name if executor_only and execution_core and session else None
     hold_text = False
     tool_text_retries = 0
     length_continued = False
@@ -759,7 +795,7 @@ def run(task: str, provider, registry, verify, *,
     review = None
     review_reason = None
     continuous_delegation = getattr(session, "continuous_delegation", False)
-    if executor_only and execution_core and not role_coordinator and not continuous_delegation:
+    if executor_only and execution_core and not continuous_delegation:
         try:
             review = CompletionReview.enabled(session, _run_id)
         except (OSError, ValueError, KeyError, TypeError):
@@ -887,8 +923,6 @@ def run(task: str, provider, registry, verify, *,
                 last_verify = dict(last_verify or {}, codeChecks=summary)
                 if summary["status"] != "checked":
                     last_verify["ok"] = False
-                    if st == "success" and not (runtime_completion or getattr(role_coordinator, "serial_review", False)):
-                        st, why = "paused", "当前交付版本检查尚未通过或完成"
                     if not execution_core:
                         note = "当前交付版本仍有未通过、未运行或未确认的检查。请以对应版本的回执为准。"
                         gaps=[gap.get('text','') for row in summary.get('resources',[]) for gap in row.get('pending',[])]
@@ -901,8 +935,6 @@ def run(task: str, provider, registry, verify, *,
                         or any(row["status"] == "unknown" for row in summary["resources"])):
                     st, why = "paused", "检查或工作区版本尚未核实，保留进度"
                 rec("executor_verification", **summary)
-                if role_coordinator:
-                    role_coordinator.state["executorChecks"] = summary
             if st == "success" and not continuous_delegation and (task_input := getattr(session, "task_input", None)):
                 from .delivery_review import executor_gate
 
@@ -922,14 +954,10 @@ def run(task: str, provider, registry, verify, *,
                             if row["status"] not in {"passed", "confirmed"}]
                     why = "必验项尚无当前版本证据" + ("：" + "、".join(gaps[:5]) if gaps else "")
                     last_verify["reason"] = why
-                    if not (runtime_completion or getattr(role_coordinator, "serial_review", False)):
-                        st = "paused"
                     if not review_reason:
                         rec("say", role="executor", text=why, attempt_id=_execution_attempt_id)
                         final = (final + "\n\n" + why).strip()
                         msgs.append(Msg("assistant", content=why))
-                if role_coordinator:
-                    role_coordinator.state["executorAcceptance"] = gate
         return st, why
 
     def _prepare_run_end(st, turns, why):
@@ -978,8 +1006,7 @@ def run(task: str, provider, registry, verify, *,
         outcome = dict(status=st, turns=turns, why=why, final=final, verify=last_verify)
         _publish_run_end(
             session, outcome, run_id=_run_id, task=task, messages=msgs, actions=actions,
-            role_coordinator=role_coordinator, execution_core=execution_core,
-            defer_outcome=defer_outcome, record=rec,
+            execution_core=execution_core, record=rec,
         )
         return _finish(actions=actions, trace_path=trace_path, trace=trace, **outcome)
 
@@ -1008,8 +1035,7 @@ def run(task: str, provider, registry, verify, *,
             return True
 
         timeout = max(0, review.time_left()) if review and review.active else None
-        result = subtasks.join(session, should_stop, cancel_pending, timeout=timeout, wait=wait,
-                               wait_unscoped=bool(role_coordinator), accept=accept)
+        result = subtasks.join(session, should_stop, cancel_pending, timeout=timeout, wait=wait, accept=accept)
         if result:
             action = uuid.uuid4().hex
             rec('action', action_id=action, tool='harness_join_subtasks', actor='harness', role='executor', state='running', args={}, startedAt=time.time())
@@ -1065,17 +1091,9 @@ def run(task: str, provider, registry, verify, *,
     import threading as _threading
     _tool_cancel = _threading.Event()
     closed_verification = None
-    completion_reminders = 0
-    repairing = False
-    if role_coordinator and role_coordinator.handoff_deadline is not None:
-        reserved_notice = role_coordinator.handoff_deadline - role_coordinator.handoff_check_lead
-        handoff_notice_at = min(reserved_notice, handoff_notice_at) if handoff_notice_at is not None else reserved_notice
-
-    def handoff_due(lead=0):
-        return bool(role_coordinator and role_coordinator.handoff_due(repairing=repairing, lead=lead))
 
     def stop_model():
-        return bool((_stop_model and _stop_model()) or handoff_due() or review and review.timed_out())
+        return bool((_stop_model and _stop_model()) or review and review.timed_out())
 
     def wait_for_background(turn):
         from . import corrections
@@ -1088,6 +1106,9 @@ def run(task: str, provider, registry, verify, *,
                 return 'stopped'
             pending, delivered = execution_core.awaited_background(msgs)
             if delivered:
+                from . import desktop_tools as _DESKTOP_TOOLS
+
+                _DESKTOP_TOOLS.reconcile_completed_waits(session.dir, rec, turn)
                 rec('background_wait', role='executor', state='ready', turn=turn)
                 return 'continue'
             if not pending:
@@ -1138,7 +1159,7 @@ def run(task: str, provider, registry, verify, *,
     def _handle_waits_before_final_reply(turn, reply):
         """Collect pending work or prepare review before publishing a final reply."""
         nonlocal review_reason
-        if execution_core and not role_coordinator:
+        if execution_core:
             # A proposed final reply can race a child. Give the parent its
             # actual result before publishing a final or evaluating delivery.
             children = _join_children(native_only=True, before_delivery=Msg("assistant", content=reply.text))
@@ -1151,17 +1172,14 @@ def run(task: str, provider, registry, verify, *,
                         return True, _done("needs_human", turn, why="收尾复核等待子任务到期，保留已确认的回执")
                     return True, _done("needs_human", turn, why="子任务状态无法确认，不继续或重放")
                 return True, None
-        if project_owner:
+        if project_owner or execution_core:
             background = wait_for_background(turn)
             if background == 'continue':
                 return True, None
             if background == 'stopped':
                 if review and review.timed_out():
                     return True, finish_review(turn, 'deadline')
-                paused = pause_or_handoff(turn, "已暂停会话，后台操作由宿主继续管理")
-                if paused is not None:
-                    return True, paused
-                return True, None
+                return True, _done("paused", turn, why="已暂停会话，后台操作由宿主继续管理")
         if review is not None:
             if (should_stop and should_stop()) or (_stop_step and _stop_step()):
                 return True, _done("paused", turn, why="收到停止请求，保留检查回执")
@@ -1198,27 +1216,6 @@ def run(task: str, provider, registry, verify, *,
         if review_reason != 'final_reply' and not buffered_final:
             msgs.append(Msg("assistant", content=reply.text))
 
-    def _handle_completion_declaration(turn):
-        """Continue or pause when a required delivery declaration is missing."""
-        nonlocal completion_reminders
-        if role_coordinator:
-            from .execution_completion import ready as execution_ready
-            if not execution_ready(role_coordinator):
-                from .execution_completion import wait_for_assistance
-                if wait_for_assistance(role_coordinator, should_stop):
-                    completion_reminders = 0
-                    msgs.append(Msg('user', '在途复核已有结果或补丁，请核对下一上下文中的回执继续处理。remaining只列执行者未完成的工作；等待复核不必重复输出进展，也不表示验收已通过。'))
-                    return True, None
-                completion_reminders += 1
-                rec("execution_continuation", reason="completion_not_declared", turn=turn)
-                if completion_reminders >= 3:
-                    return True, _done("paused", turn, why="执行者未提交当前版本的完整交付声明；保留进度，未进入阻塞式复核")
-                msgs.append(Msg("user", "这是中间进展，尚未声明当前版本已实现全部要求。继续完成剩余工作；"
-                    "准备最终交付时先用 report_execution_status(status='ready',summary=...,remaining=[])。"
-                    "仍有待办时用 in_progress；真实缺少用户决策才 ask_human。不要把未完成摘要直接当交付。"))
-                return True, None
-        return False, None
-
     def _verify_final_reply(turn, reply):
         """Record the verdict and self-check; ask for help if a non-project criterion is blocked."""
         nonlocal last_verify
@@ -1226,16 +1223,7 @@ def run(task: str, provider, registry, verify, *,
         last_verify = v
         rec("verify", ok=bool(v.get("ok")), reason=str(v.get("reason", ""))[:200])
 
-        # ★★ 实时核验（2026-10-29 身份改成 `check` = 执行者的**自检**）。
-        #   它原来标成 `benni`（测试者），于是界面上写"测试者在过程中复核" ——
-        #   而按三条 loop 串行的模型，测试者是执行者停下来**之后**才登场的另一条线。
-        #   自检属于执行层：它看的是"我刚说的这句和我这一轮做过的动作对不对得上"，
-        #   用的是这一层自己的判据，所以它留在循环里不会验到过期的东西。
-        #   用户的原话：「我之前构想的不是测试者可以一直跟进执行者的输出来做实时核验和反驳的吗？
-        #   搞到最后还是只有最终输出完了才会开始读上下文进行反驳？」
-        #   ⇒ 收尾那次（review.py）保留，用来看全局；这里补"过程中"，
-        #     看的是"它刚说的这句"和"它这一轮真做过的动作"对不对得上。
-        #   ★ 异常一律吞掉：复核是锦上添花，不许因为它挂了把正在跑的任务带崩。
+        # 可选自检只记录本步观察，不触发另一轮模型调用。
         if watch is not None and (reply.text or "").strip():
             try:
                 _notes = watch(reply.text.strip(), actions, v, turn, msgs)
@@ -1258,66 +1246,17 @@ def run(task: str, provider, registry, verify, *,
             )
         return v, None
 
-    def _handle_deliveries_before_run_end(turn):
-        """Consume late input and resolve any pending work before ending this run."""
-        nonlocal repairing, review_boundary, closed_verification
-        # A human correction arriving during the final reply gets a new
-        # model turn at this boundary; receiving it never means work is done.
-        if review is None and _CORRECTIONS.deliver(session, msgs, _run_id, turn):
-            return True, None
-        if runtime_completion and role_coordinator:
-            # Like a stopping inbox check: consume results already delivered
-            # while the final response streamed, without waiting for or
-            # launching another helper job merely to satisfy a declaration.
-            before_feedback = len(msgs)
-            delivery = role_coordinator.feedback(msgs, settling=True)
-            from .assistant_patches import pending as pending_patches
-            patch_notice = any(str(m.content).startswith('[context-update:assistant-patches:')
-                               for m in msgs[before_feedback:])
-            if delivery or patch_notice and pending_patches(role_coordinator):
-                if _checkpoint(turn) and delivery:
-                    role_coordinator.acknowledge(delivery)
-                return True, None
-        if role_coordinator:
-            if children := _join_children():
-                if children.get("unknown"):
-                    return True, _done("needs_human", turn, why="子任务状态无法确认，不继续或重放")
-                return True, None
-            _checkpoint(turn)
-            decision, reason = role_coordinator.delivery_gate(final, turn)
-            if decision == "repair" and not (should_stop and should_stop()):
-                repairing = True
-                review_boundary = True
-                closed_verification = None
-                return True, None
-            if decision != "pass":
-                return True, _done("paused", turn, why=reason)
-        return False, None
-
     def _finish_final_reply(turn, reply, verification):
         """Finish the run with the original reply and its recorded verification result."""
         nonlocal final
-        if verification.get("ok") or runtime_completion:
+        if verification.get("ok") or executor_only:
             final = reply.text
             return _done("success", turn)
 
-        # ★★ 判据没过：**不再喂回去，直接结束**。
-        #
-        #   用户的原话：「前面说到的两轮判定，严格按照 claude code 和 codex 的做法去做，
-        #   不要我们自己自创」。
-        #
-        #   同行（Claude Code / Codex）的做法就是：**模型不再调用工具、给出最终回复
-        #   就是完成**。它们没有"起草判据 → 判定 → 自动重试"这种循环 ——
-        #   测试是 agent 自己决定跑不跑、自己看输出、自己判断。
-        #   我们原来那个"判据不过就喂回去一次"，是自创的，而且刚好造成两个后果：
-        #     ① 判据本身太严（比如要求全量验收全绿，而它在当前环境本来就红）
-        #        ⇒ 每次都白跑一轮，用户看到的正是"基本上每次都要输出两次"；
-        #     ② 判据写得松 ⇒ 首轮就过，等于没判。
-        #   ⇒ 现在：判据只**如实记录**，不驱动重试。
-        #     真没做完，由测试者（复核）去指出来 —— 那是它的活，不是判据的活。
+        # 独立 CLI 的判据未通过时保留结果，不自动重试。
         rec("verify_unmet", reason=str(verification.get("reason") or "")[:200],
-            note="判据未过；按同行的做法不自动重试，如实记录后交给复核")
-        return _done("paused" if executor_only else "success", turn,
+            note="判据未过，已记录结果，不自动重试")
+        return _done("success", turn,
                      why="模型给出了最终答复；判据未过（%s）——如实记录，没当通过"
                          % str(verification.get("reason") or "")[:120])
 
@@ -1408,7 +1347,7 @@ def run(task: str, provider, registry, verify, *,
 
     def _plan_tool_jobs(turn, calls, action_ids, soft_denied=None):
         """Plan jobs in call order, returning None if repetition blocks the batch."""
-        nonlocal same, last_sig, review_boundary
+        nonlocal same, last_sig
         # ── 这一批调用：**先分类，再执行** ─────────────────────
         #   为什么必须"先分类"：并发之后执行顺序不再等于调用顺序，
         #   而 stuck 判据（同工具同参数连续 N 次）是**依赖顺序**的。
@@ -1444,24 +1383,17 @@ def run(task: str, provider, registry, verify, *,
                           "action_id": action_ids[id(call)],
                           "bad": bad_call, "denied_reason": (soft_denied or {}).get(id(call)),
                           "tool": registry.get(name)})
-        review_boundary = bool(role_coordinator and any(j["name"] == "run_project_check"
-                                                       and not j["args"].get("capture_changes") for j in jobs)
-                               and role_coordinator.pause_check_for_feedback())
-        if review_boundary:
-            same, last_sig = 0, None
         return jobs
 
     def _check_turn_start(turn):
         """Return an outcome if child state, Stop, or review limits end the run here."""
-        children = _join_children(wait=not (execution_core or role_coordinator))
+        children = _join_children(wait=not execution_core)
         if children and children.get('unknown'):
             return _done('needs_human', turn-1, why='子任务状态无法确认，不继续或重放')
         # ★ 第五个出口：paused。放在**每轮开头**问，因为它最便宜 ——
         #   已经发出去的模型调用收不回来，但还没发的那次可以省掉。
-        if handoff_due() or should_stop is not None and should_stop():
-            paused = pause_or_handoff(turn - 1, "收到停止请求；状态已存档，可以 --resume 接着跑")
-            if paused is not None:
-                return paused
+        if should_stop is not None and should_stop():
+            return _done("paused", turn - 1, why="收到停止请求；状态已存档，可以 --resume 接着跑")
         if review and review.active:
             if review.timed_out():
                 return finish_review(turn - 1, 'deadline')
@@ -1471,22 +1403,17 @@ def run(task: str, provider, registry, verify, *,
 
     def _prepare_turn_request(turn):
         """Collect pending turn updates and prepare the model request."""
-        nonlocal handoff_notice_at, recovered_transport, review_boundary
-        if handoff_notice_at is not None and time.monotonic() >= handoff_notice_at:
-            handoff_notice_at = None
-            rec("handoff_notice", role="executor", turn=turn)
-            msgs.append(Msg("user",
-                "Harness 运行提醒：规划与执行窗口即将结束。根据当前版本的回执尽快交接。"
-                "核心改动形成可验收候选后，请直接提交结果和未验证项，由测试者独立复核。"
-                "若仍有具体产品失败，优先修复它。不要再跑宽测、版本查询或收集测试来延长诊断。"
-                "未完成就明确写出当前改动、已知失败和剩余工作，不要宣称通过。"))
+        nonlocal recovered_transport
         # Legacy byte-estimate compaction is intentionally retired. The
         # provider boundary is the only owner of actual-limit compaction.
         background_pending = []
         if execution_core:
             execution_core.feedback(msgs)
-            if project_owner:
-                background_pending, _ = execution_core.awaited_background(msgs)
+            background_pending, _delivered = execution_core.awaited_background(msgs)
+            if _delivered:
+                from . import desktop_tools as _DESKTOP_TOOLS
+
+                _DESKTOP_TOOLS.reconcile_completed_waits(session.dir, rec, turn)
             from .runtime_facts import refresh
             refresh(execution_core,msgs)
             from .workspace_instructions import refresh as refresh_instructions
@@ -1497,10 +1424,7 @@ def run(task: str, provider, registry, verify, *,
             append_update(msgs, 'model-network-recovered', json.dumps(recovered_transport, ensure_ascii=False),
                 prefix='宿主记录：上一次模型连接曾中断。宿主按原请求重连，现已收到完整响应，可沿已保存的任务状态继续。')
             recovered_transport = None
-        review_ids = role_coordinator.feedback(msgs, validation=review_boundary) if role_coordinator else []
-        if _checkpoint(turn) and review_ids:
-            role_coordinator.acknowledge(review_ids)
-        review_boundary = False
+        _checkpoint(turn)
         if on_turn is not None:
             try:
                 on_turn(turn)
@@ -1661,23 +1585,8 @@ def run(task: str, provider, registry, verify, *,
                 reasoning_more=len(_rs) > 3000,
                 reasoning_chars=len(_rs))
 
-    def pause_or_handoff(turn, why):
-        closing = bool(role_coordinator and role_coordinator.work_expired())
-        if closing or handoff_due():
-            intent = next((m.content for m in reversed(msgs)
-                           if m.role == "assistant" and isinstance(m.content, str) and m.content.strip()), "")
-            _checkpoint(turn)
-            rec("review_budget_handoff", role="executor", turn=turn, closing=closing)
-            role_coordinator.publish_checkpoint(intent or "复核最后确认的改动。", closing=closing)
-            if not closing and not (should_stop and should_stop()):
-                _tool_cancel.clear()
-                msgs.append(Msg("user", "已到保底交接点。测试者可复核已封存的候选，你仍可继续实现。"
-                                         "收到已复现的发现时核对并修正，交付时由测试者验收当前版本。"))
-                return None
-        return _done("paused", turn, why=why)
-
     def _request_turn_reply(turn, call_msgs, schemas, public_stream):
-        """Return a model reply, a run outcome, or a signal to advance after handoff."""
+        """Return a model reply, a run outcome, or a request to retry a malformed tool response."""
         try:
             return _request_model_reply(call_msgs, schemas, public_stream), None, False
         except TypeError as _e:
@@ -1711,8 +1620,7 @@ def run(task: str, provider, registry, verify, *,
                 note="模型调用期间被要求停止；这一次的 token 已经花掉")
             if review and review.timed_out():
                 return None, finish_review(turn, 'deadline'), False
-            paused = pause_or_handoff(turn - 1, "模型调用期间收到停止请求")
-            return None, paused, paused is None
+            return None, _done("paused", turn - 1, why="模型调用期间收到停止请求"), False
 
     def _execute_tool_job(_j, *, turn, batch_wait, snapshots):
         """Run a job with its thread-local call identity and stop callback."""
@@ -1720,20 +1628,8 @@ def run(task: str, provider, registry, verify, *,
             rec("action", action_id=_j["action_id"], tool=_j["name"], state="cancelled_before_start")
             return ({"ok": False, "error": "因暂停未执行",
                      "execution_state": "cancelled_before_start"}, 0)
-        ordinary_check = _j["name"] == "run_project_check" and not _j["args"].get("capture_changes")
-        if ordinary_check and review_boundary:
-            rec("action", action_id=_j["action_id"], tool=_j["name"], role="executor",
-                state="cancelled_before_start", reason="先处理本批独立复核发现")
-            return ({"ok": False, "code": "review_batch_pending", "execution_state": "cancelled_before_start",
-                     "error": "检查尚未启动。先处理下一步汇总的独立复核发现，再提交检查。"}, 0)
-        if ordinary_check and handoff_due(lead=35):
-            rec("action", action_id=_j["action_id"], tool=_j["name"], role="executor",
-                state="cancelled_before_start")
-            return ({"ok": False, "code": "review_window_reserved",
-                     "error": "剩余时间留给候选送审，请用已有回执交接",
-                     "verification": {"status": "not_run", "revision": _j["args"].get("expected_revision")}}, 0)
         _prev = _TOOLS.set_stop(lambda: _tool_cancel.is_set() or bool(_stop_step and _stop_step())
-                                or ordinary_check and handoff_due() or review and review.timed_out())
+                                or review and review.timed_out())
         identity = dict(runId=_run_id, actionId=_j["action_id"],
                         sessionId=Path(session.dir).name if getattr(session, "dir", None) else None,
                         tool=_j["name"], role="executor")
@@ -1767,11 +1663,19 @@ def run(task: str, provider, registry, verify, *,
             if tool_waits(result):
                 batch_wait.set()
             reused_check = check_reused(result)
-            background_process = _j['name'] in {'run_project_check','run_project_shell'} and check_pending(result) and not reused_check
+            background_desktop = (
+                _j["name"] in {"desktop_wait", "desktop_request_input"}
+                and isinstance(result, dict) and result.get("background") is True
+            )
+            background_process = (
+                (_j['name'] in {'run_project_check','run_project_shell'} and check_pending(result) and not reused_check)
+                or background_desktop
+            )
             if (review and _j['name'] == 'run_project_check' and background_process and result['execution']['state'] == 'starting'
                     and isinstance(resource_id := _j['args'].get('resource_id'), str)):
                 review.preparing_resources.add(resource_id)
-            state = ("unknown" if background_process and result['execution']['state']=='unknown' else
+            state = ("running" if background_desktop else
+                     "unknown" if background_process and result['execution']['state']=='unknown' else
                      "running" if background_process else
                      "waiting_approval" if isinstance(result, dict) and result.get("needs_human") else
                      "cancelled_before_start" if isinstance(result, dict) and result.get("code") in {
@@ -1785,7 +1689,16 @@ def run(task: str, provider, registry, verify, *,
             impact = (dict(reused=True, operationId=result['operationId'],
                            evidenceActionId=result.get('evidenceActionId')) if reused_check
                       else _EVIDENCE.impact(result))
-            rec("action", action_id=_j["action_id"], tool=_j["name"], state=state, role="executor", turn=turn, **observed, error=result.get("error") if isinstance(result,dict) else None, impact=impact, approvalRefs=(result.get("approvalRefs",[]) + ([result["grant_sig"]] if result.get("grant_sig") else [])) if isinstance(result,dict) else [])
+            desktop_action_extra = {}
+            if isinstance(_j["name"], str) and _j["name"].startswith("desktop_") and isinstance(result, dict):
+                from . import desktop_tools as _DESKTOP_TOOLS
+
+                dmeta = _DESKTOP_TOOLS.event_meta(_j["name"], _j["args"], result)
+                if dmeta is not None:
+                    desktop_action_extra["desktopMeta"] = dmeta
+                    if dmeta.get("operationId"):
+                        desktop_action_extra["operationId"] = dmeta["operationId"]
+            rec("action", action_id=_j["action_id"], tool=_j["name"], state=state, role="executor", turn=turn, **observed, **desktop_action_extra, error=result.get("error") if isinstance(result,dict) else None, impact=impact, approvalRefs=(result.get("approvalRefs",[]) + ([result["grant_sig"]] if result.get("grant_sig") else [])) if isinstance(result,dict) else [])
             return value
         except Exception as error:
             rec("action", action_id=_j["action_id"], tool=_j["name"], state="unknown", role="executor", finishedAt=time.time(), error=str(error))
@@ -1823,7 +1736,14 @@ def run(task: str, provider, registry, verify, *,
             #   和注册处分处两地，加工具的人只要不改它就会漏。
             #   现在单一真源是 `Tool(kind=...)`，漏声明的后果是
             #   "这个工具用不了"（当场能看见），不是"悄悄绕过"。
-            if execution_core is not None and _j["name"] == "open_workroom_file":
+            if execution_core is not None and _j["name"] in {
+                "open_workroom_file",
+                "desktop_list_targets",
+                "desktop_observe",
+                "desktop_act",
+                "desktop_wait",
+                "desktop_request_input",
+            }:
                 _ok, _why = True, ""
             else:
                 _ok, _why = _pol.check(_j["name"], _j["args"],
@@ -1871,19 +1791,10 @@ def run(task: str, provider, registry, verify, *,
                         except Exception:
                             pass
                 try:
-                    if (role_coordinator and _tool.kind in {"write", "exec"}
-                            and role_coordinator.blocks_write(_j["args"].get("resource_id"))):
-                        _out = dict(ok=False, code="review_feedback_pending",
-                                    error="当前版本有阻塞复核结果，先接收下一步反馈再继续写入")
+                    if review and review.active and _j["name"] == "run_project_check":
+                        _out = review.run_check(_tool, execution_core.root, _j["args"])
                     else:
-                        if (role_coordinator and _j["name"] == "run_project_check"
-                                and not _j["args"].get("capture_changes")):
-                            # Run this after earlier serial writes, not when classifying the whole batch.
-                            role_coordinator.prepare_project_check(_j["args"].get("resource_id"))
-                        if review and review.active and _j["name"] == "run_project_check":
-                            _out = review.run_check(_tool, execution_core.root, _j["args"])
-                        else:
-                            _out = _tool(_j["args"])
+                        _out = _tool(_j["args"])
                 except ReviewLimit:
                     _out = {"ok": False, "code": "completion_review_budget",
                             "execution_state": "cancelled_before_start",
@@ -1966,8 +1877,6 @@ def run(task: str, provider, registry, verify, *,
                 images.append(message)
 
         msgs.extend(images)
-        if role_coordinator:
-            role_coordinator.observe(jobs, results)
         if execution_core:
             observed_jobs = [
                 job for job in jobs if not check_reused(results.get(job['i'], (None, 0))[0])
@@ -1991,17 +1900,14 @@ def run(task: str, provider, registry, verify, *,
         """Report whether this batch redirected the loop and any final run outcome."""
         if review and review.timed_out() and not waiting_job:
             return True, finish_review(turn, 'deadline')
-        if (stopped or handoff_due()) and not waiting_job:
+        if stopped and not waiting_job:
             # ★ 工具跑到一半被叫停 ⇒ **当场停**，不再进下一轮模型调用。
             #   原来这里只能等工具自己跑完，再进下一轮才看停止请求 ——
             #   人看到的是"按了暂停，很久才停"，而且那一次模型调用还要花钱。
             rec("paused_mid_tools", turn=turn,
                 note="工具执行期间收到停止请求；未执行的工具已标记为「因暂停未执行」，"
                      "消息已补齐，可以接着续跑")
-            paused = pause_or_handoff(turn - 1, "工具执行期间收到停止请求（未执行的步骤已标记）")
-            if paused is not None:
-                return True, paused
-            return True, None
+            return True, _done("paused", turn - 1, why="工具执行期间收到停止请求（未执行的步骤已标记）")
         if waiting_job:
             result = results[waiting_job["i"]][0]
             why = emit_tool_wait(rec, result, role="executor",
@@ -2014,38 +1920,20 @@ def run(task: str, provider, registry, verify, *,
             and value.get('waitReason') == 'required_background' for job in jobs
         ):
             if wait_for_background(turn) == 'stopped':
-                paused = pause_or_handoff(turn, "已暂停会话，后台操作由宿主继续管理")
-                if paused is not None:
-                    return True, paused
+                return True, _done("paused", turn, why="已暂停会话，后台操作由宿主继续管理")
             return True, None
         return False, None
 
     def _handle_verification_after_tool_batch(turn, jobs, results):
         """Track the closed check revisions and finish if repeated checks cannot advance."""
-        nonlocal closed_verification, completion_reminders
-        nonlocal final, last_verify, repairing, review_boundary
+        nonlocal closed_verification, final, last_verify
         boundary = verification_boundary([
             (job["name"], results.get(job["i"], (None, 0))[0]) for job in jobs
         ])
-        if boundary and boundary == closed_verification and not runtime_completion:
+        if boundary and boundary == closed_verification and not executor_only:
             if _CORRECTIONS.deliver(session, msgs, _run_id, turn):
                 closed_verification = None
                 return None
-            if role_coordinator:
-                from .execution_completion import ready as execution_ready
-                if not execution_ready(role_coordinator):
-                    from .execution_completion import wait_for_assistance
-                    if wait_for_assistance(role_coordinator, should_stop):
-                        completion_reminders = 0
-                        closed_verification = None
-                        msgs.append(Msg('user', '在途复核已有结果或补丁，请核对下一上下文中的回执继续处理。等待未宣称验收通过；实现与自检完成后提交 ready。'))
-                        return None
-                    completion_reminders += 1
-                    if completion_reminders >= 3:
-                        return _done("paused", turn, why="重复检查没有扩大覆盖，且尚未声明完整交付；保留回执")
-                    msgs.append(Msg("user", "重复检查回执不代表任务完成。核对剩余要求；已完整实施时先 report_execution_status ready，再总结交付。"))
-                    closed_verification = None
-                    return None
             final = "执行已收尾。当前版本已有检查回执，重复检查未扩大验证范围。请以对应版本的回执为准，未覆盖的要求仍待验证。"
             verification = _call_verify(verify, actions)
             if verification.get("blocked"):
@@ -2055,27 +1943,12 @@ def run(task: str, provider, registry, verify, *,
             rec("verify_unmet", reason=final)
             rec("say", role="executor", text=final, roleSummary=True, attempt_id=_execution_attempt_id)
             msgs.append(Msg("assistant", content=final))
-            if role_coordinator:
-                if children := _join_children():
-                    if children.get("unknown"):
-                        return _done("needs_human", turn, why="子任务状态无法确认，不继续或重放")
-                    return None
-                _checkpoint(turn)
-                decision, reason = role_coordinator.delivery_gate(final, turn)
-                if decision == "repair" and not (should_stop and should_stop()):
-                    repairing = True
-                    review_boundary = True
-                    closed_verification = None
-                    return None
-                if decision != "pass":
-                    return _done("paused", turn, why=reason)
-            return _done("paused" if executor_only and not getattr(role_coordinator, "serial_review", False) else "success", turn, why=final)
+            return _done("success", turn, why=final)
         if boundary or any(job["name"] not in {"read_check_output", "read_action_evidence"} for job in jobs):
             closed_verification = boundary
         return None
 
     rec('role_phase',attempt_id=_execution_attempt_id,role='executor',state='running',reason='执行循环已开始')
-    review_boundary = False
     _run_permission_token = _TOOLS.set_call(dict(runId=_run_id,sessionId=Path(session.dir).name,
         tool="__run__",cwd=str(_pol.root))) if getattr(session,"dir",None) else None
     try:
@@ -2106,15 +1979,6 @@ def run(task: str, provider, registry, verify, *,
             review.feedback(msgs)
             rec("completion_review", status="resumed", reviewId=review.review_id, modelRequests=review.state["modelRequests"],
                 checkRequests=review.state["checkRequests"], expiresAt=review.state["expiresAt"])
-        if role_coordinator and (ready := role_coordinator.state.get("deliveryReady")):
-            final = ready["final"]
-            decision, reason = role_coordinator.delivery_gate(final, ready["turns"], partial=ready.get("partial", False))
-            if decision == "pass":
-                return _done("success", ready["turns"], why=reason or None)
-            if decision != "repair":
-                return _done("paused", ready["turns"], why=reason)
-            repairing = True
-            review_boundary = True
         for turn in range(1, _limit + 1):
             outcome = _check_turn_start(turn)
             if outcome is not None:
@@ -2146,10 +2010,10 @@ def run(task: str, provider, registry, verify, *,
             hold_text = bool(project_owner and (background_pending or downloads
                              or project_task_view.pending_changes(project_owner, _run_id)))
             public_stream = review_notes.PublicStream(forward_delta) if audit_enabled and on_delta else None
-            reply, outcome, advance_after_handoff = _request_turn_reply(turn, _call_msgs, _schemas, public_stream)
+            reply, outcome, retry_tool_text = _request_turn_reply(turn, _call_msgs, _schemas, public_stream)
             if outcome is not None:
                 return outcome
-            if advance_after_handoff:
+            if retry_tool_text:
                 continue
             deciding = selection is not None
             if deciding:
@@ -2164,7 +2028,7 @@ def run(task: str, provider, registry, verify, *,
                     resume_requirements(session, session.task_input, '', None, msgs)
                     append_update(msgs, 'selected-task', task, prefix='本轮已选任务的用户要求。')
 
-            if runtime_completion and getattr(reply, 'finish_reason', '') in {'length', 'max_tokens'}:
+            if executor_only and getattr(reply, 'finish_reason', '') in {'length', 'max_tokens'}:
                 if review and review.active:
                     return finish_review(turn, 'model_output_limit')
                 # B13/G1：较长纯文本回答（无论是否有暂存改动 hold_text）触及单次输出上限且无残缺工具调用时，
@@ -2287,20 +2151,12 @@ def run(task: str, provider, registry, verify, *,
                 continue
             _record_final_reply(turn, reply)
 
-            handled, outcome = _handle_completion_declaration(turn)
-            if handled:
-                if outcome is not None:
-                    return outcome
-                continue
-
             v, outcome = _verify_final_reply(turn, reply)
             if outcome is not None:
                 return outcome
 
-            handled, outcome = _handle_deliveries_before_run_end(turn)
-            if handled:
-                if outcome is not None:
-                    return outcome
+            # 收尾期间收到的纠正仍交给模型处理，不能随着本次答复一起结束。
+            if review is None and _CORRECTIONS.deliver(session, msgs, _run_id, turn):
                 continue
 
             return _finish_final_reply(turn, reply, v)
@@ -2316,7 +2172,7 @@ def run(task: str, provider, registry, verify, *,
 
     except Exception as error:
         failure_status, use_current_turn = _record_run_failure(
-            error, review=review, runtime_completion=runtime_completion, record=rec,
+            error, review=review, executor_only=executor_only, record=rec,
         )
         if failure_status == "review":
             return finish_review(turn, type(error).__name__)

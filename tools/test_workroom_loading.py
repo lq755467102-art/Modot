@@ -1,11 +1,10 @@
 """Selective workroom tools, lossless original requirements, unambiguous IDs."""
 from copy import deepcopy
 import json
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from loop import executor_core as EC, executor_workflow as EW, task_input as TI, code_service as C
+from loop import executor_core as EC, task_input as TI, code_service as C
 from loop.tools import default_registry
 from loop import loop as L
 from loop.provider import MockProvider
@@ -75,28 +74,27 @@ class WorkroomSurfaceTests(unittest.TestCase):
         material['contentHash'] = TI.requirements_hash(material)
         before = deepcopy(material)
         self.session.effective_requirements = material
-        owner = SimpleNamespace(state=dict(effectiveRequirements=material))
         expected = TI.effective_text(material)
-        for reader in (self.core.requirements, lambda after=0: EW.requirements(owner, after)):
-            chunks = []; cursor = 0
-            while True:
-                page = json.loads(json.dumps(reader(cursor)))
-                self.assertEqual(page['contentHash'], material['contentHash'])
-                self.assertEqual(page['taskId'], 'task')
-                self.assertEqual(page['revision'], 2)
-                self.assertEqual(page['entryCount'], 2)
-                self.assertLessEqual(len(page['text']), 12000)
-                chunks.append(page['text'])
-                if not page['hasMore']:
-                    break
-                self.assertGreater(page['next'], cursor)
-                cursor = page['next']
-            self.assertEqual(''.join(chunks), expected)
-            self.assertIn(source, ''.join(chunks))
-            self.assertIn('已撤销', ''.join(chunks))
-            for bad in (-1, True, '0', len(expected)+1):
-                with self.subTest(cursor=bad), self.assertRaises(EC.W.Problem):
-                    reader(bad)
+        reader = self.core.requirements
+        chunks = []; cursor = 0
+        while True:
+            page = json.loads(json.dumps(reader(cursor)))
+            self.assertEqual(page['contentHash'], material['contentHash'])
+            self.assertEqual(page['taskId'], 'task')
+            self.assertEqual(page['revision'], 2)
+            self.assertEqual(page['entryCount'], 2)
+            self.assertLessEqual(len(page['text']), 12000)
+            chunks.append(page['text'])
+            if not page['hasMore']:
+                break
+            self.assertGreater(page['next'], cursor)
+            cursor = page['next']
+        self.assertEqual(''.join(chunks), expected)
+        self.assertIn(source, ''.join(chunks))
+        self.assertIn('已撤销', ''.join(chunks))
+        for bad in (-1, True, '0', len(expected)+1):
+            with self.subTest(cursor=bad), self.assertRaises(EC.W.Problem):
+                reader(bad)
         self.assertEqual(material, before)
 
     def test_bounded_requirement_page_reaches_next_model_without_second_spill(self):

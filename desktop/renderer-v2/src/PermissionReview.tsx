@@ -8,6 +8,7 @@ import {useConversationDock} from './ConversationDock';
 import {useQuery} from '@tanstack/react-query';
 import {api, APIError} from './client';
 import './repository-import.css';
+import './desktop-activity.css';
 
 // 后端权限队列返回原申请。
 // `sessionId` 和 `runId` 定位申请的运行，`fingerprint` 将用户的决定绑定到看到的具体动作；
@@ -88,6 +89,28 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    ? detail.data?.action as { kind: string; argv?: string[]; cwd?: string } : undefined;
  const localFile = (kind === "open-local-file" || kind === "local-read" || kind === "local-search" || kind === "local-edit" || kind === "local-write")
    ? detail.data?.action as { kind: string; path?: string; directory?: string } : undefined;
+ const desktopAction = (
+   kind === "desktop-host-input" ||
+   kind === "desktop-inplace-save" ||
+   kind === "desktop-elevated-uac" ||
+   kind === "desktop-act" ||
+   kind === "desktop-read"
+ )
+   ? detail.data?.action as {
+       kind: string;
+       target?: string;
+       label?: string;
+       action?: string;
+       stepCount?: number;
+       isolatedInput?: boolean;
+       destination?: string;
+       mayWriteDisk?: boolean;
+       reason?: string;
+       query?: string;
+       capture?: string;
+       note?: string;
+     }
+   : undefined;
  const sessionScope = checked ? detail.data?.sessionScope : undefined;
  const heading: UiMessage = media
    ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成")
@@ -96,6 +119,11 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    : kind === 'open-local-file' ? "批准在新标签页打开本机文件"
    : kind === 'local-read' || kind === 'local-search' ? "批准读取项目外本机文件"
    : kind === 'local-edit' || kind === 'local-write' ? "批准修改项目外本机文件"
+   : kind === 'desktop-host-input' ? "批准接管主桌面鼠标键盘"
+   : kind === 'desktop-inplace-save' ? "沙箱草稿冲突 · 外部应用将直写原件"
+   : kind === 'desktop-elevated-uac' ? "批准通过 Windows UAC 临时提权"
+   : kind === 'desktop-act' ? "批准操作桌面窗口或内置浏览器"
+   : kind === 'desktop-read' ? "批准读取桌面窗口与控件信息"
    : hostShell ? "批准在宿主终端运行命令"
    : scope?.ssh ? "核对这次私库导入"
    : "等待你的安全批准";
@@ -107,10 +135,13 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
       : sessionScope ? "当前动作已等待你的决定。可仅批准这一次，或允许本会话同类操作。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
-  {!(composer && scope?.ssh && row.reason === "等待批准") &&
+  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction)) &&
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
   {hostShell && <p>{t("这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。")}</p>}
+  {kind === "desktop-host-input" && <p>{t("执行期间请保持双手离开键鼠；移动鼠标或按 Esc 可随时立即刹车并收回控制权。")}</p>}
+  {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}
+  {kind === "desktop-elevated-uac" && <p>{t("将通过 Windows 原生 UAC 临时拉起高权限操作助手，仅作用于本轮任务，结束后自动退出。")}</p>}
   {media ? <dl className="repository-approval-scope">
     <dt>{t("发送给 Grok 的提示词")}</dt><dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{media.prompt}</dd>
     <dd>{[media.model, media.resolution, media.duration && t("{count} 秒", {count:media.duration})].filter(Boolean).join(" · ")}</dd>
@@ -132,6 +163,29 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     <dt>{t("执行命令")}</dt><dd><code>{(hostShell.argv ?? []).join(" ")}</code></dd>
     {hostShell.cwd && <><dt>{t("工作目录")}</dt><dd><code>{hostShell.cwd}</code></dd></>}
     {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
+  </dl> : desktopAction ? <dl className="desktop-approval-scope">
+    {desktopAction.target && <><dt>{t("操作目标")}</dt><dd><code>{desktopAction.target}</code></dd></>}
+    <dt>{t("执行通道")}</dt>
+    <dd>{t(
+      kind === "desktop-host-input"
+        ? "主桌面真实键鼠（可随时动鼠/Esc 收回）"
+        : desktopAction.isolatedInput
+          ? "独立键鼠（不抢主桌面输入）"
+          : "原窗口语义接口（不占键鼠）",
+    )}</dd>
+    {(desktopAction.label || desktopAction.action || desktopAction.query) && <>
+      <dt>{t("动作内容")}</dt>
+      <dd>
+        {desktopAction.label || desktopAction.action || desktopAction.query}
+        {typeof desktopAction.stepCount === "number" && desktopAction.stepCount > 0 ? ` · ${t("共 {n} 步", { n: desktopAction.stepCount })}` : ""}
+      </dd>
+    </>}
+    {desktopAction.destination && <>
+      <dt>{t("拟写入路径")}</dt><dd><code>{desktopAction.destination}</code></dd>
+    </>}
+    {desktopAction.reason && <>
+      <dt>{t("提权原因")}</dt><dd>{desktopAction.reason}</dd>
+    </>}
   </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
   {row.state==='pending' && <>
     <input

@@ -314,6 +314,46 @@ module.exports = function install({
     }
     return browser.command(body,{lookupPreview});
   });
+  // 为 Python 后端 BuiltinBrowserCdpBackend 提供本机随机 Token 鉴权回环接口（仅 127.0.0.1），
+  // 退出时自动关闭并清理元数据文件。
+  const cdpBridgeFile=path.join(dataRoot,'runs','workbench','browser-cdp-bridge.json');
+  const cdpBridgeToken=require('node:crypto').randomBytes(32).toString('hex');
+  const cdpServer=require('node:http').createServer(async(req,res)=>{
+    if(req.method!=='POST'||req.headers['x-modot-browser-token']!==cdpBridgeToken){
+      res.writeHead(403,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'forbidden'}));return;
+    }
+    const chunks=[];let total=0;
+    for await(const chunk of req){total+=chunk.length;if(total>4*1024*1024){res.writeHead(413);res.end();return;}chunks.push(chunk);}
+    try{
+      const body=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):{};
+      let out;
+      if(req.url==='/cdp/list')out=browser.cdpList(body.query||'');
+      else if(req.url==='/cdp/observe')out=await browser.cdpObserve(body.id,body);
+      else if(req.url==='/cdp/act')out=await browser.cdpAct(body.id,body);
+      else{res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));return;}
+      res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
+      res.end(JSON.stringify(out));
+    }catch(err){
+      res.writeHead(500,{'Content-Type':'application/json; charset=utf-8'});
+      res.end(JSON.stringify({ok:false,error:err?.message||String(err)}));
+    }
+  });
+  cdpServer.listen(0,'127.0.0.1',()=>{
+    try{
+      const addr=cdpServer.address();
+      if(addr&&typeof addr==='object'&&addr.port){
+        fs.mkdirSync(path.dirname(cdpBridgeFile),{recursive:true});
+        const tmp=cdpBridgeFile+'.tmp';
+        fs.writeFileSync(tmp,JSON.stringify({port:addr.port,token:cdpBridgeToken,pid:process.pid}),'utf8');
+        fs.renameSync(tmp,cdpBridgeFile);
+      }
+    }catch{}
+  });
+  const closeCdpBridge=()=>{
+    try{cdpServer.close();}catch{}
+    try{if(fs.existsSync(cdpBridgeFile))fs.unlinkSync(cdpBridgeFile);}catch{}
+  };
+  app.once('will-quit',closeCdpBridge);
   ipcMain.handle("workbench:open-preview", async (event, selection) => {
     origin(event);
     if (

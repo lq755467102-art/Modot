@@ -1255,6 +1255,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
                 openSettingsAt("resources");
               }}
               onDiscuss={openDiscussion}
+              onSendReply={text => {
+                if (selectionRef.current !== selected) return;
+                if (historyBefore) historyState.setHistoryBefore(0);
+                void send(text);
+              }}
               onForkAt={!thread?.archived && !thread?.readonlyEvidence && !thread?.subtaskOf ? forkFromMessage : undefined}
               forkBusy={forkingMessage}
               onEvidence={(id, run) => {

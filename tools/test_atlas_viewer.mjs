@@ -269,6 +269,92 @@ function samplePayload({ scale = "local", kind = "behavior", withTurn = true } =
   };
 }
 
+test("refreshing a renamed flow step shows the current symbol in the inspector, diff and source", async () => {
+  const { doc } = createDom();
+  const root = doc.createElement("div");
+  const reads = [];
+  const viewer = mountAtlasViewer({
+    root,
+    loadSymbolDiff: async id => { reads.push(id); return { text: "+" + id }; },
+    loadSource: async id => { reads.push(id); return { path: "api/orders.py", startLine: 6, endLine: 6, text: id }; },
+  });
+  const before = samplePayload({ withTurn: false });
+  before.overview.changeFlows[0].steps.shift();
+  viewer.setGraph(before);
+  const inspector = root.querySelector(".av-inspector");
+  assert.match(inspector.textContent, /orders\.py#submit/);
+  reads.length = 0;
+
+  const after = structuredClone(before);
+  after.revision = "rev-2";
+  Object.assign(after.overview.changeFlows[0].steps[0], {
+    symbolId: "api/orders.py#publish", symbolName: "publish", label: "发布订单",
+  });
+  viewer.setGraph(after);
+  assert.equal(inspector.querySelector(".av-ins-title").textContent, "发布订单");
+  assert.match(inspector.textContent, /orders\.py#publish/);
+  assert.doesNotMatch(inspector.textContent, /orders\.py#submit/);
+  inspector.querySelector('[data-atlas-code-tab="source"]').click();
+  await Promise.resolve();
+  assert.deepEqual(reads, ["api/orders.py#publish", "api/orders.py#publish"]);
+  viewer.destroy();
+});
+
+test("refresh follows the selected symbol across reordered flows and uses its new neighbors", () => {
+  const { doc } = createDom();
+  const root = doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  const before = samplePayload({ withTurn: false });
+  viewer.setGraph(before);
+  root.querySelector('[data-atlas-flow-step="0:1"]').click();
+  const after = structuredClone(before);
+  after.revision = "rev-2";
+  const flow = after.overview.changeFlows[0];
+  const [click, submit] = flow.steps;
+  flow.steps = [click];
+  after.overview.changeFlows.push({
+    ...flow, id: "flow-2", steps: [
+      { ...submit, label: "提交最新订单" },
+      { ...submit, symbolId: "api/orders.py#validate", symbolName: "validate", label: "重新校验" },
+    ],
+  });
+  viewer.setGraph(after);
+  assert.equal(root.querySelector('[data-atlas-flow-step="1:0"]').getAttribute("aria-selected"), "true");
+  assert.equal(root.querySelector(".av-ins-title").textContent, "提交最新订单");
+  root.querySelector('[data-atlas-step-neighbor="1"]').click();
+  assert.equal(root.querySelector(".av-ins-title").textContent, "重新校验");
+  viewer.destroy();
+});
+
+test("refresh clears a missing or ambiguous step without guessing a different source", () => {
+  const { doc } = createDom();
+  for (const change of ["removed", "ambiguous", "empty"]) {
+    const root = doc.createElement("div");
+    const reads = [];
+    const viewer = mountAtlasViewer({
+      root,
+      loadSource: async id => { reads.push(id); return { text: id, startLine: 1 }; },
+    });
+    const before = samplePayload({ withTurn: false });
+    viewer.setGraph(before);
+    root.querySelector('[data-atlas-flow-step="0:1"]').click();
+    const after = structuredClone(before);
+    const [flow] = after.overview.changeFlows;
+    if (change === "removed") {
+      Object.assign(flow.steps[1], { symbolId: "api/orders.py#validate", symbolName: "validate" });
+    } else if (change === "ambiguous") {
+      after.overview.changeFlows.push({ ...flow, id: "flow-2", steps: [flow.steps[1]] });
+    } else {
+      after.overview.changeFlows = [];
+    }
+    reads.length = 0;
+    viewer.setGraph(after);
+    assert.equal(root.querySelector(".av-inspector").classList.contains("is-open"), false, change);
+    assert.deepEqual(reads, [], change);
+    viewer.destroy();
+  }
+});
+
 test("viewer defaults to Change Flow when changes exist, hides skeleton for 版内变更, shows skeleton for 架构变更, and drills 4D->3D->2D->1D", async () => {
   const { doc } = createDom();
   const root = doc.createElement("div");

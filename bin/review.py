@@ -39,9 +39,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from loop.provider import Msg, OpenAICompatProvider        # noqa: E402
-from loop.scoped_roles import INDEPENDENT_REVIEW
 from loop.policy import Policy                             # noqa: E402
 import os                                                  # noqa: E402
+
+INDEPENDENT_REVIEW = (
+    "你是独立的测试者。执行者是另一个 Agent；即使共用同一个模型，你也不负责为它辩护。"
+    "以本轮用户要求和已确认的验收条件为准，自己选择测试方法、输入和预期结果。"
+    "执行者的步骤、自测和结论只能作为待核对的线索。优先找可能推翻结论的反例，按风险抽查边界和失败路径。"
+    "如实报告缺陷和证据不足，区分你亲自验证的结果、只看到历史记录的结果和未验证项。"
+    "不要擅自改写需求或验收标准，存在冲突就指出，并保留用户的最终判断。"
+)
 
 MARKS = ("①", "②", "③", "④", "⑤")
 

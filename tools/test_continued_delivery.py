@@ -108,6 +108,29 @@ class ContinuedDeliveryTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(sum(middle in (m.get("content") or "") for m in self.saved["msgs"]), 1)
         self.assertFalse(any(middle in e.get("text", "") for e in self.events if e.get("toolPrelude")))
 
+    def test_reopened_delivery_keeps_the_code_example_but_not_the_misspelled_audit_trailer(self):
+        example = '~~~xml\n<harnes-review-notes>[]</harnes-review-notes>\n~~~'
+        notes = '<harnes-review-notes>[{"text":"工具审查备注","actions":["a1"]}]</harnes-review-notes>'
+        inspect = dict(tool="inspect_code", args=dict(resource_id=self.r["id"], relative_path="calc.py"))
+        text = self.run_turn(dict(text=FIRST, finish_reason="length"), inspect,
+                             dict(text=example + "\n\n" + TAIL + "\n\n" + notes), limit=4)
+        self.assertIn(example, text)
+        self.assertIn(TAIL, text)
+        self.assertNotIn("工具审查备注", self.saved["final"])
+        self.assertEqual(text.count("<harnes-review-notes>"), 1)
+        self.assertEqual([r["state"] for r in self.saved["projectWriteback"]], ["published"])
+
+    def test_writeback_reply_also_separates_review_notes_before_adding_the_receipt(self):
+        example = "~~~xml\n<harness-review-notes>[]</harness-review-notes>\n~~~"
+        draft = FIRST + example + "\n\n" + TAIL
+        notes = '<harnes-review-notes>[{"text":"收尾检查","actions":["a2"]}]</harnes-review-notes>'
+        text = self.run_turn(dict(text=FIRST, finish_reason="length"),
+                             dict(text=example + "\n\n" + TAIL), dict(text=draft + "\n\n" + notes))
+        self.assertIn(example, text)
+        self.assertIn(TAIL, text)
+        self.assertNotIn("收尾检查", self.saved["final"])
+        self.assertIn("1 处改动已写回项目", text)
+
     def test_model_restarts_the_numbered_line_at_a_cutoff(self):
         first = FIRST + "19. A Python function returns the"
         tail = "19. A Python function returns the sum.\n20. Done."

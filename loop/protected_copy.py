@@ -1,5 +1,5 @@
 """Lease-owned bookkeeping; no state is trusted across process restarts."""
-# 主要引用方包括 `safe_executor.py` 和 `role_coordination.py`。
+# 主要引用方包括 `safe_executor.py`。
 from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 import shutil

@@ -160,7 +160,7 @@ def configure(ident, body):
         atomic_json(store_path(), row)
 
 
-def begin(session, root, requested_roles):
+def begin(session, root):
     from .execution_policy import binding
 
     thread = binding(root)
@@ -172,16 +172,6 @@ def begin(session, root, requested_roles):
     from .projects import selected_import_location
     session.context_import_location = selected_import_location(thread, session.context_scope)
     session.context_sources = []
-    from .provider import OpenAICompatProvider
-
-    session.context_role_providers = {}
-    for role, profile in (("planner", "HARNESS_PLAN"), ("reviewer", "HARNESS_REVIEW")):
-        if not requested_roles.get(role):
-            continue
-        try:
-            session.context_role_providers[role] = OpenAICompatProvider(profile=profile)
-        except Exception as error:
-            session.context_role_providers[role] = error
 
 
 def source(session, name, kind, text="", status=None, origin="", note=""):

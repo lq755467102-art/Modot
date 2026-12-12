@@ -3268,11 +3268,6 @@ chk("★★★ 这句话不能写成「对话模式」—— L0/L1/L2 派活时�
 chk("★★ 服务端默认判据也是 0/0（对话模式）"
     "—— 不再替所有人预设「读 3 个文件、写 800 字」这种自己造的限制",
     '"--min-reads", type=int, default=0' in _rt11, "还是 3/800")
-chk("★★ 本我接进了流程（任务收尾跑一次 review.py）",
-    "def _benni" in _rt11 and '"--provider", "review"' in _rt11, "没接")
-chk("★★ 没配凭据 / 跑不成时明确说「本我没跑 + 为什么」，不静默"
-    "（静默跳过会让人以为审过了，比没审更糟）",
-    'emit("benni"' in _rt11 and "HARNESS_REVIEW" in _rt11, "会静默")
 
 group("=== d132 凭据的写入口只有一个（models.json），credentials.env 只读 ===")
 _sv12 = (ROOT / "bin" / "server.py").read_text(encoding="utf-8")
@@ -3321,16 +3316,6 @@ chk("★★ 正文增量实时落盘（和思考同一条路，才可能边生�
 _sv16 = (ROOT / "bin" / "server.py").read_text(encoding="utf-8")
 chk("★★ 有读实时正文的接口", '"stream"' in _sv16, "没接口")
 
-group("=== d140 本我：正文别被 text 覆盖，按锚点挂批注 ===")
-# ★ 实测踩到：events 接口会把 text 覆盖成「给人看的一句话」（fmt_event），
-#   而本我正文也存在 text 里 ⇒ 正文被那句摘要冲掉，界面上的本我块是空的。
-#   ⇒ 正文改走 body 字段。
-_rt20 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
-chk("★★ 本我正文走 body 字段（text 会被 fmt_event 覆盖成一句话）",
-    'emit("benni", ok=True, body=' in _rt20, "还在用 text")
-chk("★★ 本我正文不再截到 8000（会把 ③④⑤ 截掉，人只能看到前半截）",
-    "txt[:20000]" in _rt20, "还是 8000")
-
 group("=== d141 正文截断：截得够大，并且截了要说出来 ===")
 # ★ 用户：「agent 的输出正文不要设置太小的截断上限，而且截断了要由系统通知……
 #   要不然我看着 agent 的回复有点搞不懂是他输出有问题还是我们的输出限制太严格。」
@@ -3368,10 +3353,6 @@ chk("★★ 服务起任务时把轨迹落到会话目录（不传 trace ⇒ 本
     '"--trace", str(d / "trace.jsonl")' in _srv24, "没传轨迹")
 chk("★ 接着说那条路径也传（否则续聊的那一轮又没轨迹）",
     _srv24.count('str(d / "trace.jsonl")') >= 2, "续聊没传")
-_rt24 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
-chk("★★ 没有轨迹时本我不跑，并且写明为什么（不退回默认值）",
-    "这一轮没有轨迹" in _rt24 and 'sess.emit("benni", ok=False, skipped=True' in _rt24,
-    "还在静默退回")
 _rv24 = (ROOT / "bin" / "review.py").read_text(encoding="utf-8")
 chk("★★ review.py 的三个默认值不许指向别人的文件",
     'ap.add_argument("--trace", default=""' in _rv24
@@ -3706,13 +3687,6 @@ chk("★★ 判据数组不会被误判成提问（认宽了就不会起草了�
     _cdd._parse_need('[{"claim":"a","check":"b"}]') is None, "误判成提问")
 chk("★ 问人也有上限（最多 3 个，问多了就是在拖延）",
     _cdd._parse_need('{"need": ["1","2","3","4","5"]}') == ["1", "2", "3"], "不限")
-
-group("=== d155 观感：不粘 / 不留白浪费 / 该弹窗的弹窗 / 本我在正文右边 ===")
-_rt35 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
-chk("★★ 本我超时放宽到 420 秒（180 秒正好卡在最后一步，每轮都 skipped）",
-    "timeout=420" in _rt35, "还是 180")
-chk("★★ 本我不再「静默消失」：开始跑的时候先发一条 running 事件",
-    "running=True" in _rt35 and "测试者在读这一轮的流水" in _rt35, "跑的时候界面一片安静")
 
 group("=== d156 本我实时跟进：边做边核，不等收尾 ===")
 # ★ 用户：「我之前构想的不是本我可以一直跟进自我的输出来做实时核验和反驳的吗？
@@ -8172,9 +8146,6 @@ chk("★★★ job 必须显式传 `--trace` —— 不传的话 run-task 一条
     "而测试者会**正确地拒绝跑**，于是 l1 档名义上有测试者、实际一个都没跑",
     '"--trace", str(rnd / "trace.jsonl")' in _jsrc
     and '"--round", str(n)' in _jsrc, "job 没传轨迹")
-chk("★★ l0 档跳过收尾复核时要**说出省了**（否则事后会以为审过了）",
-    '"--no-benni"' in _jsrc and "l0 档：只要执行，不跑测试者" in _rtsrc2,
-    "l0 的跳过没有痕迹")
 
 
 # ── 范围：这一轮只许改说好的地方（2026-10-28 第 3 步）──
@@ -9900,39 +9871,14 @@ chk("★★★ 流式增量要**攒着发** —— `on_delta` 是逐 token 的�
 chk("★★★ `prep` 那条提示的文案要**由行为决定** —— 原来写死「起草契约」，"
     "而不起草时它照样说，人读到的就是「它在等我起草」",
     "这一档不起草契约" in _rt27, "文案还写死着")
-chk("★★★ 本我复核的中间进度要**边跑边转发**、而且**只挑有信息量的行** ——"
-    "原来 `subprocess.run` 把输出全收完才回来，1~3 分钟里界面一片安静；"
-    "而全量转发是另一个极端（它 36 处 print，一次复核刷二十来行「测试者 …」）",
-    "_worth(" in _rt27 and "_benni_watchdog" in _rt27, "测试者的过程还是收完才回来")
 chk("★★★ 旧任务准备事件携带起草状态",
     'emit("prep", drafting=' in (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8"),
     "准备事件没有标明是否正在起草")
 
-# ═══════════════════ d196：三条 loop 串行，不能越界（2026-10-29）═══════════════════
-# 用户定的模型：规划 / 执行 / 测试各自是一个完整的 agent loop，三者**串行**，
-# 串起来是一次交付。普通 agent 平台只有"执行 loop 完就交付"，那对应 L0。
-# 因为三层各有各的**收敛判据**，而这些判据是不同层的产物 ——
-# 串行被破坏的代价不是浪费钱，是测试者验了一个**已经不存在的版本**，而结论看起来正常。
+# 显式 --live 的过程批注属于执行层自检。
 _lv29 = (ROOT / "loop" / "live.py").read_text(encoding="utf-8")
-
-chk("★★★ 执行过程中的批注**不许再顶着测试者的名字** —— 它属于执行层（自检），"
-    "而测试者是执行停下来之后才登场的另一条线；一个身份两个职能，"
-    "人和模型都分不清「这是谁在说话、它属于哪一层」",
-    'emit("benni"' not in _lv29 and 'emit("check"' in _lv29, "自检还在冒充测试者")
-chk("★★ 那条被废弃的并行口径要**标注成废弃**、并写清为什么现在不能并行 ——"
-    "代码里留一句和现行模型相反的「设计说明」，后来的人会照着它改回去",
-    "这份口径已废弃" in _lv29 and "已经不存在的版本" in _lv29,
-    "旧口径还当现行的写着")
-_arch = ROOT / "docs" / "ARCH-三条loop-串成总线.md"
-chk("★★★ 档位的**纯加法**性质要写下来：L0→L1→L2 加一层就多一个 agent，"
-    "已有那层一个字不改 —— 这决定了它们必须是同一条路径上的开关，"
-    "一旦变成三套流程，L1 会慢慢长成「比 L0 多一点的另一个东西」",
-    _arch.exists() and "纯加法" in _arch.read_text(encoding="utf-8"),
-    "没写下来，档位迟早变成三套流程")
-chk("★★★ **越界有两种**要写下来 —— 第二种（做了不属于自己那一层的事）"
-    "才是「交接出额外变量」的原因，而它没有门禁能拦，只能靠结构和上下文",
-    _arch.exists() and "做了不属于自己那一层的事" in _arch.read_text(encoding="utf-8"),
-    "只把越界当成「改了范围外的文件」")
+chk("实时自检只写检查事件",
+    'emit("benni"' not in _lv29 and 'emit("check"' in _lv29, "自检被记成了独立复核")
 
 # ══════ （删掉一条没用的自检，2026-10-29）══════
 # 这里原来有一条"扫 chk 描述里有没有英文双引号"的检查，写完发现**它一次都没拦住过**：
@@ -10001,7 +9947,6 @@ chk("★★★ 带过去的是**提示**不是权力：要说清契约不能改�
 #   ② 任务书传到测试者那里时**只有计划要求 + 做了什么**
 #   ③ 不给测试者能改写代码的工具
 _rv32 = (ROOT / "bin" / "review.py").read_text(encoding="utf-8")
-_rt32 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
 
 chk("★★★ 测试者**不许有写工具** —— 原来它在副本里能写（逻辑上说得通，改的是副本），"
     "但那给了它一条「我改一下就知道对不对」的路径；它该做的是**判断**、不是**动手**。"
@@ -10015,12 +9960,6 @@ chk("★★★ 测试者拿到的是**计划要求**，不是原始任务书 —
     "「人要的是什么」，那它就是第二个规划者，而它没看过当时的上下文",
     "## ① 计划要求什么" in _rv32 and "## ① 人要的是什么" not in _rv32,
     "还在给原始任务书")
-chk("★★★ 「计划」的取值链要写清：契约 intent > 规划者方向 > **空**（不退回任务书）。"
-    "退回等于换个人来猜需求",
-    "def _plan_text" in _rt32 and "不退回任务书" in _rt32, "没有取值链")
-chk("★★ 测试者收到的 intent.json 键名是 `plan` 不是 `task` —— 混着叫，"
-    "下一个人会以为测试者看过原话",
-    '"plan": task_text' in _rt32, "还在叫 task")
 chk("★★★ 命令行的事件打印要**带上传来的那句话** —— 原来 `running` 分支写死"
     "「本我在读这一轮的流水…」，于是逐条转发的进度（「本我第 2 轮：给了 9 个工具」）"
     "全变成同一句话，7 条一模一样的输出。前端取 reason、这里取固定文案："
@@ -10130,9 +10069,6 @@ chk("★★ 模型档案用 `plan`，**没配就借用执行者的**（兜底在
     "用户原话「能把执行者的 key 借用过去吗」。"
     "借用是兜底，不是把规划者永远绑在执行者的模型上",
     '"--provider", "plan"' in _rt43, "没用 plan 档案")
-chk("★★★ **测试者的输出也进正文流**（role=reviewer）——"
-    "原来它只出现在旁边的批注列里，正文流里看不到它说了什么",
-    'role="reviewer"' in _rt43, "测试者的话没进流")
 
 # ═══════════════════ d209：参数错误不该升级成人工授权（2026-10-30）════════════
 # 真实案例：执行者把 run_check 的 cmd 写成字符串化数组。格式错误本该退回给模型改，
@@ -10230,42 +10166,8 @@ chk("★★★ `run_script` 必须把权限档传到 `gate_script`——只改�
     "run_script 没接权限档")
 _sh211.rmtree(_probe_dir211, ignore_errors=True)
 
-# ═══════════════════ d212：规划方向要流到测试者（2026-10-30）═══════════════════
-# 千行工程实测：规划者给了方向，测试者却说「没有计划可对照」。
-# `_plan_text()` 读 `memo.json`，而 `_plan_first()` 只把方向追加给执行者、没落盘。
-_rt212 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
-chk("★★★ 规划者的方向要**落盘到 memo.json**，测试者才拿得到——"
-    "否则它只能说「没有计划可对照」，只能核事实、核不了「做的是不是要求的」",
-    '"memo.json"' in _rt212 and '"plan": plan' in _rt212
-    and "def _plan_text" in _rt212, "方向没流到测试者")
-chk("★★★ 规划方向落盘要含**任务和方向**两样，不能只写方向——"
-    "测试者要对照「计划要求 vs 做了什么」，上下文不能丢",
-    '"task": task, "plan": plan, "reasoning": reasoning' in _rt212,
-    "memo 字段不完整")
-
-# ═══════════════════ d213：续跑换靶 + 子目录编辑 + 取证误拦（2026-10-30）═══════════════════
-# 千行工程第二轮暴露：测试者拿首轮「只做竖切」的 plan 审「补齐全部功能」，
-# 把正常完成判成计划外改动。
-_src213 = _rt212
-_ns213 = {"json": json, "Path": Path}
-_a213 = _src213.index("def _remember_round_plan")
-_b213 = _src213.index("def _benni")
-exec("from pathlib import Path\nimport json\n" + _src213[_a213:_b213], _ns213)
-_d213 = ROOT / "runs" / "_t_round_plan"
-shutil.rmtree(_d213, ignore_errors=True)
-_d213.mkdir(parents=True)
-(_d213 / "memo.json").write_text(json.dumps({
-    "task": "完整交付九接口", "plan": {"plan": "这一轮只做最小竖切"}},
-    ensure_ascii=False), encoding="utf-8")
-_p1 = _ns213["_plan_text"]("", _d213)
-_ns213["_remember_round_plan"](_d213, "继续补齐九个接口和完整前端", 2)
-_p2 = _ns213["_plan_text"]("", _d213)
-chk("★★★ 续跑后测试者对照**人这一轮的要求**，不再拿首轮计划审新工作",
-    _p1 == "这一轮只做最小竖切" and _p2 == "继续补齐九个接口和完整前端"
-    and "_remember_round_plan(_sess.dir" in _rt212,
-    "%r → %r" % (_p1, _p2))
-shutil.rmtree(_d213, ignore_errors=True)
-
+# d213 子目录编辑和取证。
+_src213 = (ROOT / "bin" / "run-task.py").read_text(encoding="utf-8")
 # 规划提示词不能把「完整交付」主动缩成骨架；这是首轮只交 501 骨架的源头。
 _pl213 = (ROOT / "bin" / "plan.py").read_text(encoding="utf-8")
 chk("★★ 完整交付任务不许被规划者擅自缩成「骨架/最小竖切/其余留空壳」",
@@ -10273,9 +10175,9 @@ chk("★★ 完整交付任务不许被规划者擅自缩成「骨架/最小竖�
 
 # 子目录工作区没有 bin/swap.py：必须自动关镜像，否则 edit_file 永远先失败。
 _ns_m = {"Path": Path, "APP": ROOT}
-_a_m = _src213.index("def _mirror_disabled")
-_b_m = _src213.index("def _plan_first")
-exec("from pathlib import Path\n" + _src213[_a_m:_b_m], _ns_m)
+_mirror_fn = next(node for node in ast.parse(_src213).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_mirror_disabled")
+exec(ast.get_source_segment(_src213, _mirror_fn), _ns_m)
 _mf = _ns_m["_mirror_disabled"]
 chk("★★★ 程序根保持镜像；子目录工作区与 job 模式自动关镜像（编辑链不再断）",
     _mf(ROOT, False) is False and _mf(ROOT / "demo", False) is True

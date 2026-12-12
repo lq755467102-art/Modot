@@ -26,10 +26,10 @@ def binding(root):
 
 
 def restrict_runner(root, args):
-    """Apply to CLI as well as HTTP: legacy planners/reviewers have broader tools."""
+    """Keep evidence questions read-only in both CLI and HTTP runs."""
     if not binding(root):
         return False
-    args.no_benni = args.no_contract = True
+    args.no_contract = True
     args.plan_first = args.live = args.draft_contract = False
     args.contract = ""
     args.policy = "readonly"

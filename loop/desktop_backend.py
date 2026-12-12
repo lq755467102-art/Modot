@@ -1,0 +1,488 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""可插拔桌面与内置浏览器执行后端——统一封装不抢键鼠的独立通道与主桌面受控子进程。
+
+架构边界：
+    - `DesktopBackend` 定义统一能力接口，`isolated_input=True` 代表通道自带独立键鼠，
+      Modot 可直接执行（无需向用户额外申请“接管主桌面真实鼠标键盘”）。
+    - `BuiltinBrowserCdpBackend` (`isolated_input=True`)：直连 Electron `bridge-v2.cjs` 的本机鉴权端口，
+      对 Modot 内置标签页执行 AXTree / DOM / Canvas 坐标鼠标键盘（CDP Input 域）与单页截图，0 抢焦点。
+    - `HostDesktopBackend` (`isolated_input=False`)：拉起并监管独立子进程 `loop/desktop_helper.py`；
+      遇卡死目标窗口时停止信号可在几十毫秒内强杀子进程；遇到管理员目标窗口且用户显式同意时，
+      支持通过 Windows 官方 UAC (`ShellExecuteW("runas")`) 拉起短生命周期提权助手，结束即销毁。
+    - `register_backend()` 保留给未来外部或社区扩展（例如本地 VM / WSL2 虚拟屏 / Pro 子会话），
+      接入后上层 5 工具协议、权限 1A、视觉留证与滚动剪枝全部零改动复用。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from . import workbench as W
+from .core_runtime import tool_python
+
+
+class DesktopBackend:
+    """桌面 / 浏览器执行后端统一基类。"""
+
+    name: str = "base"
+    isolated_input: bool = False  # True = 自带独立虚拟键鼠，不抢用户主桌面
+
+    def available(self) -> bool:
+        return True
+
+    def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
+        return []
+
+    def owns_target(self, target_id: str) -> bool:
+        return False
+
+    def observe(self, target_id: str, **kwargs) -> dict:
+        raise NotImplementedError
+
+    def act(self, target_id: str, **kwargs) -> dict:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+
+class IsolatedDesktopBackend(DesktopBackend):
+    """自带独立虚拟键鼠/桌面的隔离后端基类（如内置浏览器 CDP、本地 VM、WSL2 虚拟屏等）。"""
+
+    isolated_input: bool = True
+
+
+# ─────────────────────────── 1. 内置浏览器 CDP 后端 ───────────────────────────
+
+class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
+    """通过本机随机 Token 鉴权回环接口直连 Modot Electron `browser-view.cjs` 的 CDP 通道。"""
+
+    name = "builtin_browser_cdp"
+    isolated_input = True
+
+    def _bridge_meta(self) -> dict | None:
+        path = W.P.data_root() / "runs" / "workbench" / "browser-cdp-bridge.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("port") and data.get("token"):
+                return data
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def available(self) -> bool:
+        return self._bridge_meta() is not None
+
+    def owns_target(self, target_id: str) -> bool:
+        return isinstance(target_id, str) and target_id.startswith("tab:")
+
+    def _call(self, route: str, body: dict, timeout: float = 12.0) -> dict:
+        meta = self._bridge_meta()
+        if not meta:
+            return dict(ok=False, errorCode="browser_bridge_unavailable", error="Modot 内置浏览器未运行或桥接未就绪。")
+        url = f"http://127.0.0.1:{int(meta['port'])}{route}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Modot-Browser-Token": str(meta["token"]),
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            try:
+                detail = json.loads(err.read().decode("utf-8"))
+            except Exception:
+                detail = {"error": str(err)}
+            return dict(ok=False, errorCode="browser_cdp_error", error=detail.get("error") or str(err))
+        except Exception as exc:
+            return dict(ok=False, errorCode="browser_bridge_unreachable", error=f"连接内置浏览器失败：{exc}")
+
+    def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
+        res = self._call("/cdp/list", {"query": query or ""}, timeout=4.0)
+        if not res.get("ok"):
+            return []
+        targets = []
+        for tab in res.get("tabs") or []:
+            targets.append(dict(
+                targetId=f"tab:{tab['id']}",
+                kind="builtin_tab",
+                backend=self.name,
+                isolatedInput=True,
+                title=tab.get("title") or tab.get("url") or "",
+                url=tab.get("url") or "",
+                appName="Modot 内置浏览器",
+                state="blocked" if tab.get("blocked") else ("visible" if tab.get("active") else "visible_background"),
+                elevated=False,
+                previewId=tab.get("previewId"),
+                isGithub=bool(tab.get("isGithub")),
+            ))
+        return targets
+
+    def observe(self, target_id: str, **kwargs) -> dict:
+        tab_id = target_id.split("tab:", 1)[1]
+        res = self._call("/cdp/observe", {
+            "id": tab_id,
+            "capture": kwargs.get("capture", "none"),
+            "crop_bounds": kwargs.get("crop_bounds"),
+            "element_id": kwargs.get("element_id"),
+            "max_nodes": int(kwargs.get("max_nodes") or 160),
+        })
+        if res.get("ok"):
+            res.setdefault("targetId", target_id)
+            res["executionBackend"] = self.name
+            res["inputIsolation"] = "isolated_session"
+        return res
+
+    def act(self, target_id: str, *, should_stop=None, **kwargs) -> dict:
+        # 停止回调只在宿主执行，浏览器桥只接收动作数据。
+        if should_stop and should_stop():
+            return dict(ok=False, errorCode="cancelled", status="stopped", inputOccupied=False,
+                        error="操作已停止，未向内置浏览器发送动作。")
+        tab_id = target_id.split("tab:", 1)[1]
+        res = self._call("/cdp/act", {"id": tab_id, **kwargs})
+        if res.get("ok"):
+            res.setdefault("targetId", target_id)
+            res["executionBackend"] = self.name
+            res["inputOccupied"] = False
+            res["inputIsolation"] = "isolated_session"
+        return res
+
+
+# ─────────────────────────── 2. 主桌面受控子进程后端 ───────────────────────────
+
+class _StdioHelperProcess:
+    """管理单个普通权限 `desktop_helper.py --stdio` 子进程，支持停止钩子毫秒级强杀。"""
+
+    def __init__(self, python_exe: str | None = None) -> None:
+        self._python = python_exe or tool_python() or sys.executable
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def _ensure_started(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        src_root = Path(__file__).resolve().parent.parent
+        env = dict(os.environ, PYTHONPATH=str(src_root) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""))
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(
+            [self._python, "-m", "loop.desktop_helper", "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(src_root),
+            env=env,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            creationflags=flags,
+        )
+        return self._proc
+
+    def kill(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
+        with self._lock:
+            proc = self._ensure_started()
+            self._seq += 1
+            req_id = self._seq
+            line = json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n"
+            result_box: list[dict | None] = [None]
+            err_box: list[Exception | None] = [None]
+
+            def _io():
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        err_box[0] = RuntimeError("桌面执行助手进程意外退出")
+                        return
+                    parsed = json.loads(raw)
+                    result_box[0] = parsed.get("result") if isinstance(parsed, dict) else {"ok": False, "error": "回执格式无效"}
+                except Exception as exc:
+                    err_box[0] = exc
+
+            worker = threading.Thread(target=_io, daemon=True)
+            worker.start()
+            deadline = time.monotonic() + timeout
+            while worker.is_alive():
+                if should_stop and should_stop():
+                    self.kill()
+                    worker.join(timeout=0.3)
+                    return dict(ok=False, errorCode="cancelled", status="stopped", inputOccupied=False,
+                                error="收到停止信号，已立即终止桌面执行助手，不再执行后续动作。")
+                if time.monotonic() > deadline:
+                    self.kill()
+                    worker.join(timeout=0.3)
+                    return dict(ok=False, errorCode="helper_timeout", status="app_busy", inputOccupied=False,
+                                error="目标窗口长时间无响应，已安全中止本次桌面探测；Modot 仍保持响应。")
+                worker.join(timeout=0.05)
+
+            if err_box[0] is not None:
+                self.kill()
+                return dict(ok=False, errorCode="helper_crashed", inputOccupied=False, error=str(err_box[0]))
+            return result_box[0] or dict(ok=False, errorCode="helper_empty", error="桌面助手未返回回执")
+
+
+class _ElevatedHelperSession:
+    """按需通过 Windows 原生 UAC (`ShellExecuteW("runas")`) 拉起的短生命周期高权限助手。"""
+
+    def __init__(self, python_exe: str | None = None) -> None:
+        self._python = python_exe or tool_python() or sys.executable
+        self._port: int | None = None
+        self._token: str = ""
+        self._port_file: Path | None = None
+        self._lock = threading.Lock()
+
+    def active(self) -> bool:
+        return self._port is not None and bool(self._token)
+
+    def start_via_uac(self, timeout: float = 20.0, should_stop=None) -> dict:
+        if sys.platform != "win32":
+            return dict(ok=False, errorCode="unsupported_os", error="仅 Windows 支持 UAC 提权")
+        with self._lock:
+            if self.active():
+                ping = self.call("ping", {}, timeout=3.0)
+                if ping.get("ok"):
+                    return dict(ok=True, elevated=bool(ping.get("selfElevated")))
+                self.close()
+
+            token = uuid.uuid4().hex + uuid.uuid4().hex
+            port_file = Path(tempfile.gettempdir()) / f"modot-elevated-helper-{uuid.uuid4().hex[:12]}.json"
+            src_root = Path(__file__).resolve().parent.parent
+            helper_script = src_root / "loop" / "desktop_helper.py"
+            args = f'"{helper_script}" --loopback-server --port-file "{port_file}" --token "{token}"'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", self._python, args, str(src_root), 0)
+            if rc <= 32:
+                return dict(ok=False, errorCode="uac_declined", error="用户取消了 Windows UAC 提权或系统拒绝拉起高权限助手。")
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if should_stop and should_stop():
+                    return dict(ok=False, errorCode="cancelled", error="已取消 UAC 提权等待")
+                if port_file.is_file():
+                    try:
+                        meta = json.loads(port_file.read_text(encoding="utf-8"))
+                        if meta.get("port"):
+                            self._port = int(meta["port"])
+                            self._token = token
+                            self._port_file = port_file
+                            return dict(ok=True, pid=meta.get("pid"), elevated=bool(meta.get("elevated")))
+                    except (OSError, ValueError):
+                        pass
+                time.sleep(0.1)
+            return dict(ok=False, errorCode="uac_timeout", error="高权限助手未在规定时间内就绪")
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0) -> dict:
+        if not self.active():
+            return dict(ok=False, errorCode="elevated_not_started", error="高权限助手尚未启动")
+        url = f"http://127.0.0.1:{self._port}/rpc"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8", "X-Modot-Helper-Token": self._token},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            self.close()
+            return dict(ok=False, errorCode="elevated_unreachable", error=f"高权限助手通信失败：{exc}")
+
+    def close(self) -> None:
+        if self._port and self._token:
+            try:
+                url = f"http://127.0.0.1:{self._port}/rpc"
+                req = urllib.request.Request(
+                    url,
+                    data=b'{"method":"shutdown"}',
+                    headers={"Content-Type": "application/json", "X-Modot-Helper-Token": self._token},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=1.5).read()
+            except Exception:
+                pass
+        self._port = None
+        self._token = ""
+        if self._port_file:
+            try:
+                self._port_file.unlink()
+            except OSError:
+                pass
+            self._port_file = None
+
+
+class HostDesktopBackend(DesktopBackend):
+    """Windows 家庭版/专业版开箱即用的主桌面执行后端（独立子进程 + 按需 UAC 提权）。"""
+
+    name = "host_desktop"
+    isolated_input = False
+
+    def __init__(self, python_exe: str | None = None) -> None:
+        self._helper = _StdioHelperProcess(python_exe=python_exe)
+        self._elevated = _ElevatedHelperSession(python_exe=python_exe)
+
+    def available(self) -> bool:
+        return sys.platform == "win32"
+
+    def owns_target(self, target_id: str) -> bool:
+        return isinstance(target_id, str) and target_id.startswith("win:")
+
+    def _parse_hwnd(self, target_id: str) -> int:
+        return int(target_id.split("win:", 1)[1], 16)
+
+    def enable_elevated(self, should_stop=None) -> dict:
+        return self._elevated.start_via_uac(should_stop=should_stop)
+
+    def _dispatch(self, method: str, params: dict, *, use_elevated: bool = False, timeout: float = 15.0, should_stop=None) -> dict:
+        if use_elevated and self._elevated.active():
+            return self._elevated.call(method, params, timeout=timeout)
+        return self._helper.call(method, params, timeout=timeout, should_stop=should_stop)
+
+    def list_targets(self, query: str = "", include_minimized: bool = True, should_stop=None) -> list[dict]:
+        res = self._dispatch("list_windows", {"query": query, "include_minimized": include_minimized}, timeout=8.0, should_stop=should_stop)
+        if not res.get("ok"):
+            return []
+        out = []
+        for item in res.get("targets") or []:
+            item["isolatedInput"] = False
+            out.append(item)
+        return out
+
+    def observe(self, target_id: str, **kwargs) -> dict:
+        hwnd = self._parse_hwnd(target_id)
+        use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
+        return self._dispatch(
+            "observe_window",
+            {
+                "hwnd": hwnd,
+                "capture": kwargs.get("capture", "none"),
+                "crop_bounds": kwargs.get("crop_bounds"),
+                "element_id": kwargs.get("element_id"),
+                "max_nodes": int(kwargs.get("max_nodes") or 160),
+            },
+            use_elevated=use_elev,
+            timeout=float(kwargs.get("timeout") or 12.0),
+            should_stop=kwargs.get("should_stop"),
+        )
+
+    def act(self, target_id: str, **kwargs) -> dict:
+        hwnd = self._parse_hwnd(target_id)
+        use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
+        if kwargs.get("input_steps"):
+            return self._dispatch(
+                "act_input",
+                {
+                    "hwnd": hwnd,
+                    "steps": kwargs["input_steps"],
+                    "relative_to_window": bool(kwargs.get("relative_to_window", True)),
+                    "check_active_user_input": bool(kwargs.get("check_active_user_input", True)),
+                    "enable_physical_brake": bool(kwargs.get("enable_physical_brake", True)),
+                },
+                use_elevated=use_elev,
+                timeout=float(kwargs.get("timeout") or 30.0),
+                should_stop=kwargs.get("should_stop"),
+            )
+        return self._dispatch(
+            "act_uia",
+            {
+                "hwnd": hwnd,
+                "action": kwargs.get("action", ""),
+                "snapshot_version": kwargs.get("snapshot_version", ""),
+                "element_id": kwargs.get("element_id", ""),
+                "aid": kwargs.get("aid", ""),
+                "name": kwargs.get("name", ""),
+                "value": kwargs.get("value", ""),
+            },
+            use_elevated=use_elev,
+            timeout=float(kwargs.get("timeout") or 12.0),
+            should_stop=kwargs.get("should_stop"),
+        )
+
+    def close(self) -> None:
+        self._elevated.close()
+        self._helper.kill()
+
+
+# ─────────────────────────── 3. 全局可插拔后端注册表 ───────────────────────────
+
+_BACKENDS_LOCK = threading.Lock()
+_BUILTIN_BROWSER = BuiltinBrowserCdpBackend()
+_HOST_DESKTOP = HostDesktopBackend()
+_EXTRA_BACKENDS: dict[str, DesktopBackend] = {}
+
+
+def register_backend(name: str, backend: DesktopBackend) -> None:
+    """注册额外的可插拔桌面后端（如本地 VM / WSL2 虚拟屏 / Pro 子会话插件）。"""
+    with _BACKENDS_LOCK:
+        _EXTRA_BACKENDS[str(name)] = backend
+
+
+def unregister_backend(name: str) -> DesktopBackend | None:
+    with _BACKENDS_LOCK:
+        return _EXTRA_BACKENDS.pop(str(name), None)
+
+
+def host_backend() -> HostDesktopBackend:
+    return _HOST_DESKTOP
+
+
+def browser_backend() -> BuiltinBrowserCdpBackend:
+    return _BUILTIN_BROWSER
+
+
+def all_backends() -> list[DesktopBackend]:
+    with _BACKENDS_LOCK:
+        extras = list(_EXTRA_BACKENDS.values())
+    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP]
+
+
+def resolve_backend(target_id: str) -> DesktopBackend | None:
+    for backend in all_backends():
+        if backend.owns_target(target_id):
+            return backend
+    return None
+
+
+def shutdown_all() -> None:
+    for backend in all_backends():
+        try:
+            backend.close()
+        except Exception:
+            pass

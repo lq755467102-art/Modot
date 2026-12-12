@@ -163,8 +163,10 @@ class StandaloneRunner(unittest.TestCase):
         packet = self.requests[-1]
         self.assertFalse(packet.get("stream"))
         messages = packet["messages"]
-        self.assertIn(task, self.user_text(messages))
-        self.assertIn(followup, self.user_text(messages))
+        user_messages = self.user_text(messages)
+        self.assertIn(task, user_messages)
+        # 续问入包时，宿主会在原文后追加任务归属说明。
+        self.assertEqual(user_messages[-1].partition("\n【宿主输出协议】")[0], followup)
         self.assertIn(first_reply, [row.get("content") for row in messages if row["role"] == "assistant"])
         self.assertEqual(self.paired_results(messages), tool_results)
         current = read_json(self.session / "session.json")
@@ -216,12 +218,9 @@ class StandaloneRunner(unittest.TestCase):
         self.assertEqual(read_json(self.session / "session.json")["status"], "success")
         self.assertEqual((self.work / "live-result.md").read_text("utf-8").strip(), "显式实时自检的会话仍能完成。")
         rows = self.events(self.session)
-        reviews = [event for event in rows if event.get("act") == "benni"]
-        self.assertEqual(len(reviews), 1)
-        self.assertTrue(reviews[0].get("skipped"))
-        self.assertEqual(reviews[0].get("skipKind"), "role_not_requested")
+        self.assertFalse(any(event.get("act") == "benni" for event in rows))
         self.assertFalse(any(event.get("role") == "reviewer" for event in rows))
-        self.assertIn("测试者（并行）：", result.stdout)
+        self.assertIn("实时自检：", result.stdout)
 
 
 if __name__ == "__main__":

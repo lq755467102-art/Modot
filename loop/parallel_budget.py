@@ -18,10 +18,6 @@ def _read(target):
     return json.loads(target.read_text(encoding="utf8"))
 
 
-def _review_remaining(row):
-    return max(0, row.get("reviewerReserve", 0) - row["byRole"].get("reviewer", 0))
-
-
 def _remaining(row):
     if not row["config"]["modelCalls"]:
         return float("inf")
@@ -30,7 +26,7 @@ def _remaining(row):
         for a in row.get("allocations", {}).values()
         if not a["terminal"]
     )
-    return row["config"]["modelCalls"] - row["usedCalls"] - reserved - _review_remaining(row)
+    return row["config"]["modelCalls"] - row["usedCalls"] - reserved
 
 
 def remaining(target):
@@ -64,7 +60,7 @@ def reserve(target, task_id, calls):
         atomic_json(target, row)
 
 
-def consume(target, role, task_id=None, *, review_unit=False, defect_retest=False):
+def consume(target, role, task_id=None):
     from .execution_policy import BudgetExhausted
 
     target = Path(target)
@@ -77,20 +73,8 @@ def consume(target, role, task_id=None, *, review_unit=False, defect_retest=Fals
             or allocation["limit"] and allocation["used"] >= allocation["limit"]
         ):
             raise BudgetExhausted("子任务分配额度耗尽或已结束")
-        reviewing = not task_id and role == "reviewer" and row.get("reviewerReserve", 0) > 0
-        remaining = _review_remaining(row) if reviewing else _remaining(row)
-        if reviewing and defect_retest and not review_unit and remaining == 0:
-            # A repaired candidate still needs independent evidence. Use spare
-            # parent calls without taking reservations from children.
-            remaining = _remaining(row)
-        if review_unit and remaining <= 4:
-            raise BudgetExhausted("剩余复核调用保留给交付验收")
-        if (not task_id and remaining <= 0) or (row["config"]["modelCalls"] and row["usedCalls"] >= row["config"]["modelCalls"]):
+        if (not task_id and _remaining(row) <= 0) or (row["config"]["modelCalls"] and row["usedCalls"] >= row["config"]["modelCalls"]):
             reason = "本轮额度已使用或保留给子任务，不自动补充"
-            if reviewing:
-                reason = "测试者独立额度已用完，复核未完成"
-            elif not task_id and _review_remaining(row):
-                reason = "规划和执行可用额度已用完，剩余调用保留给测试者"
             row.update(state="exhausted", exhaustedRole=role)
             atomic_json(target, row)
             raise BudgetExhausted(reason)

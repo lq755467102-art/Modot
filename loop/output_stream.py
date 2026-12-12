@@ -1,6 +1,6 @@
 """Batch adjacent deltas with bounded micro-batches and trailing timer flush."""
 
-# 主要引用方包括 `scoped_roles.py` 和 `bin/run-task.py`。
+# 主要引用方包括 `bin/run-task.py`。
 
 import threading
 import time

@@ -1014,7 +1014,7 @@ def cancel_all(parent, sv, *, code='parent_stopped', reason='父任务已停止'
             cancel(parent, row["id"], sv,code=code,reason=reason)
 
 
-def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=True, wait_unscoped=False, accept=None):
+def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=True, accept=None):
     """Runs in the parent process; observes durable state without model polling."""
     if not session or not getattr(session, "run_id", None):
         return None
@@ -1034,7 +1034,7 @@ def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=
 
     while pending := [r for r in rows if r["state"] in ACTIVE - {"unknown"}]:
         stopping = cancel_pending or (should_stop and should_stop())
-        if not (wait or stopping or wait_unscoped and any(not r.get("workItemId") for r in pending)):
+        if not (wait or stopping):
             # Preserve explicit reservations. Only wait if an outstanding
             # reservation prevents the parent from making its next request.
             if (any(r["state"] == "unknown" for r in rows)

@@ -101,7 +101,8 @@
 .workroom-atlas-viewer { flex: 1; min-width: 0; min-height: 0; overflow: auto; isolation: isolate; }
 .atlas-floating-dock {
   position: absolute;
-  bottom: calc(14px + var(--atlas-inspector-bottom, 0px));
+  width: max-content;
+  bottom: calc(14px + var(--atlas-inspector-bottom, 0px) + var(--atlas-dock-lift, 0px));
   left: calc((100% - var(--atlas-inspector-right, 0px)) / 2);
   transform: translateX(-50%);
   z-index: var(--z-sticky);
@@ -116,6 +117,9 @@
   box-shadow: var(--shadow-lg);
 }
 .atlas-floating-dock button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 4px 10px;
   border-radius: var(--radius-full);
   border: 1px solid var(--border-hairline);

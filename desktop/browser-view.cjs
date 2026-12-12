@@ -72,6 +72,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     if(visible===old)visible=null;
     clearInterval(old.timer);
     if(old.github)publishGitHub(id,null);
+    try{if(!old.view.webContents.isDestroyed()&&old.view.webContents.debugger.isAttached())old.view.webContents.debugger.detach();}catch{}
     if(host&&!host.isDestroyed())host.contentView.removeChildView(old.view);
     if(!old.view.webContents.isDestroyed())old.view.webContents.close({waitForBeforeUnload:false});
     if(!old.github)old.session.clearStorageData().catch(()=>{});
@@ -306,5 +307,243 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }else if(body.operation!=='state')throw Error('没有此浏览器操作');
     return snapshot(value);
   }
-  return {command,close};
+  // ─────────────────── 内置浏览器 CDP 零干扰操控（不抢主桌面键鼠/焦点） ───────────────────
+  let cdpSnapSeq=0;
+  function ensureDebugger(wc){
+    if(wc.isDestroyed())throw Error('内置浏览器标签页已关闭');
+    if(!wc.debugger.isAttached())wc.debugger.attach('1.3');
+    return wc.debugger;
+  }
+  function cdpKeyDef(name){
+    const k=String(name||'').trim();
+    const low=k.toLowerCase();
+    const special={
+      enter:{key:'Enter',code:'Enter',keyCode:13},return:{key:'Enter',code:'Enter',keyCode:13},
+      esc:{key:'Escape',code:'Escape',keyCode:27},escape:{key:'Escape',code:'Escape',keyCode:27},
+      tab:{key:'Tab',code:'Tab',keyCode:9},backspace:{key:'Backspace',code:'Backspace',keyCode:8},
+      delete:{key:'Delete',code:'Delete',keyCode:46},del:{key:'Delete',code:'Delete',keyCode:46},
+      space:{key:' ',code:'Space',keyCode:32},
+      up:{key:'ArrowUp',code:'ArrowUp',keyCode:38},down:{key:'ArrowDown',code:'ArrowDown',keyCode:40},
+      left:{key:'ArrowLeft',code:'ArrowLeft',keyCode:37},right:{key:'ArrowRight',code:'ArrowRight',keyCode:39},
+      home:{key:'Home',code:'Home',keyCode:36},end:{key:'End',code:'End',keyCode:35},
+      pageup:{key:'PageUp',code:'PageUp',keyCode:33},pagedown:{key:'PageDown',code:'PageDown',keyCode:34},
+    };
+    if(special[low])return special[low];
+    if(k.length===1){
+      const upper=k.toUpperCase();
+      return {key:k,code:/^[A-Z]$/.test(upper)?'Key'+upper:/^[0-9]$/.test(upper)?'Digit'+upper:'',keyCode:upper.charCodeAt(0)};
+    }
+    return {key:k,code:k,keyCode:0};
+  }
+  async function cdpDispatchInputSteps(dbg,steps){
+    let completed=0;
+    for(const step of (Array.isArray(steps)?steps:[])){
+      const kind=String(step?.action||step?.type||'').toLowerCase();
+      if(kind==='move'){
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:Number(step.x||0),y:Number(step.y||0)});
+      }else if(kind==='click'||kind==='click_at'||kind==='double_click'||kind==='right_click'){
+        const x=Number(step.x||0),y=Number(step.y||0);
+        const button=kind==='right_click'?'right':'left';
+        const clicks=kind==='double_click'?2:1;
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
+        for(let c=1;c<=clicks;c++){
+          await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button,clickCount:c});
+          await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button,clickCount:c});
+        }
+      }else if(kind==='drag'){
+        const x1=Number(step.from_x??step.from?.[0]??0),y1=Number(step.from_y??step.from?.[1]??0);
+        const x2=Number(step.to_x??step.to?.[0]??0),y2=Number(step.to_y??step.to?.[1]??0);
+        const segs=Math.max(4,Math.min(20,Number(step.steps||8)));
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:x1,y:y1});
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:x1,y:y1,button:'left',clickCount:1});
+        for(let i=1;i<=segs;i++){
+          const ix=x1+(x2-x1)*i/segs,iy=y1+(y2-y1)*i/segs;
+          await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:ix,y:iy,button:'left',buttons:1});
+        }
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:x2,y:y2,button:'left',clickCount:1});
+      }else if(kind==='scroll_at'){
+        const x=Number(step.x||0),y=Number(step.y||0);
+        const deltaY=-Number(step.delta??-120);
+        await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY});
+      }else if(kind==='type_text'){
+        await dbg.sendCommand('Input.insertText',{text:String(step.text||'')});
+      }else if(kind==='keypress'){
+        const parts=String(step.key||step.keys||'').split('+').map(s=>s.trim()).filter(Boolean);
+        let modifiers=0;
+        const mainParts=[];
+        for(const p of parts){
+          const low=p.toLowerCase();
+          if(low==='alt'||low==='menu')modifiers|=1;
+          else if(low==='ctrl'||low==='control')modifiers|=2;
+          else if(low==='meta'||low==='win')modifiers|=4;
+          else if(low==='shift')modifiers|=8;
+          else mainParts.push(p);
+        }
+        const def=cdpKeyDef(mainParts[0]||parts[parts.length-1]||'');
+        await dbg.sendCommand('Input.dispatchKeyEvent',{type:'rawKeyDown',modifiers,key:def.key,code:def.code,windowsVirtualKeyCode:def.keyCode,nativeVirtualKeyCode:def.keyCode});
+        if(def.key.length===1&&!(modifiers&6)){
+          await dbg.sendCommand('Input.dispatchKeyEvent',{type:'char',modifiers,text:def.key,unmodifiedText:def.key});
+        }
+        await dbg.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',modifiers,key:def.key,code:def.code,windowsVirtualKeyCode:def.keyCode,nativeVirtualKeyCode:def.keyCode});
+      }else if(kind==='wait_ms'){
+        const ms=Math.max(0,Math.min(5000,Number(step.ms||100)));
+        await new Promise(r=>setTimeout(r,ms));
+      }else{
+        throw Error('不支持的内置浏览器输入动作：'+kind);
+      }
+      completed++;
+    }
+    return completed;
+  }
+  function cdpList(query=''){
+    const q=String(query||'').trim().toLowerCase();
+    const out=[];
+    for(const tab of tabs.values()){
+      const wc=tab.view.webContents;
+      if(wc.isDestroyed())continue;
+      const url=tab.failedUrl||wc.getURL();
+      const title=wc.getTitle()||url;
+      if(q&&!title.toLowerCase().includes(q)&&!url.toLowerCase().includes(q))continue;
+      out.push({id:tab.id,title,url,active:tab.active,blocked:tab.blocked,loading:wc.isLoading(),
+        previewId:tab.preview?.id||null,isGithub:!!tab.github});
+    }
+    return {ok:true,tabs:out};
+  }
+  async function cdpObserve(id,{capture='none',crop_bounds=null,element_id=null,max_nodes=160}={}){
+    const tab=tabs.get(id);
+    if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed',error:'目标内置浏览器标签页已关闭'};
+    const wc=tab.view.webContents;
+    if(tab.blocked)return {ok:false,errorCode:'tab_blocked',error:'目标标签页已停止或不可用'};
+    if(tab.github&&signInPage(wc.getURL()))return {ok:false,errorCode:'signin_protected',error:'GitHub 登录与账号页受保护，不执行自动观测'};
+    const dbg=ensureDebugger(wc);
+    const t0=Date.now();
+    let axCount=0;
+    try{
+      await dbg.sendCommand('Accessibility.enable');
+      const ax=await dbg.sendCommand('Accessibility.getFullAXTree',{depth:6});
+      axCount=(ax.nodes||[]).length;
+    }catch{}
+    const limit=Math.max(10,Math.min(Number(max_nodes)||160,400));
+    const domResult=await wc.executeJavaScript(`((limit)=>{
+      const els=[...document.querySelectorAll('button,a[href],input,textarea,select,canvas,[role],[contenteditable="true"],h1,h2,h3')];
+      const out=[];
+      for(let i=0;i<els.length&&out.length<limit;i++){
+        const el=els[i];
+        const r=el.getBoundingClientRect();
+        if(r.width<=0&&r.height<=0)continue;
+        const tag=el.tagName.toLowerCase();
+        const role=el.getAttribute('role')||(tag==='a'?'Hyperlink':tag==='button'?'Button':tag==='canvas'?'Canvas':(tag==='input'||tag==='textarea')?'Edit':tag==='select'?'ComboBox':tag);
+        const name=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||el.id||'').trim().slice(0,160);
+        const pats=[];
+        if(tag==='button'||tag==='a'||role==='button'||el.onclick)pats.push('Invoke');
+        if(tag==='input'||tag==='textarea'||el.isContentEditable)pats.push('Value');
+        if(tag==='select'||tag==='option')pats.push('SelectionItem');
+        if(tag==='canvas')pats.push('CanvasCoordinates');
+        const modotId='modot_el_'+out.length;
+        el.setAttribute('data-modot-el',modotId);
+        out.push({elementId:modotId,role,name,aid:el.id||'',enabled:!el.disabled,
+          offscreen:(r.bottom<0||r.right<0||r.top>window.innerHeight||r.left>window.innerWidth),
+          patterns:pats,bounds:[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)],
+          ...(typeof el.value==='string'&&el.type!=='password'?{value:el.value.slice(0,200)}:{})});
+      }
+      return {title:document.title,url:location.href,viewport:[window.innerWidth,window.innerHeight],controls:out};
+    })(${limit})`);
+    cdpSnapSeq++;
+    const snapVer='bv_'+String(cdpSnapSeq).padStart(4,'0');
+    tab.cdpSnapshots=tab.cdpSnapshots||new Map();
+    tab.cdpSnapshots.set(snapVer,domResult.controls);
+    if(tab.cdpSnapshots.size>12){const first=tab.cdpSnapshots.keys().next().value;tab.cdpSnapshots.delete(first);}
+    let image=null,captureError=null;
+    if(capture==='window'||capture==='region'){
+      try{
+        let clip=null;
+        if(capture==='region'){
+          let rect=Array.isArray(crop_bounds)&&crop_bounds.length===4?crop_bounds:null;
+          if(!rect&&element_id){
+            const hit=domResult.controls.find(c=>c.elementId===element_id);
+            if(hit)rect=hit.bounds;
+          }
+          if(rect)clip={x:Math.max(0,Number(rect[0])),y:Math.max(0,Number(rect[1])),width:Math.max(1,Number(rect[2])),height:Math.max(1,Number(rect[3])),scale:1};
+        }
+        let pngBuf=null;
+        try{
+          const shot=await Promise.race([
+            dbg.sendCommand('Page.captureScreenshot',{format:'png',...(clip?{clip}:{})}),
+            new Promise((_,rej)=>setTimeout(()=>rej(new Error('cdp_screenshot_timeout')),1500)),
+          ]);
+          pngBuf=Buffer.from(shot.data,'base64');
+        }catch{
+          const nativeImg=await Promise.race([
+            wc.capturePage(clip?{x:Math.round(clip.x),y:Math.round(clip.y),width:Math.round(clip.width),height:Math.round(clip.height)}:undefined),
+            new Promise((_,rej)=>setTimeout(()=>rej(new Error('capture_page_timeout')),1500)),
+          ]);
+          pngBuf=nativeImg.toPNG();
+        }
+        if(pngBuf&&pngBuf.length>=24){
+          const w=pngBuf.readUInt32BE(16),h=pngBuf.readUInt32BE(20);
+          const hash=crypto.createHash('sha256').update(pngBuf).digest('hex');
+          image={name:`tab_${id.slice(0,8)}_${snapVer}.png`,bytes:pngBuf.length,hash,mime:'image/png',format:'PNG',
+            width:w,height:h,data_url:'data:image/png;base64,'+pngBuf.toString('base64'),
+            source:{kind:'desktop-capture',targetId:'tab:'+id,captureMode:capture,crop:clip?[clip.x,clip.y,clip.width,clip.height]:null}};
+        }
+      }catch(e){captureError=e.message||String(e);}
+    }
+    return {ok:true,targetId:'tab:'+id,snapshotVersion:snapVer,title:domResult.title,url:domResult.url,
+      viewport:{w:domResult.viewport[0],h:domResult.viewport[1]},axNodeCount:axCount,
+      elapsedMs:Date.now()-t0,controlCount:domResult.controls.length,controls:domResult.controls,
+      ...(image?{image}:{}),...(captureError?{captureError}:{})};
+  }
+  async function cdpAct(id,spec={}){
+    const tab=tabs.get(id);
+    if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed',error:'目标内置浏览器标签页已关闭'};
+    const wc=tab.view.webContents;
+    if(tab.blocked)return {ok:false,errorCode:'tab_blocked',error:'目标标签页已停止或不可用'};
+    if(tab.github&&signInPage(wc.getURL()))return {ok:false,errorCode:'signin_protected',error:'GitHub 登录与账号页受保护，不执行自动操作'};
+    const dbg=ensureDebugger(wc);
+    if(Array.isArray(spec.input_steps)&&spec.input_steps.length){
+      const completed=await cdpDispatchInputSteps(dbg,spec.input_steps);
+      return {ok:true,status:'completed_by_cdp_input',completedStepIndex:completed,totalSteps:spec.input_steps.length,
+        inputOccupied:false,focusStolenByApp:false};
+    }
+    const action=String(spec.action||'').toLowerCase();
+    if(['move','click','click_at','double_click','right_click','drag','scroll_at','type_text','keypress','wait_ms'].includes(action)){
+      const completed=await cdpDispatchInputSteps(dbg,[spec]);
+      return {ok:true,status:'completed_by_cdp_input',completedStepIndex:completed,totalSteps:1,
+        inputOccupied:false,focusStolenByApp:false};
+    }
+    if(action==='navigate'){
+      if(!allowed(spec.value,tab.preview,false,tab.github))return {ok:false,errorCode:'navigation_denied',error:'目标地址超出当前标签页允许范围'};
+      await load(tab,spec.value);
+      return {ok:true,status:'navigated',url:wc.getURL(),inputOccupied:false,focusStolenByApp:false};
+    }
+    const elId=String(spec.element_id||'');
+    const value=spec.value??'';
+    const outcome=await wc.executeJavaScript(`((elId,action,value)=>{
+      const el=elId?document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]'):null;
+      if(!el)return {ok:false,errorCode:'element_not_found',error:'未在当前页面找到目标元素，请先重新观测'};
+      if(action==='invoke'||action==='toggle'){el.click();return {ok:true,status:'control_acted',action};}
+      if(action==='set_value'){
+        el.focus();
+        const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+        const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;
+        if(setter)setter.call(el,String(value));else el.value=String(value);
+        el.dispatchEvent(new Event('input',{bubbles:true}));
+        el.dispatchEvent(new Event('change',{bubbles:true}));
+        return {ok:true,status:'control_acted',action,verifiedValue:String(el.value||''),valueMatched:String(el.value||'')===String(value)};
+      }
+      if(action==='select'){
+        if(el.tagName==='SELECT'){el.value=String(value);el.dispatchEvent(new Event('change',{bubbles:true}));}
+        else el.click();
+        return {ok:true,status:'control_acted',action};
+      }
+      if(action==='scroll'){
+        const dir=String(value||'down').toLowerCase();
+        el.scrollBy(dir==='right'?300:dir==='left'?-300:0,dir==='up'?-300:300);
+        return {ok:true,status:'control_acted',action};
+      }
+      return {ok:false,errorCode:'unsupported_action',error:'不支持的页面动作：'+action};
+    })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)})`);
+    return {...outcome,inputOccupied:false,focusStolenByApp:false};
+  }
+  return {command,close,cdpList,cdpObserve,cdpAct};
 };

@@ -22,9 +22,6 @@ COUNT_KEYS = ("discovered", "started", "executed", "skipped", "duplicates")
 ATLAS_RUNTIME_VARIABLES = ("MODOT_ATLAS_NODE", "MODOT_ATLAS_ELECTRON", "MODOT_ATLAS_COMPILER")
 MANUAL_MODULES = {
     "tools.test_receipt_live": "real model and Electron",
-    "tools.test_selected_baseline": "requires --core",
-    "tools.test_selected_p2_handoff": "requires --core",
-    "tools.test_selected_p2_scope": "requires --core",
 }
 
 

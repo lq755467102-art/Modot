@@ -653,6 +653,7 @@ export function mountAtlasViewer(options) {
     loadDiff,
     loadSymbolDiff,
     onSelectScope,
+    onSelectFile,
     onPinBaseline,
     onRefresh,
     onAnnotate,
@@ -1453,6 +1454,7 @@ export function mountAtlasViewer(options) {
     state.moduleId = coord.moduleId;
     state.submoduleId = coord.submoduleId;
     state.filePath = coord.filePath;
+    if (coord.filePath) onSelectFile?.(coord.filePath);
     state.selected = null;
     state.tbExpanded.clear();
     state.tbPreviewSym = null;
@@ -2258,6 +2260,17 @@ export function mountAtlasViewer(options) {
   }
 
   // ---------------- VIEW 1: Adaptive Change Flow Review (Left-to-Right Flow Ribbon) ----------------
+  function visibleFlows(data) {
+    const flows = data.changeFlows || [];
+    return state.flowModuleFilter
+      ? flows.filter(flow => flow.steps.some(step => step.moduleId === state.flowModuleFilter))
+      : flows;
+  }
+
+  function flowSelection(flow, stepIdx) {
+    return { kind: "step", id: `${flow.id}:${stepIdx}`, data: { flow, step: flow.steps[stepIdx], stepIdx } };
+  }
+
   function renderFlowView() {
     clearStage();
     const data = ov();
@@ -2271,10 +2284,7 @@ export function mountAtlasViewer(options) {
     const impact = data.impact || { scale: "local", label: localizeScale("local", null, currentLocale), changedFileCount: 0, changedModuleCount: 0 };
     const turn = data.turn;
 
-    const allFlows = data.changeFlows || [];
-    const filteredFlows = state.flowModuleFilter
-      ? allFlows.filter(fl => fl.steps.some(st => st.moduleId === state.flowModuleFilter))
-      : allFlows;
+    const filteredFlows = visibleFlows(data);
 
     const banner = h(doc, "section", { class: "av-flow-banner", dataset: { atlasFlowBanner: "1" } });
     const topRow = h(doc, "div", { class: "av-flow-banner-top" });
@@ -2379,11 +2389,10 @@ export function mountAtlasViewer(options) {
 
     if (state.selectedFlowIdx >= filteredFlows.length) state.selectedFlowIdx = 0;
     const activeFlow = filteredFlows[state.selectedFlowIdx];
-    if (state.selectedStepIdx >= activeFlow.steps.length) state.selectedStepIdx = 0;
-    const activeStep = activeFlow.steps[state.selectedStepIdx];
+    if (activeFlow && state.selectedStepIdx >= activeFlow.steps.length) state.selectedStepIdx = 0;
     const isNarrowViewport = typeof window !== "undefined" && Number(window.innerWidth) > 0 && window.innerWidth <= 680;
-    if (!isNarrowViewport && (!state.selected || state.selected.kind !== "step")) {
-      state.selected = { kind: "step", id: `${activeFlow.id}:${state.selectedStepIdx}`, data: { flow: activeFlow, step: activeStep, stepIdx: state.selectedStepIdx } };
+    if (activeFlow && !isNarrowViewport && (!state.selected || state.selected.kind !== "step")) {
+      state.selected = flowSelection(activeFlow, state.selectedStepIdx);
     }
 
     const flowsList = h(doc, "div", { class: "av-flows-list" });
@@ -2426,7 +2435,7 @@ export function mountAtlasViewer(options) {
           state.selectedFlowIdx = fIdx;
           state.selectedStepIdx = sIdx;
           state.codeTab = step.symbolId ? "symbolDiff" : "diff";
-          state.selected = { kind: "step", id: `${flow.id}:${sIdx}`, data: { flow, step, stepIdx: sIdx } };
+          state.selected = flowSelection(flow, sIdx);
           renderAll();
         };
         const stepNote = localizeStepChangeNote(step, currentLocale);
@@ -3559,6 +3568,7 @@ export function mountAtlasViewer(options) {
 
         const selectFileCard = () => {
           state.selected = { kind: "file", id: f.path, data: f };
+          onSelectFile?.(f.path);
           state.codeTab = "diff";
           for (const el of board.nodeRegistry.values()) {
             el.classList.remove("is-selected");
@@ -4846,7 +4856,7 @@ export function mountAtlasViewer(options) {
             onClick: () => {
               state.selectedStepIdx = idx;
               state.codeTab = targetStep.symbolId ? "symbolDiff" : "diff";
-              state.selected = { kind: "step", id: `${sel.data.flow.id}:${idx}`, data: { flow: sel.data.flow, step: targetStep, stepIdx: idx } };
+              state.selected = flowSelection(sel.data.flow, idx);
               renderAll();
             },
           },
@@ -5557,7 +5567,25 @@ export function mountAtlasViewer(options) {
       boardCam.key = "";
     } else if (state.selected) {
       const selected = state.selected;
-      if (selected.kind === "module") {
+      if (selected.kind === "step") {
+        // Static flow IDs reflect display order. Match the target in the new graph instead.
+        const previous = selected.data.step;
+        const matches = [];
+        const flows = visibleFlows(payload.overview);
+        flows.forEach((flow, flowIdx) => {
+          flow.steps.forEach((step, stepIdx) => {
+            if (step.path === previous.path && step.symbolId === previous.symbolId) {
+              matches.push({ flow, flowIdx, stepIdx });
+            }
+          });
+        });
+        const match = matches.length === 1 ? matches[0] : null;
+        // With no unique match, only a single visible step has an unambiguous default.
+        const soleStep = flows.length === 1 && flows[0].steps.length === 1;
+        state.selectedFlowIdx = match?.flowIdx ?? (soleStep ? 0 : null);
+        state.selectedStepIdx = match?.stepIdx ?? 0;
+        state.selected = match ? flowSelection(match.flow, match.stepIdx) : null;
+      } else if (selected.kind === "module") {
         const module = findModule(selected.id);
         state.selected = module ? { ...selected, data: module } : null;
       } else if (selected.kind === "submodule") {

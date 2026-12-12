@@ -1,5 +1,5 @@
 """Read an agent's own retained public message, without executing its contents."""
-# 主要引用方包括 `tools.py` 和 `scoped_roles.py`。
+# 主要引用方包括 `tools.py`。
 import json
 from pathlib import Path
 import re

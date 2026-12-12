@@ -1,0 +1,157 @@
+.atlas-split {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+}
+.atlas-ask {
+  display: flex;
+  flex-direction: column;
+  width: clamp(320px, 30%, 440px);
+  min-height: 0;
+  flex: none;
+  border-left: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+@container (max-width: 920px) {
+  .atlas-ask {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(100%, 360px);
+    z-index: var(--z-dropdown);
+    box-shadow: var(--shadow-lg);
+  }
+}
+.atlas-ask > header, .atlas-ask-meta, .atlas-ask-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.atlas-ask > header {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.atlas-ask > header > svg, .atlas-ask-meta > svg, .atlas-ask-empty > svg {
+  color: var(--accent-text);
+}
+.atlas-ask > header strong { margin-right: auto; }
+.atlas-ask-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  line-height: 1.6;
+}
+.atlas-ask-feed > * + * { margin-top: 18px; }
+.atlas-ask-feed details { color: var(--fg-secondary); }
+.atlas-ask-feed summary { font-size: var(--text-xs); cursor: pointer; }
+.atlas-ask-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: 20% auto 0;
+  max-width: 230px;
+  text-align: center;
+  color: var(--fg-secondary);
+}
+.atlas-ask-empty strong { color: var(--fg-default); }
+.atlas-ask-prompt {
+  width: fit-content;
+  max-width: 94%;
+  margin-left: auto;
+  padding: 7px 12px;
+  color: var(--fg-default);
+  background: var(--bg-sidebar);
+  border-radius: var(--radius-lg);
+  white-space: pre-wrap;
+}
+.atlas-ask-meta, .atlas-ask small {
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+}
+.atlas-ask-meta { margin: 14px 0 6px; }
+.atlas-ask-meta time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.atlas-ask button.atlas-ask-path {
+  display: block;
+  background: transparent;
+  font: inherit;
+  border: none;
+  cursor: pointer;
+  max-width: 100%;
+  padding: 0;
+  font-size: var(--text-xs);
+  color: var(--accent-text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.atlas-ask-path:hover { text-decoration: underline; }
+.atlas-ask-step {
+  display: flex;
+  gap: 8px;
+  padding: 6px 0;
+  color: var(--fg-secondary);
+  white-space: pre-wrap;
+}
+.atlas-ask-step > svg { flex: none; margin-top: 4px; }
+.atlas-ask-step small { display: block; }
+.atlas-ask-outcome { margin-top: 6px; }
+.atlas-ask-step[data-atlas-sidecar-step="save"] > svg,
+.atlas-ask-outcome[data-state="ready"] { color: var(--success-text); }
+.atlas-ask-step[data-atlas-sidecar-step="error"],
+.atlas-ask-outcome[data-state="error"], .atlas-ask-outcome[data-state="unavailable"],
+.atlas-ask [data-atlas-sidecar-answer="error"], .atlas-ask-error { color: var(--danger-text); }
+.atlas-ask-error {
+  padding: 6px 12px;
+  max-height: 25%;
+  overflow: auto;
+  font-size: var(--text-xs);
+}
+.atlas-ask .workroom-atlas-sidecar-spinner { display: inline-block; }
+.atlas-ask-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 12px 12px;
+  padding: 9px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+}
+.atlas-ask-composer:focus-within { border-color: var(--accent-border); }
+.atlas-ask-composer select, .atlas-ask-composer textarea {
+  font: inherit;
+  color: var(--fg-default);
+  background: transparent;
+  border: none;
+  width: 100%;
+  padding: 4px;
+}
+.atlas-ask-composer select {
+  font-size: var(--text-xs);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sidebar);
+  text-overflow: ellipsis;
+}
+.atlas-ask-composer textarea {
+  resize: none;
+  field-sizing: content;
+  min-height: 3.5em;
+  max-height: 9em;
+  line-height: 1.5;
+  outline: none;
+}
+.atlas-ask-actions { justify-content: space-between; }
+.atlas-ask-actions .ui-btn {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--radius-full);
+}
